@@ -43,7 +43,7 @@ wuji2_body:
     hand (wrist adapter, mount flange), and the wrist frames
   kind: repository
   root: assets/robots/vendor
-  licence: MIT (vendor hand data from wuji-description) and the repository licence (adapter parts, wrist frames)
+  licence: MIT (vendor hand data and the adapter parts, from wuji-description) and the repository licence (wrist frames)
 xhand_pro:
   what: XHand Pro hand URDF and meshes (one URDF and its meshes per side, the files the XHand post-processing reads)
   kind: github

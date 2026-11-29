@@ -106,7 +106,7 @@ Download pages (accept each dataset's terms before downloading):
 - H2O: https://h2odataset.ethz.ch
 - HO-Cap: https://irvlutd.github.io/HOCap
 - HRDexDB: Hugging Face `HRDexDB/HRDexDB`
-- DexCanvas: Hugging Face `DEXROBOT/DexCanvas`
+- DexCanvas: Hugging Face `Dex-GEM/DexCanvas`
 
 **TACO.** The released TACO object tracks come from an earlier generation whose generator no longer exists; they are
 not a resample of the public `Object_Poses` (same-time difference p99 12.2 mm, max 41.9°). The release therefore
