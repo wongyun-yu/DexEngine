@@ -35,8 +35,8 @@ the robot. The method is described in Sec. 3 of the paper.
 - **Ready to train on.** Each episode holds joint states, policy actions, object poses, contact forces, ego stereo,
   exocentric and depth images, and a language instruction.
 
-This is v0, the code release that matches the released v0 data; what it reproduces and its known limits are in
-[docs/v0.md](docs/v0.md).
+This is v0, the code release that matches the released v0 data; what it reproduces and its known limits are in the
+[changelog](CHANGELOG.md).
 
 ## Pipeline
 
@@ -84,7 +84,7 @@ Stages 2–4 also need Isaac Lab; the MANO models and four shipped inputs are do
 | [Hands](docs/hands.md) | hand assets, adding a hand |
 | [Configuration](docs/configuration.md) | configuration files, data root, data layout, environment variables |
 | [Cluster](docs/cluster.md) | local GPUs, Slurm, Kubernetes |
-| [v0 release notes](docs/v0.md) | what v0 reproduces, differences from the generation code, known limits |
+| [Changelog](CHANGELOG.md) | every behaviour change, per version |
 | [Paper experiments](experiments/README.md) | the code behind the paper's tables |
 
 ## Citation

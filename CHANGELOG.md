@@ -1,11 +1,17 @@
-# DexEngine v0
+# Changelog
+
+Every version lists its changes in behaviour or output against the version before it, newest first. A change is
+written here in the same commit as the code that makes it. Changes that leave every output unchanged are listed last
+in their version.
+
+## v0
 
 v0 is the code release that matches the released v0 data (wuji2 and SharpA). It carries the data-generation behaviour
 that produced that data, with the code cleanup of v0.1 applied (package layout, formatter, English, design checks,
-output-identical speed-ups, hand/arm/mount by config). The behaviour changes that v0.1 makes are listed in the v0.1
-branch, on its page "Changes from v0".
+output-identical speed-ups, hand/arm/mount by config). The behaviour changes that v0.1 makes are in the v0.1
+section of this changelog on the v0.1 branch.
 
-## Reference
+### Reference
 
 v0 reproduces the code that generated the released v0 data:
 
@@ -15,7 +21,7 @@ v0 reproduces the code that generated the released v0 data:
   region dump.
 - Final merge: the `ORIG_DUP` rule (an original re-render of a clip already in the final skips just that clip).
 
-## Differences from the generation code
+### Differences from the generation code
 
 - **Head camera:** the training robot's head camera body and the frame-0 repair's robot description carry the robot's
   ZED Mini (Stereolabs mesh, datasheet mass) at the calibrated mount, as in v0.1, instead of a larger stand-in camera
@@ -49,7 +55,7 @@ v0 reproduces the code that generated the released v0 data:
   hand when it has base trees, otherwise the one hand of the root; any other root dies, and a clip that cannot be
   measured writes nothing and stops the run. An index already present is used as it is.
 
-## Known limits
+### Known limits
 
 - **Not byte-reproducible from v0:** the SharpA judge and RL stages were run with older code, and the wuji2
   collection and render with collection code older than the reference. v0 reproduces that code's
