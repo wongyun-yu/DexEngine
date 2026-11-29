@@ -1,10 +1,16 @@
-# Changes from v0
+# Changelog
+
+Every version lists its changes in behaviour or output against the version before it, newest first. A change is
+written here in the same commit as the code that makes it. Changes that leave every output unchanged are listed last
+in their version.
+
+## v0.1 (from v0)
 
 v0.1 is v0 with the changes below. Each line states a change in behaviour or output; changes that leave every output
 unchanged are listed last. A line marked (also in v0) is a change from the code that produced the v0 data that the v0
 branch already carries.
 
-## Data generation: scene and collision rules
+### Data generation: scene and collision rules
 
 - **Scene rules for every dataset:** touched still objects collide with the main objects, and a clip whose recorded
   overlap with a main object, on the shapes physics collides, is deeper than 5 mm is dropped; still objects within
@@ -74,7 +80,7 @@ branch already carries.
   is reused only while every input 2f reads is byte-equal: qpos, task_info, contact sidecars, scene files, MANO take,
   object geometry, shape rule and ruler.
 
-## Data generation: inputs
+### Data generation: inputs
 
 - **HOT3D desk plane:** each HOT3D recording is levelled on its desk plane (one rotation of hands, objects and desk
   together), and the arrival distance of a receiving object is measured on surface samples of that object. An
@@ -104,7 +110,7 @@ branch already carries.
   `support_audit_untilted.json`.
 - **Run records:** ledgers, audits and tables of a run go to `records/` of the run tree instead of `docs/experiments/`.
 
-## Robot and hand physics
+### Robot and hand physics
 
 - **Left and right:** hand friction (2.0), the mount height offset and gravity off are applied to every robot
   articulation. In v0 the left arm and hand of the split bimanual scene kept hand friction 0.5, and the mount height
@@ -156,7 +162,7 @@ branch already carries.
   5 repaired SharpA clips, 2 are bit-identical and 3 differ by at most 3.7e-5 rad in joint values and 1.4e-4 in the
   wrist quaternion; the repair verdict is unchanged on all 5. The count over all SharpA trees has not been measured.
 
-## Rendering
+### Rendering
 
 - **No video after bimanual training:** the bimanual training job no longer renders a video when training ends; the
   `DO_VIDEO` input and the `--no-video` flag are gone, and robot videos come only from the record render (also in v0).
@@ -200,7 +206,7 @@ branch already carries.
   frame shows, since look D binds its floor material before any frame). Trajectories and judge values are
   byte-identical.
 
-## Runtime
+### Runtime
 
 - **Machine-sized pools:** every worker pool takes its size from one owner that reads the machine's CPU and memory
   limits (cgroup first, then the host) and a stated memory per task, and prints it as a `[CPU] … workers=… threads=…`
@@ -222,7 +228,7 @@ branch already carries.
 - **Python:** the package needs Python 3.11 or newer (v0: 3.10), as the augmentation runner starts its children with
   `subprocess` `process_group`. Both tested environments meet it (Isaac Lab 3.11, retargeting 3.12).
 
-## Code changes with unchanged outputs
+### Code changes with unchanged outputs
 
 Each item below was checked by comparing syntax trees: every changed Python hunk parses to the same tree as in v0
 once comments, docstrings or message text are set aside, and every other changed line is a comment.
@@ -232,7 +238,7 @@ once comments, docstrings or message text are set aside, and every other changed
 - Caches keyed by source bytes (render fingerprint, stage caches) are rebuilt once, since comment and docstring edits
   change those bytes without changing behaviour.
 
-## Other code changes
+### Other code changes
 
 - Function-size and design checks (also in v0).
 - One asset source for rendering and training: each robot (arm, hand) and object has one USD; training uses it
@@ -249,8 +255,79 @@ once comments, docstrings or message text are set aside, and every other changed
   functions; an audit passes a unit only when its record shows the run opened nothing unstated. Every bundle digest
   changes, so existing bundles are repacked once.
 
-## Known limits
+### Known limits
 
 - For datasets other than TACO, the reference yaw is computed from the clips present in the data root, so a root
   that holds only part of a dataset can give a different reference yaw.
 - Piece clips (long clips cut into pieces) have no separate v0.1 acceptance-rate measurement.
+
+## v0
+
+v0 is the code release that matches the released v0 data (wuji2 and SharpA). It carries the data-generation behaviour
+that produced that data, with the code cleanup of v0.1 applied (package layout, formatter, English, design checks,
+output-identical speed-ups, hand/arm/mount by config). The behaviour changes that v0.1 makes are in the v0.1
+section of this changelog on the v0.1 branch.
+
+### Reference
+
+v0 reproduces the code that generated the released v0 data:
+
+- Collection, render and placement: the generation code of that data.
+- Augmentation cells and extra cells: the cell rules (canonical cell fit, whole-cell shift, place reselect,
+  canonical volume exemption, user hold table), the f0-key region-dump reuse and a 1-ulp same-function check of the
+  region dump.
+- Final merge: the `ORIG_DUP` rule (an original re-render of a clip already in the final skips just that clip).
+
+### Differences from the generation code
+
+- **Head camera:** the training robot's head camera body and the frame-0 repair's robot description carry the robot's
+  ZED Mini (Stereolabs mesh, datasheet mass) at the calibrated mount, as in v0.1, instead of a larger stand-in camera
+  body of untraced origin. The frame-0 input key of SharpA trees changes once; frame-0 values do not change (the hand
+  kinematics and the hand collision description are identical).
+- **One render path:** every robot frame comes from the record render (`scripts/stage4_record.py`) under one look,
+  look D. `dexengine.record.looks.look_d.apply` builds the room walls itself (same geometry as before), zeroes the env
+  cfg's dome and key light and binds look D's own floor, wall, ceiling and desk materials. The old render look's base
+  layer, which look D drew over before the first frame, is gone, so the visible output is meant to be unchanged;
+  render_meta's `render_look.applied.canon_lights_prev` records the dome at the env cfg's intensity instead of 1600,
+  and cached renders are drawn again once (the record render's cache key covers the new look files).
+- **Frame guard:** `dexengine.record.looks.look_guard` makes the record rig's camera read, the episode writer, the
+  random looks' reference stills, the pose still and the video encoders of the closed-loop evaluation (E5) die unless
+  look D was applied to the current stage in the same process. Render session logs must carry the token line.
+- **RL renderers removed:** the per-clip policy and replay videos, the tiled trajectory replay
+  (`DEXENGINE_TRAJ_RENDER`), the four-view kinematic replay, `cell_tools render`, `cell_session replay`, the gym
+  viewport recorder (`--video`), the RSI still frames and the video after bimanual training (`DO_VIDEO`,
+  `--no-video`) are gone. The trainer draws nothing; with `--record_session` it hands its env to the record session's
+  function (`dexengine.rl.session_render`) and dies when no session attached one. `RENDER_ONLY` and
+  `FROZEN_RENDER_OUT` only write dumps (`DRYRUN=1`). Removed inputs die with a pointer to the record render
+  (`dexengine.rl.render_removed`). `rl.render.pose_check` applies look D and passes the frame guard. The training and
+  judge launches are unchanged (their launch records are identical).
+- **Render-only objects of a root without the axis hand:** the generator of the record's render-only object index
+  (`python -m dexengine.record.scene.render_only_build`) takes `--root-hands <hand>[,…]` for a root that does not hold
+  the axis hand (for example one with `wuji2` only). The statement is checked against the base layers (a stated hand
+  without base trees, a hand with base trees left out, or an unknown hand dies); every clip then takes the base tree of
+  the first hand by name that has it. Without the statement such a root dies as before.
+- **Render-only object index built by the record:** `scripts/stage4_record.py drive` and `bundle` build a dataset's
+  missing render-only object index for the whole dataset before their work (the generation code died with
+  "render-only object index missing … run the generator first"). The hands are derived from the base layers: the axis
+  hand when it has base trees, otherwise the one hand of the root; any other root dies, and a clip that cannot be
+  measured writes nothing and stops the run. An index already present is used as it is.
+
+### Known limits
+
+- **Not byte-reproducible from v0:** the SharpA judge and RL stages were run with older code, and the wuji2
+  collection and render with collection code older than the reference. v0 reproduces that code's
+  outputs, not those stored bytes.
+- **Merge and top-up selection** are operating rules outside this repository. The public code takes the top-up table
+  as an input (SharpA finals: 3,035 top-up episodes; wuji2: none).
+- **wuji2 judge scope:** wuji2 judged only the clips that the first-generation Wuji hand had not dropped for
+  hand-independent reasons (a provisional carry of that hand's final ledger). That carry and the first-generation hand
+  are not part of this release.
+- **Language annotations** use the text rules of the version that wrote the released text. The text is produced
+  by a language model and is not byte-reproducible.
+- **OakInk2 articulated-object clips:** clips whose stage-1 trees were built before articulated objects that barely
+  move during the clip (hinge ≤ 2°, slide ≤ 0.5 cm) were merged into one rigid body are not in the v0 SharpA data
+  (130 clips); v0.1 regenerates them with the merge.
+- **xr repair and the math library:** the xr hand-pair penetration repair is sensitive to a 1-ulp difference in the
+  system math library: on a 50-clip sample, 24/50 output arrays can differ across machines and 1/50 repair verdicts
+  (REPAIRED/FAILED) flip; tracking-error differences are ≤ 0.13 mm and ≤ 0.007°. v0.1 makes this path
+  machine-independent.

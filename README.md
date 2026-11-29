@@ -81,12 +81,12 @@ Stages 2–4 also need Isaac Lab; the MANO models and four shipped inputs are do
 | [Hands](docs/hands.md) | hand assets, adding a hand |
 | [Configuration](docs/configuration.md) | configuration files, data root, data layout, environment variables |
 | [Cluster](docs/cluster.md) | local GPUs, Slurm, Kubernetes |
-| [Changes from v0](docs/changes_from_v0.md) | every behaviour change of v0.1 |
+| [Changelog](CHANGELOG.md) | every behaviour change, per version |
 | [Paper experiments](experiments/README.md) | the code behind the paper's tables |
 
 ## What changed in v0.1
 
-v0.1 is v0 with a list of behaviour changes, each stated in [docs/changes_from_v0.md](docs/changes_from_v0.md). Among
+v0.1 is v0 with a list of behaviour changes, each stated in the [changelog](CHANGELOG.md). Among
 them:
 
 - Scene rules apply to every dataset, and the robot collides with still objects during RL.
