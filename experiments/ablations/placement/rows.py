@@ -30,7 +30,7 @@ from dexengine.data import rules as RR
 E_CAP, E_BUDGET = 4096, 7200
 FULL_CAP = 4_000_000  # above every desk-valid list (largest seen 928,800 cells) — xfull judges the whole grid
 #: row → (clip set, judge extra flags or '-' for the canonical judge, clips per item). Clips per item (one judge
-#: process) is small on purpose — a memory limit of 24 GB cards: on an RTX 3090 one canonical judge's process VRAM
+#: process) is small on purpose — a memory limit of 24 GB cards: on a 24 GiB GPU one canonical judge's process VRAM
 #: grows to the card's limit while torch holds 1.8–5.2 GiB, so a canon item died after 3–6 clips; a fresh process per
 #: 2 canon clips resets it. (a)–(c) judge ≤ 12 cells per clip → 4.
 ROWS = {
@@ -50,7 +50,7 @@ ROWS = {
         1,
     ),
 }
-#: per-clip GPU seconds used only to balance the queues (RTX 3090 probes on TACO: a 20–22 · b 14–29 · c 17–23 s ·
+#: per-clip GPU seconds used only to balance the queues (24 GiB GPU probes on TACO: a 20–22 · b 14–29 · c 17–23 s ·
 #: e 0.22 s/cell × the 4096 cap)
 PER_CLIP_S = {
     "a": 22.0,

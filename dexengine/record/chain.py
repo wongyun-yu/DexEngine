@@ -1,7 +1,7 @@
 """Owner of the canonical record chain's switches and of the stage that follows the base store; called by
 record.bundle.
-External API: canon_class has no caller in this tree; a collect dashboard plugin calls it by name on the collect
-tree it reads.
+External API: canon_class has no caller in this tree (a collect dashboard plugin of an older tree keeps its own
+copy).
 
 Switches (meta/collect.json switches): force_partner (rollout.recorder), head_view (render.visibility) and
   extras_overhang (scene.extras_rules) are fixed on; aug_placement (the placement augment stage, augment.stage on,
@@ -114,18 +114,19 @@ SEED_MISSING = "bake canonical cell bake seed missing"
 ORACLE_DIFF = "canon_oracle max diff "
 ORACLE_LEN = "canon_oracle T "
 ORACLE_SEED = "canon_oracle bake seed missing"
-#: canon_class branches: 5090 again (failed the reproduction check) · input missing (not an oracle verdict)
-CANON_5090, CANON_INPUT = "5090", "input_missing"
+#: canon_class branches: the canonical reference machine again (failed the reproduction check) · input missing (not
+#: an oracle verdict)
+CANON_REFERENCE, CANON_INPUT = "canon_reference", "input_missing"
 
 
 def canon_class(kind: str, why: str) -> tuple[str, str] | None:  # noqa: V103 — public API for dashboard plugins
     """Hold (kind, reason) -> canonical oracle class (shared by a dashboard's log path and the piece path).
-    Rule: only clips held by the oracle's reproduction check on a GPU other than the canonical one (RTX 5090) go to a
+    Rule: only clips held by the oracle's reproduction check on a GPU other than the canonical 32 GiB reference go to a
     machine with the canonical GPU:
-      max difference > tolerance -> (CANON_5090, difference text) · length differs (reproduced trajectory length !=
-      canonical) -> (CANON_5090, '-') · bake seed missing = input missing -> (CANON_INPUT, reason) (new form
-      SEED_MISSING, old form ORACLE_SEED; not re-sent; the caller adds the reasoned hold and the alarm) · not a
-      canonical oracle (another kind, another bake, length) -> None.
+      max difference > tolerance -> (CANON_REFERENCE, difference text) · length differs (reproduced trajectory
+      length != canonical) -> (CANON_REFERENCE, '-') · bake seed missing = input missing -> (CANON_INPUT, reason)
+      (new form SEED_MISSING, old form ORACLE_SEED; not re-sent; the caller adds the reasoned hold and the alarm) ·
+      not a canonical oracle (another kind, another bake, length) -> None.
     The max-difference and length branches read older records only (see the comment above ORACLE_DIFF).
     Unknown kinds, canon_oracle reasons of unknown form, or a non-number after 'max difference' die."""
     from dexengine.record.augment import policy as AP
@@ -142,9 +143,9 @@ def canon_class(kind: str, why: str) -> tuple[str, str] | None:  # noqa: V103 �
             float(v)
         except ValueError:
             raise SystemExit(f"{CANON_HOLD} canonical oracle max difference is not a number {why[:120]!r}") from None
-        return CANON_5090, v
+        return CANON_REFERENCE, v
     if why.startswith(ORACLE_LEN):
-        return CANON_5090, "-"
+        return CANON_REFERENCE, "-"
     if why.startswith(ORACLE_SEED):
         return CANON_INPUT, why
     raise SystemExit(f"{CANON_HOLD} canonical oracle reason of unknown form {why[:120]!r}")

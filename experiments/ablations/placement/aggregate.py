@@ -7,7 +7,7 @@ Per row and clip:  accepted  = the item's status_ledger.tsv row is ADOPTED (judg
                    rows
                    wall      = p0/judged.tsv seconds (the judge's per-clip wall clock on that GPU)
 Row (d) 'ours' on the main set = the production records (folded ledger status · production gate table · production
-judged.tsv wall on shared GPUs); its like-for-like time column = the dtime rerun on RTX 3090 GPUs.
+judged.tsv wall on shared GPUs); its like-for-like time column = the dtime rerun on 24 GiB GPUs.
 Row (e) also prints the extrapolation: wall per judged cell × the desk-valid grid of that clip ([PLACE_STRATEGY]
 grid=). Every listed clip must have a record in its row: a missing one is printed and the row is marked incomplete.
 
@@ -209,7 +209,7 @@ def _row_common(s):
 
 
 def _add_production_fields(res, r, s):
-    """Row d: production records and the 3090 re-run on the dtime set (no IK count recorded)."""
+    """Row d: production records and the 24 GiB timing re-run on the dtime set (no IK count recorded)."""
     dt = res["dtime"]
     r.update(
         ik_median=None,
@@ -229,7 +229,7 @@ def _add_production_fields(res, r, s):
             "n": s["n_wall"],
         },
         gpu_3090_rerun={
-            "gpu": "RTX 3090 (two workstations), row dtime = canon judge on the dtime set",
+            "gpu": "24 GiB GPU (two workstations), row dtime = canon judge on the dtime set",
             "clips": dt["n"],
             "have": dt["have"],
             "first_clip_excluded": {
@@ -250,7 +250,7 @@ def _add_single_clip_fields(want, rec, r, s):
         if m and m["judged"] and m["grid"]:
             ex.append(m["wall"] / max(1, m["checked"] + m["pruned"]) * m["grid"])
     r.update(
-        gpu="RTX 3090 (two workstations), this ablation's runs",
+        gpu="24 GiB GPU (two workstations), this ablation's runs",
         gpu_first_clip_excluded=False,
         gpu_note="each (e) item holds one clip, so every clip is its item's first; the one-off boot cost stays in",
         gpu_s_median=_num(s["wall_med"], 1),
@@ -282,7 +282,7 @@ def paper_json(res, rec, want, fetched: Path) -> dict:
         r = _row_common(s)
         if k in ("a", "b", "c"):
             r.update(
-                gpu="RTX 3090 (two workstations), this ablation's runs",
+                gpu="24 GiB GPU (two workstations), this ablation's runs",
                 gpu_first_clip_excluded=True,
                 gpu_s_median=_num(s["wall_med_warm"], 1),
                 gpu_s_p90=_num(s["wall_p90_warm"], 1),
@@ -321,7 +321,7 @@ def main() -> int:
     for k in ("a", "b", "c"):
         res[k] = summarize(ROWNAME[k], want["main"], rec.get(k, {}))
     res["d"] = summarize(ROWNAME["d"], want["main"], prod)
-    res["dtime"] = summarize("(d) timing rerun (3090)", want["dtime"], rec.get("dtime", {}))
+    res["dtime"] = summarize("(d) timing rerun (24 GiB)", want["dtime"], rec.get("dtime", {}))
     res["e"] = summarize(ROWNAME["e"], want["ecells"], rec.get("e", {}))
     for k in ("a", "b", "c", "d", "e"):
         s = res[k]
@@ -333,7 +333,7 @@ def main() -> int:
         if k == "d":
             dt = res["dtime"]
             note = (
-                f"accept/stretch = production; wall = production shared GPUs · 3090 rerun on {dt['have']}/{dt['n']}: "
+                f"accept/stretch = production; wall = production shared GPUs · 24 GiB rerun on {dt['have']}/{dt['n']}: "
                 f"median {dt['wall_med']:.1f} s · p90 {dt['wall_p90']:.1f} s"
             ) + (f" · {note}" if note else "")
         if k == "e":

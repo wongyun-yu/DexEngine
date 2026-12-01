@@ -186,7 +186,7 @@ def _row_summary(per, a, heads, want, s, by_end, by_prod, ts):
             "search_accepted": "clips with ≥ 1 cell accepted by the search (before bake → retiming → final check)",
             "ik_checks": "cells that entered the per-cell IK feasibility check (judge_exhaust n_ex) per clip",
             "ratio": "retiming stretch of the kept clips (gate tsv) — the column of rows a–e",
-            "judge_wall": "per-clip judge wall from p0/judged.tsv on one RTX 3090 — the GPU wall column of rows a–e",
+            "judge_wall": "per-clip judge wall from p0/judged.tsv on one 24 GiB GPU — the GPU wall column of rows a–e",
             "search_wall": "wall of the strategy's search alone ([PLACE_STRATEGY] marker)",
             "kept_by_search_t": "kept clips whose first accepted cell came at search time ≤ T s",
             "kept_by_wall_t": "the same with the clip's preparation added (judge wall − search wall)",

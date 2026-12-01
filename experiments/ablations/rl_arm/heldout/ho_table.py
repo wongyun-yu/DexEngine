@@ -26,7 +26,7 @@ ALIAS = {
     "a4_ho": "HO_a4r14_ho64_pol_jf1600r2",
     "zero_k64": "HO_a0r21_k64_zero_jf1600r2",
 }
-#: in-distribution values the criteria compare against (training 64 clips · RTX 3090 · ablation_table.json)
+#: in-distribution values the criteria compare against (training 64 clips · 24 GiB GPU · ablation_table.json)
 IN = {"a0_k64": 0.8964, "a4_k64": 0.8379, "noise": 0.004}
 
 

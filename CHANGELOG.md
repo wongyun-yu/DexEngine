@@ -54,6 +54,9 @@ v0 reproduces the code that generated the released v0 data:
   "render-only object index missing … run the generator first"). The hands are derived from the base layers: the axis
   hand when it has base trees, otherwise the one hand of the root; any other root dies, and a clip that cannot be
   measured writes nothing and stops the run. An index already present is used as it is.
+- **Canonical oracle class:** `dexengine.record.chain.canon_class` returns the class `canon_reference` (constant
+  `CANON_REFERENCE`) for a clip that goes back to the canonical reference machine; the class and its constant were
+  named after that machine's GPU. Nothing in this tree calls the function or stores the class.
 
 ### Known limits
 
