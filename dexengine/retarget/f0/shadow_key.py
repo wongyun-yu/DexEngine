@@ -378,7 +378,8 @@ def _feed_obj_acted(_feed, clip: str, stage_src: Path, wrist_dirs: dict, dataset
     roots = {Path(wrist_dirs[s]).parent for s in sides}
     if len(roots) > 1 or any(Path(wrist_dirs[s]).name != f"wrist_poses_{s}" for s in sides):
         raise ValueError(f"[F0_OBJ] wrist caches outside one <root>/wrist_poses_<side>/ layout: {wrist_dirs}")
-    acted = R.obj_acted_part(clip, stage_src, roots.pop(), dataset, sides) if sides else ""
+    F = _f0_mod()
+    acted = R.obj_acted_part(clip, stage_src, roots.pop(), dataset, sides, hand=F.HC.name) if sides else ""
     if acted:
         _feed("obj_repair", f"obj_repair|{acted}\n".encode())
 

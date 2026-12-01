@@ -106,7 +106,7 @@ def finish_dp_and_write(
     if n_all:
         q0 = torch.tensor(np.stack(cand_q), dtype=DT, device=DEV)
         idxf = torch.tensor(np.repeat(np.arange(T), [c for _, c in cand_of]), dtype=torch.long, device=DEV)
-        qp, pe, red, mg = ik._dls(Tt[idxf], a.polish_iters, DLS_LAMBDA, 0.0, q0)
+        qp, pe, red, mg = ik._dls_fast(Tt[idxf], a.polish_iters, DLS_LAMBDA, 0.0, q0)
         ok = ((pe < POLISH_OK_POS_M) & (red < POLISH_OK_ROT_DEG)).cpu().numpy()
         qp = qp.cpu().numpy()
         mgc = mg.cpu().numpy()
@@ -118,7 +118,7 @@ def finish_dp_and_write(
         print(f"[stage_dp] {a.sequence}/{a.side}: no valid candidate after polish — failed", flush=True)
         return 3
     # Final polish (warm start from the path) + errors
-    qf, pef, redf, mgf = ik._dls(Tt, a.final_iters, DLS_LAMBDA, 0.0, torch.tensor(q_dp, dtype=DT, device=DEV))
+    qf, pef, redf, mgf = ik._dls_fast(Tt, a.final_iters, DLS_LAMBDA, 0.0, torch.tensor(q_dp, dtype=DT, device=DEV))
     qf = qf.cpu().numpy()
     pef = pef.cpu().numpy()
     redf = redf.cpu().numpy()
@@ -187,16 +187,22 @@ def _reuse_seed(P_ins, qr, ik, Tt, a, torch, DT, DEV):
     return q_seed
 
 
+def _weighted_err_mm(pef, qf, VST, BUDGET, a, FF):
+    if len(pef) > 1:
+        return VST.weighted_p99(pef * 1000, qf, BUDGET, a.safety, floor=FF)
+    return float(np.percentile(pef, 99) * 1000)
+
+
 def _borderline_repolish(ik, Tt, a, torch, qf, DT, DEV, VST, BUDGET, FF, _e, _st2, pef, redf, _reuse_ok):
     """One more polish with REPOLISH_ITERS_MULT × the iterations, adopted only when it passes; else the clip goes to the
     DP path."""
     # only on success (it never adds rejections).
-    qf3, pef3, redf3, _ = ik._dls(
+    qf3, pef3, redf3, _ = ik._dls_fast(
         Tt, a.final_iters * REPOLISH_ITERS_MULT, DLS_LAMBDA, 0.0, torch.tensor(qf, dtype=DT, device=DEV)
     )
     qf3 = qf3.cpu().numpy()
     pef3 = pef3.cpu().numpy()
-    _e3 = float(np.percentile(pef3, 99) * 1000)
+    _e3 = _weighted_err_mm(pef3, qf3, VST, BUDGET, a, FF)
     _st3 = VST.total_stretch(qf3, BUDGET, a.safety, floor=FF)
     if _e3 <= a.max_err_mm and _st3 <= a.max_stretch:
         print(
@@ -326,16 +332,16 @@ def reuse_or_collect_then_dp(
         # Reuse holds only on the wrist **before retiming** (a retimed tree would give tens of "inserted" frames).
         q_seed = _reuse_seed(P_ins, qr, ik, Tt, a, torch, DT, DEV)
         q_pin = np.array(q_seed, dtype=np.float64)  # the judge trajectory — read by the pinned re-solve
-        qf, pef, redf, _mg = ik._dls(Tt, a.final_iters, DLS_LAMBDA, 0.0, torch.tensor(q_seed, dtype=DT, device=DEV))
+        q_seed_t = torch.tensor(q_seed, dtype=DT, device=DEV)
+        qf, pef, redf, _mg = getattr(ik, "_dls_fast", ik._dls)(Tt, a.final_iters, DLS_LAMBDA, 0.0, q_seed_t)
         qf = qf.cpu().numpy()
         pef = pef.cpu().numpy()
         redf = redf.cpu().numpy()
         _flip = ""
         if T > 1:
-            qf, pef, redf, _flip, _ = arm_flip_fix(
-                a, ik, Tt, qf, pef, redf, torch, VST, BUDGET, FF, lambda e, q: float(np.percentile(e, 99)), site="reuse"
-            )
-        _e = float(np.percentile(pef, 99) * 1000)
+            _ef = lambda e, q: VST.weighted_p99(e, q, BUDGET, a.safety, floor=FF)  # noqa: E731
+            qf, pef, redf, _flip, _ = arm_flip_fix(a, ik, Tt, qf, pef, redf, torch, VST, BUDGET, FF, _ef, site="reuse")
+        _e = _weighted_err_mm(pef, qf, VST, BUDGET, a, FF)
         _st2 = VST.total_stretch(qf, BUDGET, a.safety, floor=FF)
         if _e > a.max_err_mm or _st2 > a.max_stretch:
             # Borderline re-polish: a trajectory the judge approved can exceed the threshold by a few mm after the

@@ -4,6 +4,338 @@ Every version lists its changes in behaviour or output against the version befor
 written here in the same commit as the code that makes it. Changes that leave every output unchanged are listed last
 in their version.
 
+## v0.2.1 (from v0.1)
+
+v0.2.1 is an acceleration release: all four stages run faster and in less memory, and defects found on the way are
+fixed. Speed was chosen over bit-identical outputs. Results are not byte-for-byte those of v0.1; the entries below
+name every place where a number, a file, a log line or a default changes, and the switch that restores the v0.1 path
+where one exists. The rules of the data generation are the same; one margin changes (the torso filter's, by 10 µm on
+CUDA). Changes that leave every output unchanged are listed last.
+
+### Speed
+
+- **Stage 3 (RL training), measured for this release** between v0.1 and this version on one host, one 32 GiB GPU,
+  one 60-clip bimanual bundle, default launch of each, iterations 50 to 198: 6.6 s per iteration in v0.1 and 3.8 s
+  in v0.2.1, about 1.7 times faster.
+- **Reported during development, against the code before it and not measured again for this release:** two bundles
+  on one GPU of 48 GiB or more (`python -m dexengine.cluster run`) gave about 2.5 times the bundles per GPU-hour of
+  one single-process bundle per GPU; the stage 2 placement judge took about 19 % less wall time and about 30 % less
+  GPU memory on 15 clips; in stage 4 the rig calibration ran about 2.3 times and the preview encoding about 2.7
+  times faster.
+- Stage 1 has no end-to-end figure; its changes are in single steps (the frame-0 kernels' build, the HOT3D touch
+  labels, the wrist rotation rows).
+
+### Stage 1: retargeting
+
+- **Frame-0 repair on the GPU** (`dexengine/retarget/f0/gpu_specs.py`): the Warp kernels are built with FMA
+  contraction on. v0.1 built them with it off, so that the result did not depend on the GPU generation; with it on,
+  sums can differ from v0.1 and between GPU generations in the last bits, which can change an evaluation count.
+  `DEXENGINE_F0_STRICT_FP=1` builds them as v0.1 did. The wrist rotation rows (`wrist_R_rows`) are computed in one
+  batch and differ from the per-row path by at most about 1e-15. The engine tag is unchanged (`f0_gpu_v4`).
+- **Identity test of the frame-0 expansion** (`dexengine/retarget/f0/gpu_eval.py`): the test uses a fixed non-zero
+  probe vector; v0.1 expanded the first candidate row and compared it with itself, so a row the expansion leaves
+  unchanged (all zeros, for example) made a coupled hand count as an identity expansion.
+- **Contact arrays of a one-hand embodiment** (`dexengine/retarget/contact/detect.py`): `contact_right` and
+  `contact_left` have 5 columns and `contact_pos_*` is (5, 3) for `right` and `left` too (the absent hand is zero);
+  before, a one-hand run wrote the 10-column array.
+- **`prejudge --hand`** (`dexengine/retarget/f0/prejudge.py`) also sets `DEXENGINE_HAND` and the frame-0 modules'
+  hand configuration; in v0.1 it chose the spec folder only, so a `--hand` other than the environment's hand ran the
+  repair with the environment's hand.
+- **Object joint in the IK tracker** (`dexengine/retarget/ik/solve.py`): the start pose of a tracked object is
+  written at the free joint of its body, found by name; v0.1 wrote the last 7 (or 14) entries of the state. When a
+  tracked object has no free joint of its own, the v0.1 layout is still used.
+- **HOT3D touch labels** (`dexengine/data/readers/hot3d_touch.py`): the fingertips are moved into the object frame
+  and all frames of an object are measured against one tree of its surface points, where v0.1 built a tree of world
+  points per frame. Distances differ in the last bits, so a distance exactly at the contact threshold can fall on the
+  other side.
+
+### Stage 2: IK grounding
+
+- **Torso filter on CUDA** (`dexengine/placement/collision/torso_torch.py`, `torso_warp.py`): a float32 Warp kernel
+  replaces the float64 path. The returned distance differs from the float64 one by about 1e-6 m; the skip distance
+  and the lower-bound margin are widened by 10 µm (`FP32_SKIP_MARGIN_M`) with the aim that no pose is skipped that
+  the float64 path examined. `DEXENGINE_TORSO_FP64=1` runs the v0.1 path.
+- **SDF interpolation on CUDA** (`dexengine/placement/collision/sdf_grid.py`): float32 `grid_sample` replaces the
+  float64 eight-corner read. `DEXENGINE_SDF_FP64=1` runs the v0.1 path.
+- **Cross-repair filter** (`dexengine/placement/repair/xr_kernels.py`, `xr_gpu.py`): the GPU kernel only certifies
+  separation (GJK); every pair it does not certify is measured on the CPU by the same rule as before.
+  `DEXENGINE_XR_GPU_DIRECT=1` (default off) uses the GPU distances and witnesses directly and gives other values.
+- **Coarse path** (`dexengine/placement/coarse_path/`): the backtrack and the gap interpolation of the dynamic
+  program are O(T) (same values); the IK inside it, in the judge's tracking and in the reach-map build
+  (`dexengine/placement/reach_map/build.py`) calls the solver's fast path (`_dls_fast`: same maths, fewer launches;
+  equality with the plain path is stated by the code, not measured for this release); the error of the third polish
+  pass and of `--reuse-npz` is the weighted 99th percentile (`stretch.weighted_p99`), where it was the plain one. The
+  reach-map identity check is remembered while the map's `meta.npz` and the sampled wrist inputs keep their inode,
+  mtime and size.
+- **Judge tracking** (`dexengine/placement/judge/track.py`): the tracking state stays on the GPU and the
+  unreachable test compares in float32; a value exactly at the limit can fall on the other side.
+- **Judge margin sum** (`dexengine/placement/judge/search.py`): the reach-map margins are summed in float64 and cast
+  once to float32 on the CPU and the GPU path alike; the secondary sort key can differ from v0.1's float32 running
+  sum in its last bits.
+- **`wrist_poses --sequence`** (`dexengine/placement/fk/wrist_poses.py`) matches the sequence name exactly; it was a
+  substring match. Its output is written to a temporary file and renamed; the re-selection record and the
+  cross-repair ledger are appended under a file lock.
+
+### Stage 3: several workers on one GPU
+
+- **Split and merge** (`dexengine/rl/launch/mps.py`, `dexengine/rl/train/mps_ipc_ppo.py`): a single-GPU training run
+  of `NE` environments is split into `W` synchronized worker processes of `NE // W` environments each on the one GPU,
+  under a private CUDA MPS daemon. Rank 0 runs one update on the merged rollout of all ranks, with the mini-batch
+  count of one process, and copies the new weights and scaler statistics to the workers (the repository's test
+  bounds the difference from a one-process update at 1e-6 on parameters). Rank 0 writes the training log, the
+  checkpoints, the ledger and the W&B run; ranks `1..W-1` write `<stem>_rank<r>.log`. PhysX buffer overflows are
+  checked in every rank's log. The per-step diagnostics count rank 0's environments only, and their progress sum is
+  accumulated in float32. `--mps-workers N` (`MPS_WORKERS=N`) states `W`; `--mps-workers 1` is one process as in
+  v0.1. Judge, render and replay launches and multi-GPU runs stay at one process, and a stated `W > 1` for them
+  dies, as does a `W` that is not an integer >= 1. Without `nvidia-cuda-mps-control` on the PATH a default launch
+  falls back to one process and says so; a stated `W > 1` dies.
+- **More clips than environments per worker dies** (`dexengine/rl/tasks/mdp/trajectory/manager.py`): with the static
+  clip assignment every rank needs at least one environment per clip, so a bundle with more clips than `NE // W`
+  stops at the env build with the two ways out (fewer workers, more environments). A launch that ran in v0.1 at one
+  process can meet this at the default `W`.
+- **Default `W`** (`mps.auto_workers_for_gpu`, marker `[MPS_LAUNCH]`): a training launch that states no `W` runs 4
+  workers when `NE >= 2048` is divisible by 4, the GPU has at least 28,000 MiB free and the launch does not share
+  the GPU with another bundle (`DEXENGINE_GPU_SLOTS` above 1 always gives 2); otherwise 2 (also when the GPU's
+  memory cannot be read), and 1 when `NE` is odd. A bimanual launch reuses the memory reading `wait_gpu` makes. The
+  resolved `W` is recorded in `<run>_cmd.txt` (`RECIPE::MPS_WORKERS`) and reused by an automatic resume and by queue
+  retries.
+- **Bundles per GPU** (`python -m dexengine.cluster run`, `dexengine/cluster/runner.py`): `--gpu-mode
+  throughput|single` (default `throughput`) and `--slots-per-gpu auto|N` (default `auto`), for every job that asks
+  for one GPU. In `throughput` mode a GPU runs two bundles when 90 % of its total memory holds two times 20,500 MiB
+  and 85 % of the host memory per GPU holds two times 28 GiB (never more than two); each bundle then runs 2 workers.
+  The two share one MPS daemon per GPU that the runner starts, each with a private JIT cache and `TMPDIR`,
+  `--slot-stagger-s` seconds apart, and without the launch's wait for free GPU memory (`BI_NEED_MIB=0`). Without
+  `nvidia-cuda-mps-control` the runner falls back to one bundle on that GPU and says so. In `single` mode every GPU
+  runs one bundle. For two bundles, and in `single` mode, the runner passes the mode and the slot count to the
+  launch (`DEXENGINE_GPU_MODE`, `DEXENGINE_GPU_SLOTS`); it passes the GPU its daemon is pinned to
+  (`DEXENGINE_MPS_PINNED_GPU`), so a bundle on a GPU other than the host's device 0 finds it. A launch whose GPU is
+  not the pinned one, or that gets the pin without the daemon's pipe directory, dies. `scripts/stage3_rl.py
+  --gpu-mode` states the mode of a direct launch, where it is printed and checked only; an unknown mode dies.
+- **Memory** (`dexengine/rl/tasks/scene/object_pin.py`, `dexengine/rl/cli.py`, `dexengine/rl/launch/process.py`):
+  the pin table is built in row chunks sized by the collision hull's vertex count and the disc count (same values),
+  and the one-time scratch of the build and of the shared rollout is returned to the driver. Trainer processes
+  default to `TORCHINDUCTOR_COMPILE_THREADS=1`, `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=131072` (a value in
+  the caller's environment wins). A worker's CPU threads are the cgroup's CPUs divided by workers x slots. Each rank
+  keeps its Inductor and Warp caches under `DEXENGINE_JIT_CACHE_DIR` (default `~/.cache/dexengine`).
+
+### Stage 3: changes in numbers
+
+- **Training rollout in bfloat16** (`dexengine/rl/agents/token_policies.py`): the token trunk runs the training
+  rollout and the deferred value pass under bfloat16 autocast and `torch.compile`, as the update pass already did;
+  `DEXENGINE_TOKEN_EAGER_FP32=1` keeps the rollout in float32. Judge and frozen-replay rollouts stay in float32
+  (`DEXENGINE_TOKEN_FROZEN_BF16=1` opts in), so a checkpoint is judged and replayed as before.
+- **Optimizer** (`dexengine/rl/agents/per_side_ppo.py`, `ppo_fast.py`, `dexengine/rl/train/klsafe_ppo.py`,
+  `dexengine/rl/train/agent_build.py`): the fused CUDA Adam (plain Adam when a loaded checkpoint's optimizer state
+  has no fused buffers), policy and value backward passes one after the other, compiled loss and GAE. From the
+  second epoch on, with the fused Adam, the KL early stop is evaluated on the GPU every 4 mini-batches; the epoch
+  and mini-batch at which it breaks are those of v0.1's rule.
+- **Arm IK** (`dexengine/rl/tasks/mdp/actions/ik_warp.py`): a Warp damped-least-squares solver with the reference
+  lead fused replaces the Isaac Lab controller call. Joint targets agree with the previous solver to a mean
+  difference below 5e-5 rad on the repository's test case (`tests/rl/test_perf_parity.py`); they are not
+  bit-identical.
+- **Object friction ramp** (`dexengine/rl/tasks/mdp/events/randomization.py`): while the ramp runs the friction is
+  written every 16 steps, where it was written every step; the first and the final value are exact.
+- **Tracking and fingertip gates** (`dexengine/rl/tasks/mdp/terminations/task.py`, `hand.py`): with a lag window the
+  object rotation gate compares the quaternion dot product with the cosine of half the threshold and the position
+  gate compares squared distances; the fingertip gate compares squared distances with a float32 threshold. The
+  conditions are the same; a value exactly at a threshold can fall on the other side. Training terminations and the
+  judge read these gates.
+- **Nearest surface point of a fingertip** (`dexengine/rl/tasks/mdp/tip_surface_gpu.py`): a Warp kernel that rotates
+  the five tips into the object frame replaces `torch.cdist` over all 2,048 surface points in the world frame. The
+  squared distance is within about 3e-8 m of float64, so the chosen point can differ from v0.1 where `torch.cdist`'s
+  expansion error (about 3e-4 m) exceeded the gap between two near-equidistant candidates; the new point is the
+  closer one. Non-finite inputs give `NaN`; without CUDA the old path runs.
+- **Object rotation reward** (`dexengine/rl/tasks/mdp/rewards/task.py`): the angle comes from the quaternion dot
+  product (same value, less float32 rounding near zero: up to about 4.6e-3 per sample at angle 0).
+- **Masses** (`dexengine/rl/tasks/mdp/physx_props.py`) are written after a float32 round trip through the inverse
+  (`1/(1/m)`), the value PhysX returns for a mass; it can differ from the value v0.1 wrote in the last bit.
+- **Empty slots and collision groups** (`dexengine/rl/tasks/scene/collision_obj_off.py`,
+  `collision_extra_slots.py`, `collision_filter.py`, `extra_slot_audit.py`, `dexengine/rl/env_setup/supports.py`):
+  the exclusion between extra slots and the main object uses per-environment collision groups, and so does the
+  exclusion between the two arms' robots when every link pair of the two is excluded and the scene is not replicated
+  (otherwise filtered pairs as before); an empty hidden extra slot is no longer in the filtered pairs (the audit
+  expects `empty:ON`), and the stand-in of an empty support slot spawns with collision off. An env whose collision
+  groups are still pending after authoring dies at load.
+- **Arm feed-forward of two arms in one articulation**
+  (`dexengine/rl/tasks/mdp/actions/residual_ik_feedforward.py`): each arm writes the effort of its own joints;
+  before, the second arm's write covered every arm joint and with it the first arm's feed-forward torque (the effort
+  modes `torque` and `both`; the default `lead` mode writes gravity compensation only, which both arms computed
+  alike). Each arm keeps its own jerk buffer (they shared one). The logged jerk divides by the physics step cubed,
+  where it used the env step.
+- **`--strip_power_reward 1`** (`dexengine/rl/train/overrides_wrist_pose.py`) strips the left arm's power term
+  (`power_left`) too; before, a bimanual run kept it.
+- **Ramps after an in-training evaluation** (`dexengine/rl/train/frozen_eval_state.py`): the gravity ramp length and
+  the friction-ramp state are saved and restored around the evaluation; before, the ramp length was overwritten
+  first. The recipe runs without in-training evaluation, so a recipe launch is not affected.
+- **Clip length by environment** (`dexengine/rl/tasks/env_objects.py`, `dexengine/rl/tasks/mdp/events/reset.py`,
+  `dexengine/rl/tasks/scene/extra_slots.py`): the frame clamp reads the clip length of the environment; a process
+  that loads a subset of the clips (render, evaluation) could clamp at another clip's length before. Training is the
+  same.
+- **Hand contact sensor in training and judging** (`dexengine/rl/app.py`, `strip_redundant_hand_contact`): the
+  multi-body `{side}_hand_contact` sensor is left out of training and judge scenes when the five fingertip sensors
+  cover it; record, replay and render keep it. The observation then reads the five fingertip sensors and dies when
+  one of them is not on the expected fingertip body. The contact audit (`dexengine/rl/eval/contact_diag.py`) sums the
+  fingertip sensors in that case, and reads the left hand's own sensor (it read the right hand's).
+
+### Stage 3: files and log lines
+
+- **`best_agent.pt` is not written by a launcher training**: the launcher trains without in-training evaluation, and
+  such a run no longer lets skrl save its reward-based best checkpoint (`dexengine/rl/train/post_hook.py`). The
+  numbered checkpoints are as before, written by one background thread with an atomic rename
+  (`dexengine/rl/train/async_ckpt.py`). A checkpoint is handed to the writer only after the update passed the
+  non-finite check; the checkpoint of a non-finite update is dropped and never reaches the disk.
+- **Per-step log extras**: skrl no longer records the env's `log` extras every step
+  (`dexengine/rl/train/trainer_build.py`); the snapshot at every checkpoint interval reads them, on rank 0 and for
+  rank 0's environments only. Worker ranks show no progress bar.
+- **Guard markers** (`dexengine/rl/tasks/guards.py`): `[FH_NAN_RESET]` and the absurd-step marker print one summary
+  line at every 256th step that had events since the last one (events and environments since then, totals; the
+  absurd-step line also sample environments, their clips and the names of the checked terms). v0.1 printed the first
+  50 events and every 100th after, each with its environments, the term that fired, whether it was non-finite or
+  absurd, and the number of elements made finite; these are no longer printed, and events after the last 256th step
+  of a run are not reported. The values made finite are the same.
+- **Launch records and restarts**: `<run>_cmd.txt` holds `RECIPE::MPS_WORKERS`; a training restarts by itself on an
+  out-of-memory line in any worker's log (`dexengine/rl/launch/training.py`).
+- **New log lines**: `[SELF_PEN_CACHE] hit=…` (stderr), `[TRAIN_SCENE] … removed`, `[SPLIT_OFF] … planned
+  collision groups`, `[PRE_PARSE] obj-off/split-off … groups done`, and the record render's `… 0/N` head line
+  before the first frame.
+
+### Scene: look D in every scene
+
+- Look D is part of every scene. The env class every gym id uses (`dexengine.rl.tasks.env_base.EvalEnv`) applies it
+  through one builder (`dexengine.rl.env_setup.scene_look`) once the scene is built and cloned and before physics
+  starts, in training, judging, the stage-1 trajectory record and every render. The record session and the pose still
+  read the look the build applied (`look_d.applied`) and no longer apply one. The look layer adds no physics: the
+  props' physics schemas are removed by a prefix rule (`Physics*`, `Physx*`) before physics parses the stage, and
+  `tests/record/test_scene_look.py` checks every prim the layer adds and the physics materials of the colliders.
+  Every desk of a scene shares one desk material (`look_desk`, was `look_desk_<i>` per desk); `render_meta`'s
+  `desk_tile_m` holds one value and a new `desks` count.
+- New switch `look_train_lite` (`DEXENGINE_LOOK_TRAIN_LITE`, default off; the training recipe
+  `configs/rl/recipe.yaml` sets it on): training and judge processes then leave out the visual-only parts listed in
+  `look_d.TRAIN_LITE_DROP` (ceiling, materials, LED panels, baseboards, props) and the visual desk mesh, and read no
+  look mirror; physics is the same (the desk's colliders stay). Replay, the stage-1 trajectory record and every
+  render always build the full look: the launcher sets the switch off for them, and such a process dies when it is
+  on. Records written before the switch read it as off.
+- With the switch off, training and judge processes read look D's MDLs and props from the look mirror, like the desk
+  they already read.
+- Drawing processes (the render and replay dumps, the frozen-render judge dump) use the training PhysX GPU buffer
+  values: the switch `physx_lite` (`DEXENGINE_PHYSX_LITE`) is removed. Given on (a launch or trainer environment,
+  `--set`, a record) it dies with the reason (`dexengine.rl.tasks.switches_removed`); a record that holds it off loads
+  without it, and the closed-loop evaluation's preparation no longer accepts a difference in it. A drawing process
+  therefore takes more GPU memory than before.
+
+### Stage 3: float settle pin
+
+- A clip whose object reference drifts above its support before the first touch no longer dies at env build. The
+  training pin now raises only when it lowers the object by more than `FLOAT_SETTLE_MAX_M` at the rest frame (first
+  touch - 1), the frame where the data statement measures the gap; lowerings above the cap at earlier frames are
+  counted in the first pin line (`> cap n`). The lowering amount is unchanged, so a clip that trained in v0.1 trains
+  the same.
+
+### Stage 4: recording
+
+- **Brightness early abort** (`dexengine/record/looks/rev.py`, `dexengine/record/render/episode.py`,
+  `clip_phases.py`): in a per-look session, a brightness attempt whose probe frame fails the gate and for which the
+  gate lists a next exposure stops at that frame (log line `early abort at <i>/<n>`), where it rendered the whole
+  clip. Such an attempt has `probe_aborted: true` in `render_meta.json`, the line `[COLLECT_RENDER] DONE …
+  probe_aborted=True`, and no video, depth or `head_view.npz`. When every attempt is out of range and the closest one
+  was stopped, that exposure is rendered once in full; the record's `exhausted` then refers to the attempt taken.
+  `DEXENGINE_BRIGHTNESS_EARLY_ABORT=0` renders every attempt in full.
+- **Rig pose refresh** (`dexengine/record/render/rig.py`, `clip_session.py`): where the rig rendered two frames to
+  bring body poses up to date (the pitch fit, the ego pose read, the head frame, the view check) it now updates the
+  articulation kinematics without rendering. The renderer therefore enters the first recorded frame with fewer
+  frames behind it; colour frames are not expected to be bit-identical to v0.1's. The look settle measures its frame
+  difference on the GPU in float32 (`dexengine/record/looks/look_settle.py`); the recorded drift can differ in its
+  last digits.
+- **Depth check** (`dexengine/record/render/writer.py`): the depth stream is written through `zstd` and checked with
+  the archive's integrity test, where v0.1 decoded it and compared it with the frames; the `DONE` line says `zstd
+  integrity checked` where it said `round trip equal`. The stream carries the same `.npy` header and frames (the
+  decoded depth was reported equal during development).
+- **Preview depth video** (`dexengine/record/store/preview.py`): encoded with `-preset veryfast -threads 4`.
+- **Partner rollout** (`dexengine/record/rollout/partner.py`): on CUDA the minimum separation is a float32 Warp
+  kernel, and a contact-buffer overflow stops the rollout at its end, where it stopped at the step.
+- **Self-penetration cache** (`dexengine/placement/collision/self_pen.py`, read by the record's store): measurements
+  are kept in a SQLite file outside the data root, `$XDG_CACHE_HOME/dexengine/self_pen_v2.sqlite` (under
+  `~/.cache/dexengine` when `XDG_CACHE_HOME` is unset), keyed by the URDF, the meshes, the measuring code and the
+  joint table.
+  `DEXENGINE_SELF_PEN_CACHE` moves the file, `DEXENGINE_SELF_PEN_NO_CACHE=1` turns it off; the store's manifest check
+  measures again without it.
+- **Augment sessions** (`dexengine/record/augment/`): the bake pool is shared by the clips of a bundle and reused
+  only for the same bake environment (`DEXENGINE_AUG_SHARED_POOL=0` starts one per clip); `run.json` has a new field
+  `ok`, and a session that hung at close but whose outputs passed is not run again. The duplicate-driver guard
+  recognises the driver's own command line.
+- **Store** (`dexengine/record/store/`): parquet columns are built from the flat array without a Python list (same
+  type) and a video's features come from one decode; the lookup of ffmpeg / ffprobe (PATH, else `~/.local/bin`;
+  missing is an error) lives in one module, `dexengine.record.ff_tools`.
+- The camera-only load of a clip's original (`orig_camera`) skips supports, markers and extras when no look is
+  measured on it.
+
+### Rendering: a spacer in the RB-Y1 + SharpA Wave mount (render only)
+
+- The render body of RB-Y1 + SharpA Wave showed 16 mm of empty space between the arm flange and the hand: the mount's
+  clearance, for which the hand's maker publishes no part (its flange is the hand root). The mount now declares two
+  render parts that fill it, a ring body and a thin band in its waist (`configs/robots/mounts/rby1+sharpa_wave.yaml`,
+  meshes `assets/robots/mounts/rby1+sharpa_wave/*.stl`). They are designed in this repository
+  (`dexengine/robots/mount_parts.py`, `--write` / `--check`), not measured from a real part. As every render part
+  they reach the render body and the render URDF only: no collider, no mass, no joint, and the mount transform is the
+  same, so training, judging and placement do not change. Renders of this robot differ from earlier ones at the wrist,
+  and its render body has to be built again before the next record render (the render-plate parity refuses a body
+  without the declared parts).
+
+### Code changes with unchanged outputs
+
+- Stage 1: thread-local Pinocchio data and locked caches in the frame-0 and object code; the frame-0 kernels are
+  built without backward code.
+- Stage 2: forward kinematics through `mj_kinematics`, the palm check's loop order; `scripts/stage2/bake_drive.sh`
+  exports the interpreter it names.
+- Stage 3: cached tables of reference derivatives and body poses (`trajectory/reference.py`, `bodies.py`), one
+  write per reset for hand and arm, finger targets applied once per env step, cached PhysX property buffers, sensor,
+  pose and observation caches keyed by the step, aliased articulations written once per step (`artic_dedup.py`), the
+  non-finite guard as one fused norm (`train/nonfinite_guard.py`), GPU accumulation of skrl's tracked statistics
+  (`agents/track_fast.py`), a trajectory-file cache (`eval/traj_file.py`), a wider overflow pattern
+  (`launch/process.py`), and PhysX GPU buffers sized with the environment count (`physx_buffers.py`: outputs are the
+  same as long as no buffer overflows, which every rank's log is checked for). Of these,
+  `tests/rl/test_perf_parity.py` checks the reference-table cache bit for bit, the articulation de-duplication by
+  call count, the tracked statistics to 1e-6, and the checkpoint thread and the overflow pattern by behaviour. The
+  other items are equal by construction and have no test in this repository.
+- Runtime: the Warp import is cached and the compiler's `TMPDIR` scope is skipped once the kernels are built
+  (`dexengine/core/runtime_env.py`).
+
+### New environment switches
+
+| Switch | Default | Effect |
+|---|---|---|
+| `MPS_WORKERS` (`--mps-workers`) | unset: 2 for a single-GPU training, raised to 4 by the rule above; 1 otherwise | workers of a single-GPU training |
+| `DEXENGINE_GPU_MODE` (`--gpu-mode`) | `single` for one bundle | plans the bundles per GPU in the cluster runner; printed and checked only in a direct launch |
+| `DEXENGINE_GPU_SLOTS` | `1` | bundles sharing this GPU (set by the cluster runner) |
+| `DEXENGINE_MPS_PINNED_GPU` | unset | GPU of the runner's shared MPS daemon (set by the cluster runner) |
+| `DEXENGINE_JIT_CACHE_DIR` | `~/.cache/dexengine` | root of the per-rank Inductor and Warp caches |
+| `DEXENGINE_MPS_RANK0_PPO` | `1` | `0` = each rank runs its own distributed update |
+| `DEXENGINE_LOOK_TRAIN_LITE` | off (recipe: on) | training and judge scenes without look D's visual-only parts |
+| `DEXENGINE_TOKEN_EAGER_FP32` | `0` | `1` = training rollout in float32 |
+| `DEXENGINE_TOKEN_FROZEN_BF16` | `0` | `1` = judge and frozen replay in bfloat16 |
+| `DEXENGINE_F0_STRICT_FP` | `0` | `1` = frame-0 kernels without FMA contraction (v0.1) |
+| `DEXENGINE_TORSO_FP64` | `0` | `1` = float64 torso filter (v0.1) |
+| `DEXENGINE_SDF_FP64` | `0` | `1` = float64 SDF interpolation (v0.1) |
+| `DEXENGINE_XR_GPU_DIRECT` | `0` | `1` = cross-repair uses GPU distances directly |
+| `DEXENGINE_SELF_PEN_CACHE` | `$XDG_CACHE_HOME/dexengine/self_pen_v2.sqlite` | self-penetration cache file |
+| `DEXENGINE_SELF_PEN_NO_CACHE` | `0` | `1` = no self-penetration cache |
+| `DEXENGINE_AUG_SHARED_POOL` | `1` | `0` = one bake pool per clip |
+| `DEXENGINE_BRIGHTNESS_EARLY_ABORT` | `1` | `0` = every brightness attempt rendered in full |
+
+Set by the launcher for its workers, not meant to be set by hand: `DEXENGINE_INTRA_GPU_MPS`,
+`DEXENGINE_AUG_BAKE_POOL`, `DEXENGINE_AUG_BAKE_ENV_KEY`. Removed: `DEXENGINE_PHYSX_LITE` (dies when given on).
+
+### Known limits
+
+- A multi-worker training launch picks its rendezvous port by probing the loopback address only
+  (`dexengine/rl/launch/mps.py`, `_free_port`). On a host where another process holds that port on another address
+  the launch dies at its start with `EADDRINUSE`; launching again works.
+- Two bundles per GPU on GPUs with more than 48 GiB keep the 48 GiB plan (two bundles at 2 workers); larger plans
+  were not measured.
+- The friction ramp's 16-step interval has no switch.
+- The frame-0 engine tag did not change with the FMA default; the build in use is printed in the run's log
+  (`fuse_fp=`).
+
 ## v0.1 (from v0)
 
 v0.1 is v0 with the changes below. Each line states a change in behaviour or output; changes that leave every output

@@ -48,6 +48,11 @@ DRAW_MODES_DUMP_ONLY = (
 )
 
 
+#: Default intra-GPU CUDA MPS worker count for eligible single-GPU training launches (1-bundle Split & Merge:
+#: `2 × NE//2 = NE` on 1 GPU). Non-train modes and multi-GPU launches default to 1; pass `MPS_WORKERS=1` to opt out.
+DEFAULT_TRAIN_MPS_WORKERS = 2
+
+
 @dataclasses.dataclass
 class Request:
     """One launch. `overrides` are recipe knobs (configs/rl/recipe.yaml keys); `env` holds the caller's DEXENGINE_*
@@ -78,6 +83,9 @@ class Request:
     dry_run: bool = False  # write the trainer argv + env dumps instead of launching (DRYRUN=1 or DUMP_ONLY=1)
     preflight: bool = False  # the dry run starts each trainer in preflight mode (DRYRUN=1 · PREFLIGHT_MODES)
     need_mib: int | None = None  # free GPU memory to wait for before a launch (None = mode default)
+    mps_workers: int | None = None  # None -> DEFAULT_TRAIN_MPS_WORKERS for single-GPU train, else 1
+    mps_workers_explicit: bool = False  # True when caller explicitly passed MPS_WORKERS / --mps-workers
+    mps_workers_resolved: bool = False  # True once live VRAM / manifest W selection is locked for this run
     switches_from: str = ""  # judge/render: the training run's switches record
     root: Path = REPO_ROOT  # code tree the trainer runs from (its logs/ and overfit/ live here)
 
@@ -91,7 +99,18 @@ class Request:
                 raise RecipeError(f"{k} is required (no default)")
         if not self.seq_dir:
             raise RecipeError("seq_dir (SEQ_DIR) is required (no default)")
+        if self.mps_workers is None:
+            self.mps_workers = DEFAULT_TRAIN_MPS_WORKERS if (self.mode == "train" and "," not in self.gpu) else 1
+        else:
+            self.mps_workers_explicit = True
         self._check_mode_inputs()
+        self._check_gpu_mode()
+
+    def _check_gpu_mode(self):
+        from dexengine.rl.launch import mps as _mps  # noqa: PLC0415
+
+        if _mps.GPU_MODE_ENV in self.env:
+            _mps.gpu_mode_from_env(self.env)
 
     def _check_mode_inputs(self):
         """Inputs that only one mode (judge / render / one-hand judge) reads must not reach another mode."""
@@ -114,6 +133,13 @@ class Request:
         if (self.mode in ("render", "replay") or self.frozen_render_out) and not self.dry_run:
             what = "FROZEN_RENDER_OUT" if self.frozen_render_out else f"RENDER_ONLY ({self.mode} mode)"
             raise RecipeError(f"{what} {DRAW_MODES_DUMP_ONLY}")
+        if self.mps_workers < 1:
+            raise RecipeError(f"MPS_WORKERS must be >= 1 (got {self.mps_workers!r})")
+        if self.mps_workers > 1:
+            if self.mode != "train":
+                raise RecipeError(f"MPS_WORKERS={self.mps_workers} is training-only (this launch is {self.mode})")
+            if "," in self.gpu:
+                raise RecipeError(f"MPS_WORKERS={self.mps_workers} requires a single GPU (got GPU={self.gpu!r})")
         if err := RR.env_error(self.env):
             raise RecipeError(err)
 
@@ -230,6 +256,11 @@ def _request_from_environ(run, environ, fields, knobs):
     need = environ.get("BI_RENDER_NEED_MIB" if mode in ("render", "replay") else "BI_NEED_MIB")
     if need:
         kw["need_mib"] = int(need)
+    if mps_w := environ.get("MPS_WORKERS", "").strip():
+        try:
+            kw["mps_workers"] = int(mps_w)
+        except ValueError:
+            raise RecipeError(f"MPS_WORKERS must be an integer >= 1 (got {mps_w!r})") from None
     kw.update(fields)
     if not kw["gpu"]:
         raise RecipeError("GPU is required (GPU=<index>)")

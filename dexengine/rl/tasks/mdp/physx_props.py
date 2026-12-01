@@ -40,11 +40,11 @@ MARK_DIE = "cache ≠ PhysX"
 
 _GET = {"material": "get_material_properties", "mass": "get_masses"}
 _SET = {"material": "set_material_properties", "mass": "set_masses"}
-#: Does PhysX return the written value as is? Not for mass: PhysX stores its inverse and is 1 ulp off (oracle on
-#: a run: max difference 1.5e-8). Such kinds re-read PhysX after a write to fill the cache (the mass table is one
-#: cell per env, so it is cheap). Materials are as written with one exception: the PhysX material key alias
-#: (:func:`material_key` · :func:`_adopt_key_aliases`).
-_ROUNDTRIP_EXACT = {"material": True, "mass": False}
+#: Does PhysX return the written value as is? For mass, PhysX stores `inv_mass = 1.0f / mass` and returns
+#: `1.0f / inv_mass` in float32, which `torch.reciprocal(torch.reciprocal(rows))` matches bit-for-bit without
+#: re-reading PhysX on every reset (checked every ORACLE_EVERY reads). Materials are as written except for the
+#: PhysX material key alias (:func:`material_key` · :func:`_adopt_key_aliases`).
+_ROUNDTRIP_EXACT = {"material": True, "mass": True}
 
 
 def material_key(t) -> str:
@@ -79,7 +79,7 @@ def _slot(env, asset_name: str, kind: str) -> dict:
         # and the cache keeps it at 0. (A real shape starting with a zero material would break this assumption; the
         # oracle then fails, so it is never silently wrong.)
         pad = (cpu == 0).all(dim=-1, keepdim=True) if kind == "material" else None
-        slot = {"cpu": cpu, "dev": None, "reads": 0, "ok": 0, "pad": pad}
+        slot = {"cpu": cpu, "scratch": None, "dev": None, "reads": 0, "ok": 0, "pad": pad}
         store[key] = slot
         npad = int(pad.sum()) if pad is not None else 0
         print(
@@ -126,6 +126,8 @@ def _adopt_key_aliases(asset_name: str, slot: dict, fresh: torch.Tensor) -> bool
     if not all(material_key(a) == material_key(b) for a, b in zip(ph.tolist(), ca.tolist(), strict=True)):
         return False
     slot["cpu"][e, s] = ph
+    if slot.get("scratch") is not None:
+        slot["scratch"][e, s] = ph
     if slot["dev"] is not None:
         dev = slot["dev"]
         dev[e.to(dev.device), s.to(dev.device)] = ph.to(dev.device)
@@ -149,6 +151,18 @@ def read(env, asset_name: str, kind: str) -> torch.Tensor:
     return slot["cpu"].clone()
 
 
+def read_buf(env, asset_name: str, kind: str) -> torch.Tensor:
+    """Reusable CPU scratch mirror for writers that edit ``env_ids_cpu`` rows in-place and immediately pass the buffer
+    to :func:`write`. Eliminates cloning the full `(N, max_shapes, 3)` table on every reset while keeping ``slot['cpu']``
+    strictly isolated from caller mutations."""
+    slot = _slot(env, asset_name, kind)
+    _count_read(env, asset_name, kind, slot)
+    buf = slot.get("scratch")
+    if buf is None:
+        buf = slot["scratch"] = slot["cpu"].clone()
+    return buf
+
+
 def read_device(env, asset_name: str, kind: str, device) -> torch.Tensor:
     """Device mirror of every env's values: **read only** (no in-place edits). Writes refresh the changed rows only."""
     slot = _slot(env, asset_name, kind)
@@ -159,23 +173,40 @@ def read_device(env, asset_name: str, kind: str, device) -> torch.Tensor:
     return dev
 
 
-def write(env, asset_name: str, kind: str, values: torch.Tensor, env_ids_cpu: torch.Tensor) -> None:
+def write(
+    env,
+    asset_name: str,
+    kind: str,
+    values: torch.Tensor,
+    env_ids_cpu: torch.Tensor,
+    *,
+    env_ids_dev: torch.Tensor | None = None,
+) -> None:
     """Write the ``env_ids_cpu`` rows of ``values`` to PhysX and update the same rows of the cache and device mirror."""
     slot = _slot(env, asset_name, kind)
     view = env.scene[asset_name].root_physx_view
     getattr(view, _SET[kind])(values, env_ids_cpu)
     if not _ROUNDTRIP_EXACT[kind]:
         slot["cpu"] = getattr(view, _GET[kind])().clone()
+        if slot.get("scratch") is not None:
+            slot["scratch"].copy_(slot["cpu"])
         if slot["dev"] is not None:
             slot["dev"] = slot["cpu"].to(slot["dev"].device)
         return
     rows = values[env_ids_cpu]
+    if kind == "mass":
+        rows = torch.where(rows > 0, torch.reciprocal(torch.reciprocal(rows)), rows)
     if slot["pad"] is not None:  # PhysX drops padding cells: 0 in the cache too
         rows = rows.masked_fill(slot["pad"][env_ids_cpu], 0)
     slot["cpu"][env_ids_cpu] = rows
+    if slot.get("scratch") is not None and values is not slot["scratch"]:
+        slot["scratch"][env_ids_cpu] = rows
+    elif slot.get("scratch") is not None and (kind == "mass" or slot["pad"] is not None):
+        slot["scratch"][env_ids_cpu] = rows
     if slot["dev"] is not None:
         dev = slot["dev"]
-        dev[env_ids_cpu.to(dev.device)] = rows.to(dev.device)
+        ids_d = env_ids_dev if (env_ids_dev is not None and env_ids_dev.device == dev.device) else env_ids_cpu.to(dev.device)
+        dev[ids_d] = rows.to(dev.device, non_blocking=True)
 
 
 def install_articulation_com_cache(env, robots) -> None:

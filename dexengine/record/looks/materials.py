@@ -6,7 +6,7 @@ default (object space) a centimetre-unit desk asset repeats the pattern every 1 
 remains. The augmentation textures (augvis.scene) use the same world projection.
 Oracle: before binding, the measured length of one pattern tile (world: scene metres per unit / texture_scale;
 object: world length of one object unit / texture_scale) must lie in TILE_M; the value is logged and stored in
-render_meta (render_look.applied.desk_tile_m).
+render_meta (render_look.applied.desk_tile_m). Every desk of a scene shares one material (bind_desks).
 """
 
 from __future__ import annotations
@@ -74,6 +74,28 @@ def bind_desk(stage, prim_path: str, name: str, mdl: str) -> float:
         f" (gate {TILE_M[0]}–{TILE_M[1]} m)",
         flush=True,
     )
+    return t
+
+
+def bind_desks(stage, prim_paths: list[str], name: str, mdl: str) -> float:
+    """One world-projection MDL material on every desk top (the desks of a scene are clones of one desk). The tile of
+    a world projection depends only on the stage units and texture_scale, so one oracle check (bind_desk, on the
+    first desk) covers all; one log line, not one per env. Returns the tile length in m."""
+    from pxr import UsdShade
+
+    from dexengine.record.looks import usd_bind as UB
+
+    if not prim_paths:
+        raise InputMissingError(f"{MARK} no desk top in the scene")
+    t = bind_desk(stage, prim_paths[0], name, mdl)
+    mat = UsdShade.Material(stage.GetPrimAtPath(f"{UB.MATERIALS}/{name}"))
+    for path in prim_paths[1:]:
+        prim = stage.GetPrimAtPath(path)
+        if not prim.IsValid():
+            raise InputMissingError(f"{MARK} no desk top {path}")
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(mat, bindingStrength=UsdShade.Tokens.strongerThanDescendants)
+    if len(prim_paths) > 1:
+        print(f"{MARK} desk material {name} bound to {len(prim_paths)} desk tops (one material)", flush=True)
     return t
 
 

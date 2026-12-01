@@ -86,6 +86,30 @@ def author_extra_collision(scene, cfg) -> dict:
     }
 
 
+def _author_obj_off(scene, stage, r, obj_off, obj_roots, objs, afp, _bodies, use_groups):
+    """Turn off (obj_off slot <-> main objects) via collision groups when available, else FilteredPairs."""
+    if not obj_off:
+        return (0, 0)
+    if use_groups:
+        from dexengine.rl.tasks.scene import collision_obj_off as OG  # noqa: PLC0415
+
+        OG.plan(scene, r, obj_off, obj_roots)
+        n = len(_bodies(obj_off)) * len(objs)
+        return (n, n)
+    from pxr import UsdPhysics  # noqa: PLC0415
+
+    slots = _bodies(obj_off)
+    afp(stage, slots, objs)
+    got = sum(
+        len(
+            set(UsdPhysics.FilteredPairsAPI(stage.GetPrimAtPath(b)).GetFilteredPairsRel().GetTargets())
+            & {stage.GetPrimAtPath(o).GetPath() for o in objs}
+        )
+        for b in slots
+    )
+    return (len(slots) * len(objs), got)
+
+
 def _author_extra_slot_filters(
     scene,
     cfg,
@@ -101,6 +125,7 @@ def _author_extra_slot_filters(
     slot_prim_paths,
 ):
     """Author the collision filters of the extra-slot objects."""
+    from dexengine.rl.tasks.scene import collision_obj_off as OG  # noqa: PLC0415
     from dexengine.rl.tasks.scene.collision_presets import slot_robot_off  # noqa: PLC0415
 
     kinds = getattr(cfg, "extra_slot_kinds", None)
@@ -108,6 +133,7 @@ def _author_extra_slot_filters(
     _check_extra_slot_kinds(cfg, said, kinds, tables)
     stage, per_env, n_kind, n_robot, n_filter = scene.stage, [], dict.fromkeys([*tables, "empty"], 0), 0, 0
     seen: list = []  # (slot prim, kind): input of the measured collider check
+    use_groups = OG.can_use_groups(scene)
 
     def _bodies(paths):
         return [
@@ -120,7 +146,8 @@ def _author_extra_slot_filters(
     for i, r in enumerate(roots):
         slot_roots = slot_prim_paths(scene, r, PREFIX, "EXTRA_COLL")  # name sort = slot number (≤ 10)
         row = kinds[i % len(kinds)]
-        objs = _bodies(list(object_prim_paths(scene, r).values()))
+        obj_roots = list(object_prim_paths(scene, r).values())
+        objs = _bodies(obj_roots)
         if len(_bodies(slot_roots)) != said or not objs:
             raise RuntimeError(
                 f"[EXTRA_COLL] {r}: slot bodies {len(_bodies(slot_roots))} (statement {said}) · main object bodies "
@@ -132,24 +159,14 @@ def _author_extra_slot_filters(
                 raise RuntimeError(f"[EXTRA_COLL] {r}: slot kind {kind!r} — only the tables {sorted(tables)}")
             n_kind["empty" if kind is None else kind] += 1
             seen.append((sr, kind))
-            t = (
-                tables[kind] if kind is not None else {"hand": "ON", "arm": "ON", "objects": "OFF"}
-            )  # empty place = hidden
+            if kind is None:
+                continue  # empty place: hidden with collision_enabled=False (measured_colliders enforces 0 colliders)
+            t = tables[kind]
             if t["objects"] == "OFF":
                 obj_off.append(sr)
             if slot_robot_off(t):
                 robot_off.append(sr)
-        slots = _bodies(obj_off)
-        if slots:
-            author_filtered_pairs(stage, slots, objs)
-        got = sum(
-            len(
-                set(UsdPhysics.FilteredPairsAPI(stage.GetPrimAtPath(b)).GetFilteredPairsRel().GetTargets())
-                & {stage.GetPrimAtPath(o).GetPath() for o in objs}
-            )
-            for b in slots
-        )
-        per_env.append((len(slots) * len(objs), got))
+        per_env.append(_author_obj_off(scene, stage, r, obj_off, obj_roots, objs, author_filtered_pairs, _bodies, use_groups))
         if robot_off:
             n_robot += len(robot_off)
             n_filter += _author_robot_off(scene, r, robot_off)

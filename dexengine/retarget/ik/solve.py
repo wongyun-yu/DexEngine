@@ -105,11 +105,20 @@ class Tracker:
                     a = int(self.m.jnt_qposadr[j])
                     q[a : a + 7] = ref0[tr.col]
         objects = [tr for tr in self.tracked if tr.site in ("right_object", "left_object")]
-        if len(objects) == 2:
-            q[-14:-7] = ref0[objects[0].col]
-            q[-7:] = ref0[objects[1].col]
-        elif len(objects) == 1:
-            q[-7:] = ref0[objects[0].col]
+        placed = []
+        for tr in objects:
+            b = mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_BODY, tr.site)
+            j = int(self.m.body_jntadr[b]) if b >= 0 and self.m.body_jntnum[b] > 0 else -1
+            if j >= 0 and self.m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE:
+                a = int(self.m.jnt_qposadr[j])
+                q[a : a + 7] = ref0[tr.col]
+                placed.append(tr)
+        if len(placed) != len(objects):
+            if len(objects) == 2:
+                q[-14:-7] = ref0[objects[0].col]
+                q[-7:] = ref0[objects[1].col]
+            elif len(objects) == 1:
+                q[-7:] = ref0[objects[0].col]
         for adr, angles in self.hinges:
             q[adr] = angles[0]
         return q
@@ -122,7 +131,7 @@ class Tracker:
                 out.append(tuple(int(self.m.jnt_qposadr[j]) for j in ids))
         return out
 
-    def _probe_score(self, q0: np.ndarray) -> float:
+    def _probe_with_data(self, q0: np.ndarray) -> tuple[float, mujoco.MjData]:
         d = mujoco.MjData(self.m)
         d.qpos[:] = q0
         d.qvel[:] = 0.0
@@ -135,10 +144,13 @@ class Tracker:
             for tr, sid in zip(self.tracked, self.site_ids, strict=True)
             if tr.kind in ("palm", "tip")
         ]
-        return float(np.mean(dist))
+        return float(np.mean(dist)), d
 
-    def multistart(self, q0: np.ndarray) -> tuple[np.ndarray, int, list[float]]:
-        """Pick the frame-0 start among the plain start and three base-rotation alternatives."""
+    def _probe_score(self, q0: np.ndarray) -> float:
+        return self._probe_with_data(q0)[0]
+
+    def _multistart_settled(self, q0: np.ndarray) -> tuple[np.ndarray, int, list[float], mujoco.MjData]:
+        """Pick the frame-0 start and return its already-settled MjData so run() skips redoing INIT_SETTLE_STEPS."""
         rots = self._rot_addresses()
         cands = [q0]
         if rots:
@@ -147,22 +159,25 @@ class Tracker:
                 for adr in rots:
                     c[list(adr)] = angles
                 cands.append(c)
-        scores = [self._probe_score(c) for c in cands]
+        probed = [self._probe_with_data(c) for c in cands]
+        scores = [s for s, _ in probed]
         best = 0
         for i in range(1, len(cands)):
             if scores[i] < scores[best] - MULTISTART_MARGIN:
                 best = i
-        return cands[best], best, scores
+        return cands[best], best, scores, probed[best][1]
+
+    def multistart(self, q0: np.ndarray) -> tuple[np.ndarray, int, list[float]]:
+        """Pick the frame-0 start among the plain start and three base-rotation alternatives."""
+        q_best, best, scores, _ = self._multistart_settled(q0)
+        return q_best, best, scores
 
     # --- the solve -------------------------------------------------------------------------------------------------
     def run(self) -> RawSolve:
         T, m = self.kp.T, self.m
-        q_start, choice, scores = self.multistart(self.start_state())
+        _q_start, choice, scores, d = self._multistart_settled(self.start_state())
         if choice:
             print(f"[IK] multistart: alternative start {choice} wins (scores {np.round(scores, 4).tolist()})")
-        d = mujoco.MjData(m)
-        d.qpos[:] = q_start
-        mujoco.mj_kinematics(m, d)
         ds = mujoco.MjData(self.scene)
         qpos = np.zeros((T, m.nq))
         cpos = np.zeros((T, 10, 3))
@@ -171,8 +186,9 @@ class Tracker:
         v_pre, v_fin = np.zeros(T), np.zeros(T)
         q_prev = None
         for t in range(T):
-            self.set_targets(d, t)
-            self.settle(d, t, INIT_SETTLE_STEPS if t == 0 else SETTLE_STEPS, q_prev)
+            if t > 0:
+                self.set_targets(d, t)
+                self.settle(d, t, SETTLE_STEPS, q_prev)
             v_pre[t] = self.limits.violation(d.qpos)
             self.limits.project(d.qpos)
             if v_pre[t] > VIOLATION_RESETTLE:

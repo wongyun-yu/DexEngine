@@ -74,36 +74,37 @@ def dp_path(qp, ok, mgc, cand_of, T, BUDGET, budget_mult, n):
             back = barg.tolist()
         choice[f2] = (ids, back)
         prev_ids, prev_cost = ids, cost
-        last_f = f2
     if not choice:
         return None
-    # Backtrack from the minimum cost at the final frame
-    ids, back = choice[last_f]
+    # Backtrack from the minimum cost at the final frame — O(T) via sorted frame list
+    frames = sorted(choice)
+    pos_idx = len(frames) - 1
+    ids, back = choice[frames[pos_idx]]
     j = int(np.argmin(prev_cost))
     path = {}
-    f2 = last_f
     while True:
+        f2 = frames[pos_idx]
         ids, back = choice[f2]
         path[f2] = ids[j]
-        prevs = [g for g in choice if g < f2]
-        if back[j] < 0 or not prevs:
+        if back[j] < 0 or pos_idx == 0:
             break
         j = back[j]
-        f2 = max(prevs)
-    # Missing frames get interpolation of the neighbouring picks
+        pos_idx -= 1
+    # Missing frames get linear interpolation of neighbouring picks — O(T) via searchsorted
     q_dp = np.zeros((T, n))
-    known = sorted(path)
-    for f2 in range(T):
-        if f2 in path:
-            q_dp[f2] = qp[path[f2]]
-        else:
-            lo_ = max([g for g in known if g < f2], default=None)
-            hi_ = min([g for g in known if g > f2], default=None)
-            if lo_ is None:
-                q_dp[f2] = qp[path[hi_]]
-            elif hi_ is None:
-                q_dp[f2] = qp[path[lo_]]
+    known = np.array(sorted(path), dtype=np.int64)
+    k_vals = np.array([qp[path[f]] for f in known])
+    q_dp[known] = k_vals
+    if len(known) < T:
+        miss = np.setdiff1d(np.arange(T), known, assume_unique=True)
+        hi_i = np.searchsorted(known, miss)
+        lo_i = hi_i - 1
+        for m, li, hi in zip(miss, lo_i, hi_i, strict=True):
+            if li < 0:
+                q_dp[m] = k_vals[hi]
+            elif hi >= len(known):
+                q_dp[m] = k_vals[li]
             else:
-                w = (f2 - lo_) / (hi_ - lo_)
-                q_dp[f2] = (1 - w) * qp[path[lo_]] + w * qp[path[hi_]]
+                w = (m - known[li]) / (known[hi] - known[li])
+                q_dp[m] = (1.0 - w) * k_vals[li] + w * k_vals[hi]
     return q_dp

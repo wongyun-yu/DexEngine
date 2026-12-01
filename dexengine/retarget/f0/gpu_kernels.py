@@ -9,7 +9,7 @@ from dexengine.retarget.f0.gpu_kernels_nn import nn_kernel, reduce_kernel, rev_k
 from dexengine.retarget.f0.gpu_specs import GPU_FUSE_FP
 
 wp = runtime_env.warp()
-wp.set_module_options({"fuse_fp": GPU_FUSE_FP})
+wp.set_module_options({"fuse_fp": GPU_FUSE_FP, "enable_backward": False})
 f64 = wp.float64
 v3 = wp.vec3d
 m33 = wp.mat33d

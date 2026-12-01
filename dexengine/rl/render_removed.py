@@ -1,10 +1,10 @@
 """Inputs of the removed RL-side renderers — one owner list (a removed input dies, it is never ignored).
 
 The RL trainer draws no frames. Every robot video comes from the record render (scripts/stage4_record.py,
-dexengine.record.*), which applies the one canonical look (dexengine.record.looks.look_d.apply) and writes through the
-frame guard (dexengine.record.looks.look_guard). The per-clip policy video, the four-view kinematic replay, the tiled
-trajectory replay (DEXENGINE_TRAJ_RENDER), the gym viewport recorder (--video), the RSI still frames and the old render
-look's knobs are gone; given anyway, each dies with POINTER.
+dexengine.record.*), which draws the scene's one canonical look (dexengine.record.looks.look_d, applied by the scene
+build) and writes through the frame guard (dexengine.record.looks.look_guard). The per-clip policy video, the
+four-view kinematic replay, the tiled trajectory replay (DEXENGINE_TRAJ_RENDER), the gym viewport recorder (--video),
+the RSI still frames and the old render look's knobs are gone; given anyway, each dies with POINTER.
 
   ENV / ENV_PREFIX  environment names: checked by the launcher (dexengine.rl.launch.request) and by the trainer before
                     Kit (dexengine/rl/cli.py) — a dump replayed by a record session starts the trainer directly

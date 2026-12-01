@@ -110,8 +110,8 @@ def test_camera_only_context_is_not_drawable(stubbed):
 def test_orig_camera_loads_camera_only(monkeypatch):
     seen = {}
 
-    def fake_load(S, k, clip, path, tm, camera_only=False):
-        seen.update(clip=clip, camera_only=camera_only)
+    def fake_load(S, k, clip, path, tm, camera_only=False, scene=True):
+        seen.update(clip=clip, camera_only=camera_only, scene=scene)
         return {"groups": {}, "grasp": None}
 
     monkeypatch.setattr(CR, "load_traj", fake_load)
@@ -122,4 +122,13 @@ def test_orig_camera_loads_camera_only(monkeypatch):
     plan = {"trajs": [{"name": "o", "traj": "/o.npz"}], "random_per_traj": 0, "out": "/x"}
     summ = {"prim_oracle": []}
     ev, LR = RCP.orig_camera(S, plan, ["o"], summ, None, measure=False)
-    assert seen == {"clip": "o", "camera_only": True} and ev == {"ev": 1} and LR is None
+    assert seen == {"clip": "o", "camera_only": True, "scene": False} and ev == {"ev": 1} and LR is None
+
+
+def test_camera_only_no_scene_skips_supports_and_extras(stubbed, monkeypatch):
+    S, _ = stubbed
+    called = []
+    monkeypatch.setattr(SUP, "show", lambda *a: called.append("sup") or {"visible": 0})
+    monkeypatch.setattr(EXV, "apply", lambda *a: called.append("exv") or {"placed": []})
+    T = CR.load_traj(S, 0, "orig", "/t.npz", _tm(), camera_only=True, scene=False)
+    assert called == [] and T["extras"] == {"placed": []} and T["supports"]["visible"] == 0

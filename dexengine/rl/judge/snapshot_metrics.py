@@ -265,10 +265,10 @@ def _under_decoupled_mode_quantity(
     _jk = getattr(raw_env, "_arm_jerk_acc", None)
     jerk_mean = jerk_max = float("nan")
     if _jk and _jk.get("n"):
-        jerk_mean = _jk["sum"] / _jk["n"]
-        jerk_max = _jk["max"]
+        jerk_mean = float(_jk["sum"]) / _jk["n"]
+        jerk_max = float(_jk["max"])
         print(f"    Achieved arm jerk:    mean {jerk_mean:.0f}  max {jerk_max:.0f} rad/s^3")
-        raw_env._arm_jerk_acc = {"sum": 0.0, "n": 0, "max": 0.0}  # drain so each window is fresh
+        raw_env._arm_jerk_acc = None  # drain so each window is fresh
     return (
         _dec,
         active_mask,

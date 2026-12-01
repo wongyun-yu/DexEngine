@@ -188,6 +188,13 @@ def surf_pts_for(term, env):
     return term._surf_multi[env.trajectory_manager.clip_ids]
 
 
+def surf_pts_and_clips_for(term, env):
+    """Return ``(surf_local, clip_ids)`` without materializing an ``(N, P, 3)`` gather tensor."""
+    if getattr(term, "_surf_multi", None) is None:
+        return term._surf_local, None
+    return term._surf_multi, env.trajectory_manager.clip_ids
+
+
 def load_object_surface_points(mesh_dir: str, device: torch.device) -> torch.Tensor:
     """Load (N_pts, 3) surface point cloud from <mesh_dir>/surface_points.npz.
     Points are in OBJECT-LOCAL frame; caller transforms to world via current
@@ -202,36 +209,19 @@ def load_object_surface_points(mesh_dir: str, device: torch.device) -> torch.Ten
     return out
 
 
-def tip_to_surface_dist(tips_w: torch.Tensor, obj, surf_local: torch.Tensor) -> torch.Tensor:
-    """Min distance from each tip to nearest object-surface point.
-    Inputs:
-        tips_w: (N, 5, 3) WORLD frame
-        obj:    RigidObject with data.root_pos_w / root_quat_w
-        surf_local: (n_pts, 3) OBJECT-LOCAL frame
-    Returns:
-        (N, 5) distances in meters, WORLD frame
-    """
-    obj_pos_w = obj.data.root_pos_w  # (N, 3)
-    obj_quat_w = obj.data.root_quat_w  # (N, 4) wxyz
-    # Transform surf_local → world: world = q * local * q^-1 + pos
-    # Use the standard Isaac Lab quat_apply
-    from isaaclab.utils.math import quat_apply
+def tip_to_surface_dist(
+    tips_w: torch.Tensor,
+    obj,
+    surf_local: torch.Tensor,
+    clip_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Min distance from each tip to nearest object-surface point (fused Warp 5-tip inverse rotation)."""
+    from dexengine.rl.tasks.mdp.tip_surface_gpu import nearest_surface as _nearest_surface  # noqa: PLC0415
 
-    # surf_local: (n_pts, 3) → broadcast to (N, n_pts, 3)
-    N = tips_w.shape[0]
-    if surf_local.dim() == 3:  # (N, P, 3) per-env clouds (--multi_object)
-        n_pts = surf_local.shape[1]
-        surf_local_b = surf_local
-    else:
-        n_pts = surf_local.shape[0]
-        surf_local_b = surf_local.unsqueeze(0).expand(N, n_pts, 3)
-    q_b = obj_quat_w.unsqueeze(1).expand(N, n_pts, 4)
-    surf_rotated = quat_apply(q_b.reshape(-1, 4), surf_local_b.reshape(-1, 3)).reshape(N, n_pts, 3)
-    surf_world = surf_rotated + obj_pos_w.unsqueeze(1)  # (N, n_pts, 3) WORLD
-    # Pairwise distances (N, 5, n_pts)
-    diffs = tips_w.unsqueeze(2) - surf_world.unsqueeze(1)
-    dists = diffs.norm(dim=-1)
-    return dists.min(dim=-1).values  # (N, 5)
+    min_d, _, _ = _nearest_surface(
+        tips_w, obj.data.root_pos_w, obj.data.root_quat_w, surf_local, None, clip_ids=clip_ids
+    )
+    return min_d
 
 
 def _load_fingertip_contact_label(data_dir: str, source: str, traj_mgr, device: torch.device) -> torch.Tensor:

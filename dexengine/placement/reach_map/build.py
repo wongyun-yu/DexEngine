@@ -78,7 +78,7 @@ def _solve_seeds(Tm, c0, a, ik, torch, gen, DEV, DT, sel_arm, EDGE_RF, sel_hand)
     B, S, K = Tb.shape[0], a.seeds, a.n_valleys
     q0 = ik.lo + torch.rand(B, S, ik.n, generator=gen, device=DEV, dtype=DT) * ik.rng_
     q0[:, 0, :] = ik.mid.unsqueeze(0)
-    qa, pea, reda, mga = ik._dls(Tb.repeat_interleave(S, 0), a.iters, a.lam, 0.0, q0.reshape(B * S, ik.n))
+    qa, pea, reda, mga = ik._dls_fast(Tb.repeat_interleave(S, 0), a.iters, a.lam, 0.0, q0.reshape(B * S, ik.n))
     fk = ik.chain.forward_kinematics(qa, end_only=False)
     _tf = list(fk.values())
     # only links above the tabletop (x > EDGE_RF) get the height check; front-gap links are exempt (+10)

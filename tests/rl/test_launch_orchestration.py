@@ -92,10 +92,11 @@ def test_training_orchestration_matches_old_chain(case, shape, tmp_path, fake_is
         "DEXENGINE_DATASET": "hot3d",
         "DEXENGINE_EMBODIMENT": "bimanual" if side == "both" else side,
         "DEXENGINE_MAIN_ROOT": str(data),
-        # The cases were recorded at MI 1600 with a checkpoint every 50 iterations: pinned, so a recipe change of
-        # either value does not rewrite what the old chain did.
+        # The cases were recorded at MI 1600, checkpoint every 50 iterations, single-process (MPS_WORKERS=1): pinned,
+        # so default changes do not rewrite what the old chain did.
         "MI": "1600",
         "DEXENGINE_CKPT_INTERVAL": "50",
+        "MPS_WORKERS": "1",
     }
     if scen == "noeval":
         env["MI"] = "100"

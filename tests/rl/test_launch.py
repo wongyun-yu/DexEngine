@@ -333,6 +333,25 @@ def test_field_and_old_name_must_agree(tmp_path, monkeypatch):
         _uni_case(tmp_path / "b", monkeypatch, arm_ff="maybe")
 
 
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_a_removed_switch_given_on_dies_at_the_launch(value, tmp_path, monkeypatch):
+    """DEXENGINE_PHYSX_LITE (removed: drawing uses the training PhysX values) given on dies before anything is
+    written, in a plain launch and in one over a training record; off is the behaviour that stays and is dropped."""
+    for d in "abc":
+        (tmp_path / d).mkdir()
+    with pytest.raises(recipe.RecipeError, match="removed switch physx_lite"):
+        _uni_case(tmp_path / "a", monkeypatch, DEXENGINE_PHYSX_LITE=value)
+    case = next(c for c in CASES if c.stem == "judge_bi_sharpa_wave")
+    env, dumps = parse_case(case)
+    dumps.pop(MANIFEST)
+    run, root, sub = setup_case(case, env, dumps, tmp_path / "b", monkeypatch)
+    _t, rec = _training_record(run, sub, root)
+    with contextlib.redirect_stdout(io.StringIO()), pytest.raises(recipe.RecipeError, match="removed switch physx"):
+        launch.resolve(launch.from_env(run, {**sub, "DEXENGINE_PHYSX_LITE": value}, root=root, switches_from=str(rec)))
+    _root, (p,) = _uni_case(tmp_path / "c", monkeypatch, DEXENGINE_PHYSX_LITE="0")
+    assert "DEXENGINE_PHYSX_LITE" not in p.env and not hasattr(p.switches, "physx_lite")
+
+
 @pytest.mark.parametrize("case", CASES, ids=[c.stem for c in CASES])
 def test_the_switches_path_is_the_only_switch_carrier(case, tmp_path, monkeypatch):
     """No converted switch name reaches a trainer process, even when the launching shell exported one."""

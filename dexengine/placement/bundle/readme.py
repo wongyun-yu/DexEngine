@@ -123,7 +123,9 @@ _NOT_INCLUDED = """## Not included
 - Checkpoints · training/judge logs · render videos — outputs of RL.
 - Render background materials (MDL) — NVIDIA content, downloaded from NVIDIA's public storage into the local look \
 mirror (`python -m dexengine.record.looks.look_d --mirror`; values `dexengine.record.looks.look_assets`). The \
-Willow desk of that mirror is in the bundle (reader `kit:desk`): every scene spawns it.
+Willow desk of that mirror is in the bundle (reader `kit:desk`): every scene spawns it. Look D is part of every \
+scene, so training and judge processes also read look D's MDLs and props from that mirror unless the RL switch \
+`look_train_lite` is on; they are not in the bundle.
 - Clips outside the manifest · other hands' data — one exception: the arm collider digest walks the URDFs of every
   hand registered with the arm, so those hands' mesh stages (`data/_stage/<hand>`, reader `entry:robot-identity`) are
   included.

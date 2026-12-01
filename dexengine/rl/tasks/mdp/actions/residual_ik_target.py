@@ -224,8 +224,8 @@ class ResidualTargetMixin:
 
             inner._ik_commands[:, :3] = link7_pos_b
             inner._ik_commands[:, 3:7] = link7_quat_b
-            ee_pos_b, ee_quat_b = inner._compute_ee_pose_in_root()
-            inner._ik_controller.set_command(inner._ik_commands, ee_pos_b, ee_quat_b)
+            ee = inner._compute_ee_pose_in_root() if inner._ik_controller.cfg.use_relative_mode else (None, None)
+            inner._ik_controller.set_command(inner._ik_commands, ee[0], ee[1])
 
         # ============================================================
         # Fingers: base + residual*rs_finger (affine ManipTrans scaling, order-safe)

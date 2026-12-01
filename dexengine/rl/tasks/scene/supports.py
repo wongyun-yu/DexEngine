@@ -42,13 +42,21 @@ def reset_supports(env, env_ids: torch.Tensor) -> None:
             )
         env._support_obj = (list(prm["names"]), t, support_asset_ok(assets).to(env.device))
     names, t, ok = env._support_obj
-    ci = env.trajectory_manager.clip_ids[env_ids]
-    bad = ~ok[env_ids % t.shape[0], ci]
-    if bool(bad.any()):
-        raise RuntimeError(
-            f"[SUPPORT] support assets of env->clip {ci[bad][:4].tolist()} ≠ spawned assets (clip i % "
-            f"{t.shape[0]} · env {env_ids[bad][:4].tolist()}) — the support asset is another clip's object"
-        )
+    clip_ids = env.trajectory_manager.clip_ids
+    ckey = (id(clip_ids), clip_ids._version)
+    if getattr(env, "_support_obj_ok_ver", None) != ckey:
+        all_envs = torch.arange(env.num_envs, device=clip_ids.device, dtype=torch.long)
+        if not bool((~ok[all_envs % t.shape[0], clip_ids]).any()):
+            env._support_obj_ok_ver = ckey
+        else:
+            ci = clip_ids[env_ids]
+            bad = ~ok[env_ids % t.shape[0], ci]
+            if bool(bad.any()):
+                raise RuntimeError(
+                    f"[SUPPORT] support assets of env->clip {ci[bad][:4].tolist()} ≠ spawned assets (clip i % "
+                    f"{t.shape[0]} · env {env_ids[bad][:4].tolist()}) — the support asset is another clip's object"
+                )
+    ci = clip_ids[env_ids]
     write_slots(env, env_ids, names, t[ci])
 
 
@@ -109,10 +117,21 @@ def fit_disc_geometry(env, st: dict, env_ids: torch.Tensor, ci: torch.Tensor) ->
     C, K = st["table"].shape[:2]
     if "cur" not in st:  # clip of the disc now standing = spawn assignment i % C
         st["cur"] = torch.arange(env.num_envs) % C
+    # Zero-sync fast path for training: clip_ids never changes from i % C after spawn.
+    clip_ids = getattr(getattr(env, "trajectory_manager", None), "clip_ids", None)
+    if clip_ids is not None and not st.get("rewritten", False):
+        ckey = (id(clip_ids), clip_ids._version)
+        if st.get("_static_fit_ver") == ckey:
+            return 0
+        all_def = torch.arange(env.num_envs, device=clip_ids.device, dtype=clip_ids.dtype) % C
+        if bool((clip_ids.clamp(max=C - 1) == all_def).all()):
+            st["_static_fit_ver"] = ckey
+            return 0
     ids, cs = env_ids.tolist(), ci.tolist()
     todo = [(i, c) for i, c in zip(ids, cs, strict=True) if int(st["cur"][i]) != c]
     if not todo:
         return 0
+    st["rewritten"] = True
     if not st.get("spawn_checked"):  # once, on the first rewrite: every env's spawn shape = clip i % C's stamp
         r, h, _v = disc_geom(st, torch.arange(env.num_envs) % C)
         for i in range(env.num_envs):

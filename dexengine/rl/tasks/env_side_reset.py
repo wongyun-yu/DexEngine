@@ -109,7 +109,12 @@ class PerSideResetMixin:
         hand = self.scene[f"{side}_hand"]
         qpos = ref[f"{side}_hand_qpos"]
         if getattr(tm, "_fingers_only", False):
-            jids = (tm._right_hand_ids if side == "right" else tm._left_hand_ids).tolist()
+            cache = getattr(tm, "_cached_hand_ids", None)
+            if cache is None:
+                cache = tm._cached_hand_ids = {}
+            jids = cache.get(side)
+            if jids is None:
+                jids = cache[side] = (tm._right_hand_ids if side == "right" else tm._left_hand_ids).tolist()
             hand.write_joint_state_to_sim(qpos, torch.zeros_like(qpos), joint_ids=jids, env_ids=env_ids)
             hand.set_joint_position_target(qpos, joint_ids=jids, env_ids=env_ids)
         else:
@@ -181,17 +186,24 @@ class PerSideResetMixin:
         """Top-of-step: execute the snaps queued by the previous step's gate fails."""
         if getattr(self, "_park_on", False):
             fresh = self.episode_length_buf == 0
-            for side in ("right", "left"):
+            cnt_g = getattr(self, "_pss_counts_gpu", None)
+            if cnt_g is None:
+                cnt_g = self._pss_counts_gpu = torch.zeros(2, dtype=torch.long, device=self.device)
+            for si, side in enumerate(("right", "left")):
                 self._parked[side] &= ~fresh  # a new episode un-parks
                 newly = self._pss_pending[side] & (self.episode_length_buf > 0)
                 self._parked[side] |= newly
-                self._pss_counts[side] += int(newly.sum())
-                self._pss_pending[side] = torch.zeros_like(newly)
+                cnt_g[si] += newly.sum()
+                self._pss_pending[side].zero_()
                 ids = (self._parked[side] & (self.episode_length_buf > 0)).nonzero(as_tuple=False).squeeze(-1)
                 if ids.numel():
                     self._pss_snap_side(side, ids)  # kinematic follow (current frame)
             c = int(self.common_step_counter)
             if c - self._pss_last_log >= int(getattr(self.cfg, "termdiag_steps", 800)):
+                cr, cl = cnt_g.tolist()
+                self._pss_counts["right"] += cr
+                self._pss_counts["left"] += cl
+                cnt_g.zero_()
                 print(
                     f"[PARK] step {c}: cumulative parks right={self._pss_counts['right']} "
                     f"left={self._pss_counts['left']} | now parked r={int(self._parked['right'].sum())} "
@@ -233,22 +245,23 @@ class PerSideResetMixin:
         comp = (
             self.trajectory_manager.side_clip_done(self.episode_length_buf) if self._pss_mode == "decoupled" else None
         )
+        stat_g = None
+        if comp is not None:
+            stat_g = getattr(self, "_pss_stat_gpu", None)
+            if stat_g is None:
+                stat_g = self._pss_stat_gpu = torch.zeros(3, 2, dtype=torch.long, device=self.device)
         for si, side in enumerate(("right", "left")):
             fail = getattr(self, f"_side_fail_{side}", None)
             if fail is None:
                 fail = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
             if comp is not None:
-                # decoupled: a side finishing its clip segment also ends that side's
-                # GAE segment and cycles it onto a fresh RSI draw (uni auto-reset).
+                # decoupled: accumulate per-side segment counts & lengths on GPU (zero per-step sync).
                 comp_only = comp[:, si] & ~fail
-                n_f, n_c = int(fail.sum()), int(comp_only.sum())
-                if n_f or n_c:
-                    done_any = fail | comp_only
-                    age = (self.episode_length_buf - self.trajectory_manager._side_birth[:, si])[done_any].clamp(min=0)
-                    for st in (self._pss_win, self._pss_cum):
-                        st["fail"][si] += n_f
-                        st["comp"][si] += n_c
-                        st["seglen"][si] += int(age.sum())
+                done_any = fail | comp_only
+                age = (self.episode_length_buf - self.trajectory_manager._side_birth[:, si]).clamp(min=0)
+                stat_g[0, si] += fail.sum()
+                stat_g[1, si] += comp_only.sum()
+                stat_g[2, si] += (age * done_any.long()).sum()
             self.extras[f"sidefail_{side}"] = fail.clone()  # pure failure (completion excluded)
             if comp is not None:
                 fail = fail | comp[:, si]
@@ -259,6 +272,7 @@ class PerSideResetMixin:
         if comp is not None:
             c = int(self.common_step_counter)
             if c - self._pss_win_last >= 32:
+                self._pss_flush_stats()
                 log = self.extras.setdefault("log", {})
                 for si, side in enumerate(("right", "left")):
                     tot = self._pss_win["fail"][si] + self._pss_win["comp"][si]
@@ -269,9 +283,21 @@ class PerSideResetMixin:
                 self._pss_win = {"fail": [0, 0], "comp": [0, 0], "seglen": [0, 0]}
                 self._pss_win_last = c
 
+    def _pss_flush_stats(self) -> None:
+        stat_g = getattr(self, "_pss_stat_gpu", None)
+        if stat_g is None:
+            return
+        vals = stat_g.tolist()
+        stat_g.zero_()
+        for key, row in zip(("fail", "comp", "seglen"), vals, strict=True):
+            for st in (self._pss_win, self._pss_cum):
+                st[key][0] += int(row[0])
+                st[key][1] += int(row[1])
+
     def pss_side_stats_snapshot(self, reset: bool = True):
         """Cumulative per-side segment stats since the last snapshot (frozen-eval hook).
         Returns {'fail': [r,l], 'comp': [r,l], 'seglen': [r,l]}."""
+        self._pss_flush_stats()
         out = {k: list(v) for k, v in self._pss_cum.items()}
         if reset:
             self._pss_cum = {"fail": [0, 0], "comp": [0, 0], "seglen": [0, 0]}

@@ -115,16 +115,23 @@ class ResidualProcessMixin:
         ``inner._finger_joint_ids`` within ``_right_hand_ids``, reproducing the post-reset joints.
         """
         inner_rb = self._inner
+        elen = self._env.episode_length_buf
+        tm = self._traj_mgr
+        cids = tm.clip_ids
+        if hasattr(tm, "_ref_version_key"):
+            vkey, ref_refs = tm._ref_version_key(elen)
+        else:
+            vkey, ref_refs = (id(elen), elen._version, id(cids), cids._version), (elen, cids)
+        cached = getattr(self, "_refbase_action_cache", None)
+        if cached is not None and cached[0] == vkey:
+            return cached[1]
         N, A = self._base_action_buffer.shape[0], self._base_action_buffer.shape[1]
         base = torch.zeros(N, A, device=self.device)  # wrist delta [0:6] stays zero (arm block [0:nw] under ARM_JOINT)
         nw = self._nw
-        ref = self._traj_mgr.get_reference_state(self._env.episode_length_buf)
-        # Bimanual Option 2: read THIS hand's reference finger qpos + hand-id list.
-        # Default side='right' -> ref['right_hand_qpos'] / traj_mgr._right_hand_ids
-        # (byte-identical); left term -> ref['left_hand_qpos'] / _left_hand_ids.
+        ref = tm.get_reference_state(elen)
         rh_qpos = ref[f"{self._side_rb}_hand_qpos"]  # (N, 18) PhysX order
         if self._refbase_finger_in_hand is None:
-            rh_ids = getattr(self._traj_mgr, f"_{self._side_rb}_hand_ids")
+            rh_ids = getattr(tm, f"_{self._side_rb}_hand_ids")
             rh_ids_list = rh_ids.tolist() if torch.is_tensor(rh_ids) else list(rh_ids)
             self._refbase_finger_in_hand = torch.tensor(
                 [rh_ids_list.index(int(fid)) for fid in inner_rb._finger_joint_ids],
@@ -137,6 +144,7 @@ class ResidualProcessMixin:
             -1.0,
             1.0,
         )
+        self._refbase_action_cache = (vkey, base, ref_refs)
         return base
 
     def process_actions(self, residual_actions: torch.Tensor) -> None:
@@ -180,10 +188,12 @@ class ResidualProcessMixin:
         # ============================================================
         # Combine: current ⊕ base ⊕ residual
         # ============================================================
-        # Position: linear addition (exact)
-        target_pos_local = cur_pos_local + base_pos_delta + res_pos_delta
-        # Rotation: proper quaternion composition (body-frame)
-        target_quat_local = math_utils.quat_mul(math_utils.quat_mul(cur_quat_local, base_rot_quat), res_rot_quat)
+        if base_pos_delta is None:
+            target_pos_local = cur_pos_local + res_pos_delta
+            target_quat_local = math_utils.quat_mul(cur_quat_local, res_rot_quat)
+        else:
+            target_pos_local = cur_pos_local + base_pos_delta + res_pos_delta
+            target_quat_local = math_utils.quat_mul(math_utils.quat_mul(cur_quat_local, base_rot_quat), res_rot_quat)
         abs_finger = None
         return self._process_ik_target_and_command(
             N,
@@ -225,21 +235,27 @@ class ResidualProcessMixin:
             self._zero_residual_for_pd_base(residual_used)
         )
 
-        # World → floating-root-local frame
-        floating_root_pos = self._env.scene.env_origins.clone()
-        floating_root_pos[:, 2] += inner._floating_root_z_offset
-        root_q = inner._floating_root_quat.unsqueeze(0).expand(N, -1)
-        root_conj = math_utils.quat_conjugate(root_q)
+        # World → floating-root-local frame (cached constant root pose/quat)
+        rcache = getattr(self, "_root_frame_cache", None)
+        if rcache is None or rcache[0] != N:
+            floating_root_pos = self._env.scene.env_origins.clone()
+            floating_root_pos[:, 2] += inner._floating_root_z_offset
+            root_q = inner._floating_root_quat.unsqueeze(0).expand(N, -1).contiguous()
+            root_conj = math_utils.quat_conjugate(root_q)
+            rcache = self._root_frame_cache = (N, floating_root_pos, root_q, root_conj)
+        _, floating_root_pos, root_q, root_conj = rcache
 
         cur_pos_local = math_utils.quat_apply(root_conj, wrist_pos_w - floating_root_pos)
         cur_quat_local = math_utils.quat_mul(root_conj, wrist_quat_w)
 
-        # ============================================================
-        # Process base action (same pipeline as the inner arm-IK term)
-        # ============================================================
-        base_pos_delta = base[:, 0:3] * inner._wrist_pos_scale
-        base_rot_euler = base[:, 3:6] * inner._wrist_rot_scale
-        base_rot_quat = inner._euler_xyz_to_quat(base_rot_euler)
+        # In reference-base mode (non-action-abs), base[:, 0:6] is identically zero -> skip dead Euler->Mat->Quat.
+        if self._reference_base and not self._action_abs:
+            base_pos_delta = None
+            base_rot_quat = None
+        else:
+            base_pos_delta = base[:, 0:3] * inner._wrist_pos_scale
+            base_rot_euler = base[:, 3:6] * inner._wrist_rot_scale
+            base_rot_quat = inner._euler_xyz_to_quat(base_rot_euler)
 
         _pos_cap, _rot_cap_deg, res_pos_delta, res_rot_quat = self._cap_residual(inner, residual_used, rs_wrist)
         return (

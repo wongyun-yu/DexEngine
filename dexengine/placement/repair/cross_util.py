@@ -118,13 +118,12 @@ def _palm_tracking_error(model, arm_names, arm_q_all, qpos_new, side: str, tree:
 def _ledger(report: dict, a):
     """Append one TSV line per clip (header on a new file). Same meaning as the f0 ledger — a failure is recorded and
     placement continues. A dry run writes to the mode-tagged ledger (paths.mode_record ``.dryrun``)."""
+    import fcntl  # noqa: PLC0415
+
     if not a.ledger:
         return
     p = mode_record(a.ledger, "dryrun" if a.dry_run else None)  # a dry run's line never joins the write ledger
     p.parent.mkdir(parents=True, exist_ok=True)
-    if not p.is_file():
-        with open(p, "w") as f:
-            f.write(LEDGER_HEADER + "\n")
     st = report.get("stats") or {}
     wr = st.get("wrist_mm", {})
     fd = st.get("finger_deg", {})
@@ -155,5 +154,14 @@ def _ledger(report: dict, a):
         time.strftime("%FT%T"),
         report[OBJ_REL_KEY],
     ]
-    with open(p, "a") as f:
-        f.write("\t".join(str(x) for x in row) + "\n")
+    line = "\t".join(str(x) for x in row) + "\n"
+    with open(p, "a", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            f.seek(0, 2)
+            if f.tell() == 0:
+                f.write(LEDGER_HEADER + "\n")
+            f.write(line)
+            f.flush()
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)

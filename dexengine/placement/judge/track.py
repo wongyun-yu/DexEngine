@@ -147,43 +147,47 @@ class TrackMixin:
         side, _ik, nj, T2, Ba, act, _M, NS = tk.side, tk._ik, tk.nj, tk.T2, tk.Ba, tk.act, tk._M, tk.NS
         r_ok, r_met = tk.r_ok, tk.r_met
         Q = torch.tensor(seeds, dtype=DT, device=DEV)  # (Ba,M,n)
-        E = np.zeros((Ba, _M, T2), np.float32)
-        QQ = np.zeros((Ba, _M, T2, nj), np.float32)
-        hope = np.zeros(Ba, int)
+        E_g = torch.zeros((Ba, _M, T2), dtype=torch.float32, device=DEV)
+        QQ_g = torch.zeros((Ba, _M, T2, nj), dtype=torch.float32, device=DEV)
+        hope_g = torch.zeros(Ba, dtype=torch.int32, device=DEV)
         hmax = max(3, int(0.01 * T2))
         rbud = np.full(Ba, int(a.track_reseeds))
-        alive = np.ones(Ba, bool)
+        rbud_g = torch.full((Ba,), int(a.track_reseeds), dtype=torch.int32, device=DEV)
+        alive_g = torch.ones(Ba, dtype=torch.bool, device=DEV)
         qdp_t = torch.tensor(qdp_all, dtype=DT, device=DEV)
+        err_thr = float(a.dp_err_mm) / 1000.0
         for f_ in range(T2):
-            ai = np.flatnonzero(alive)
-            if not len(ai):
+            idx = torch.nonzero(alive_g, as_tuple=True)[0]
+            na = int(idx.numel())
+            if not na:
                 break
-            idx = torch.tensor(ai, dtype=torch.long, device=DEV)
-            # The previous frame's solution — the continuity reference for a rescue (DP graft or
-            # random). The branch flips that the jump guard catches are produced by this rescue:
-            # switching without a reference only manufactures solutions adoption will reject wholesale.
             Qp = Q[idx].clone() if (a.jump_max > 0 and f_ > 0) else None
             Tf = Tt_all[idx, f_]  # (Na,4,4)
-            Qa, pe, re_, _ = _ik._dls(Tf.repeat_interleave(_M, 0), a.track_iters, 1e-2, 0.0, Q[idx].reshape(-1, nj))
-            Qb = Qa.view(len(ai), _M, nj)
-            pe_v = pe.view(len(ai), _M)
+            _dls_fn = getattr(_ik, "_dls_fast", _ik._dls)
+            Qa, pe, _re, _ = _dls_fn(Tf.repeat_interleave(_M, 0), a.track_iters, 1e-2, 0.0, Q[idx].reshape(-1, nj))
+            Qb = Qa.view(na, _M, nj)
+            pe_v = pe.view(na, _M)
             bad = pe_v > 0.010
-            need = bad.any(1).cpu().numpy() & (rbud[ai] > 0)
-            if need.any():
+            need_g = bad.any(1) & (rbud_g[idx] > 0)
+            if bool(need_g.any()):
+                ai = idx.cpu().numpy()
+                need = need_g.cpu().numpy()
                 self._reseed_round(need, rbud, ai, Qb, bad, qdp_t, idx, f_, _M, _ik, Tf, nj, pe_v, Qp, a, NS)
+                rbud_g[idx] = torch.tensor(rbud[ai], dtype=torch.int32, device=DEV)
             Q[idx] = Qb
-            QQ[ai, :, f_] = Qb.cpu().numpy()
-            E[ai, :, f_] = pe_v.cpu().numpy()
-            pmins = pe_v.min(1).values.cpu().numpy() * 1000.0
-            worse = pmins > a.dp_err_mm
-            hope[ai[worse]] += 1
-            died = hope[ai] > hmax
-            for k3 in np.flatnonzero(died):
-                b = act[int(ai[k3])]
-                r_ok[b] = False
-                r_met[b] = {side: f"early_stop(unreachable {int(hope[ai[k3]])} frames)"}
-            alive[ai[died]] = False
-        return E, QQ, alive
+            QQ_g[idx, :, f_] = Qb
+            E_g[idx, :, f_] = pe_v
+            worse = pe_v.amin(1) > err_thr
+            hope_g[idx] = hope_g[idx] + worse.to(torch.int32)
+            died_sub = hope_g[idx] > hmax
+            alive_g[idx] = ~died_sub
+        alive = alive_g.cpu().numpy()
+        hope = hope_g.cpu().numpy()
+        for k3 in np.flatnonzero(~alive):
+            b = act[int(k3)]
+            r_ok[b] = False
+            r_met[b] = {side: f"early_stop(unreachable {int(hope[k3])} frames)"}
+        return E_g.cpu().numpy(), QQ_g.cpu().numpy(), alive
 
     def _reseed_round(self, need, rbud, ai, Qb, bad, qdp_t, idx, f_, _M, _ik, Tf, nj, pe_v, Qp, a, NS):
         """Reseed the seeds that broke at this frame: re-solve from the coarse path (graft), then ball samples around

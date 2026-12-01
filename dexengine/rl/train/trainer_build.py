@@ -7,6 +7,7 @@ from skrl.trainers.torch import SequentialTrainer
 
 from dexengine.core.errors import InputMissingError
 from dexengine.rl.agents.models import assert_checkpoint_obs_dim
+from dexengine.rl.train.agent_build import ensure_fused_adam_after_load
 
 
 def build_trainer(*, agent, env, rollouts, timesteps, wrapped, args_cli):
@@ -19,12 +20,19 @@ def build_trainer(*, agent, env, rollouts, timesteps, wrapped, args_cli):
         print(f"[run_train] RESUMING weights from: {resume_path}")
         assert_checkpoint_obs_dim(resume_path, int(wrapped.observation_space.shape[0]), "resume_from")
         agent.load(resume_path)
+        ensure_fused_adam_after_load(agent)
         print(f"[run_train] Resume OK. Running {args_cli.max_iterations} iterations...")
 
-    # Trainer config
+    # Trainer config: environment_info="" skips skrl's per-step Tensor.item() logging over infos["log"]
+    # (1,600-2,080 blocking CUDA syncs/iter and an unbounded tracking_data leak on rank > 0; DexEngine reads
+    # raw_env.extras["log"] directly at eval_interval in snapshot_wandb).
+    from skrl import config as _skrl_cfg
+
+    _is_worker_rank = bool(_skrl_cfg.torch.is_distributed and int(_skrl_cfg.torch.rank) != 0)
     trainer_cfg = {
         "timesteps": timesteps,
-        "environment_info": "log",
+        "environment_info": "",
+        "disable_progressbar": _is_worker_rank,
         "close_environment_at_exit": False,
     }
 
@@ -103,6 +111,7 @@ def _install_iteration_resume(agent, env, rollouts, timesteps, wrapped, args_cli
         print(f"  [RESUME] Loading checkpoint: {resume_path}")
         assert_checkpoint_obs_dim(resume_path, int(wrapped.observation_space.shape[0]), "resume")
         agent.load(resume_path)
+        ensure_fused_adam_after_load(agent)
         print("  [RESUME] agent weights loaded successfully")
 
     runner = _TrainRunner(trainer, agent)

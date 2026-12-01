@@ -240,10 +240,14 @@ def _run_session(tok, tag, out, launch_args, run, shadow, gpu, mode, k_keep, nam
 
     run["canon_use_outside"] = f"{_CK.TAG} {_CK.OUTSIDE_CELL}" in txt
     ok, kind = session_ok(rc, txt, len(names), (out / "rollouts.npz").is_file() and (out / "diag.json").is_file())
+    run["ok"] = bool(ok)
     run["verdict"] = kind
     if ok:
         _bundle().TK.require_mark(out / "session.log")  # proof the bare kit really applied
-    (out / "run.json").write_text(json.dumps(run, indent=1))
+    rj_out = out / "run.json"
+    if rj_out.exists():
+        rj_out.unlink()
+    rj_out.write_text(json.dumps(run, indent=1))
     if ok and kind.startswith("close_hang"):
         print(
             f"{CLOSE_HANG} session did not end after the closing-start marker and was cut: ok by the output check · "
@@ -265,8 +269,14 @@ def _stage_spec(out, spec, shadow):
     out.mkdir(parents=True, exist_ok=True)
     V = spec["variants"]
     names = sorted(V)
-    (out / "variants.json").write_text(json.dumps(V, indent=1))
-    (out / "clips.txt").write_text("".join(n.removesuffix(TREE_SFX) + "\n" for n in names))
+    for fn, content in (
+        ("variants.json", json.dumps(V, indent=1)),
+        ("clips.txt", "".join(n.removesuffix(TREE_SFX) + "\n" for n in names)),
+    ):
+        fp = out / fn
+        if fp.exists():
+            fp.unlink()
+        fp.write_text(content)
     seq = shadow / spec["seq_rel"]
     if not seq.is_dir():
         raise InputMissingError(f"{MARK} shadow SEQ_DIR missing {seq}")
@@ -388,6 +398,16 @@ def link_run(gd: Path, rd: Path) -> None:
     tmp.rename(rd)
 
 
+def run_ok(rj: Path) -> bool:
+    """True when run.json records a passing session (including close_hang runs whose outputs passed)."""
+    if not rj.is_file():
+        return False
+    d = json.loads(rj.read_text())
+    if "ok" in d:
+        return bool(d["ok"])
+    return d.get("rc") == 0 or str(d.get("verdict", "")).startswith("close_hang")
+
+
 def run_cell(a, cell: dict, clips: list[str], gens: list[tuple], shadow: Path, problem, tech) -> int:
     """gens = per clip (bundle, work place d, generation record vj) · problem/tech = augment.stage canon_problem /
     canon_tech_fail -> clips batched (0 = not batched: fewer than 2 clips to roll)."""
@@ -413,7 +433,7 @@ def run_cell(a, cell: dict, clips: list[str], gens: list[tuple], shadow: Path, p
         )
     t0 = time.time()
     rj = gd / "run.json"
-    if not (rj.is_file() and json.loads(rj.read_text()).get("rc") == 0 and (gd / "rollouts.npz").is_file()):
+    if not (run_ok(rj) and (gd / "rollouts.npz").is_file()):
         if run_spec(spec, shadow, gd, "A", AP.EPC, a.gpu, "", k_keep=AP.K_KEEP) != 0:
             raise SystemExit(f"{CELL_BATCH_MARK} ✗ cell {cell['bundle']} bundle rollout failed: {gd}/session.log")
     for _c, d, _vj in rows:

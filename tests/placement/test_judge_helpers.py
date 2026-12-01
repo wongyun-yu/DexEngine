@@ -82,3 +82,37 @@ def test_reject_tally_format():
         reject_tally({"confirm/error": 2, "sparse/coverage x": 5})
         == " · reject_tally sparse/coverage_x=5 confirm/error=2"
     )
+
+
+def test_dz_side_gpu_matches_cpu_loop(monkeypatch):
+    from types import SimpleNamespace
+
+    from dexengine.placement.judge import search as JS
+
+    rng = np.random.default_rng(13)
+    nx, ny, nz, A, NBx, NBy, n_yaw, K = 8, 7, 5, 16, 4, 3, 4, 4
+    Op = rng.random((nx + NBx, ny + NBy, nz, A)) < 0.35
+    Ops = Op & (rng.random(Op.shape) < 0.7)
+    # Skewed small float16 margins stress float64 accumulation parity across long clips (F=1500).
+    Mps = (rng.random(Op.shape) * 0.05 + (rng.random(Op.shape) < 0.05) * 0.5).astype(np.float16)
+
+    class _Dummy(JS.SearchMixin):
+        pass
+
+    for F in (20, 1500):
+        gis = [
+            np.stack([rng.integers(-1, nx + 1, F), rng.integers(-1, ny + 1, F), rng.integers(-1, nz + 2, F)], 1)
+            for _ in range(n_yaw)
+        ]
+        ais = [rng.integers(0, A, (F, K)) for _ in range(n_yaw)]
+        S = {"P": {"nx": nx, "ny": ny, "nz": nz}, "OKp": {1: Op}, "OKsp": {1: Ops}, "MGsp": {1: Mps}}
+        obj = _Dummy()
+        obj.DZ, obj.NBx, obj.NBy, obj.sides = [1], NBx, NBy, {"right": S}
+        cnt_g, cnts_g, mgs_g = obj._dz_side_gpu(S, 1, n_yaw, gis, ais, nz, nx, ny)
+        # Force CPU reference loop even on CUDA hosts so both implementations are actually compared.
+        with monkeypatch.context() as mp:
+            mp.setattr(JS, "DEV", "cpu")
+            _V, COV, COVS, MGV, _ = obj._dz_volumes(SimpleNamespace(n_yaw=n_yaw), {"right": (gis, ais)}, F, None, 5)
+        assert np.array_equal(cnt_g, COV[1])
+        assert np.array_equal(cnts_g, COVS[1])
+        assert np.array_equal(mgs_g, MGV[1])

@@ -145,6 +145,12 @@ def audit_collision_and_preset(self):
     from dexengine.rl.tasks.scene import collision_dyn_pairs as _dg
 
     _dg.assert_done(self.scene)  # dyn-pair groups still pending = the pair-off pairs still collide: fail
+    from dexengine.rl.tasks.scene import collision_obj_off as _og
+
+    _og.assert_done(self.scene)  # obj-off groups still pending = extra <-> main object still collide: fail
+    from dexengine.rl.tasks.scene import collision_split_off as _sg
+
+    _sg.assert_done(self.scene)  # split-off groups still pending = /Robot <-> /RobotL still collide: fail
     _eval_cross_off = bool(_ci.get("cross_off"))
     _arm_obj_nocoll = bool(_ci.get("arm_obj"))
     _arm_obj_pairs = int(_ci.get("arm_obj_pairs", 0))

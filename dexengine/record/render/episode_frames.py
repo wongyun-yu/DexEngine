@@ -11,7 +11,7 @@ from dexengine.record.render import writer as CW
 
 def capture_frames(steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, hv, hv_sides, first_cap):
     """Frame loop of one episode: per step write the state, capture (first FIRST_WARMUP renders, later FRAME_RENDERS),
-    feed the background writer and the visibility / head-view tallies. Returns the first capture time."""
+    feed the background writer and the visibility / head-view tallies. Returns (first_cap, aborted)."""
     from dexengine.record.render.episode import FIRST_WARMUP, FRAME_RENDERS  # this module's caller (loaded)
 
     for i, st in enumerate(steps):
@@ -22,7 +22,14 @@ def capture_frames(steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, h
         if i == 0:
             first_cap = clk() - c
         tm["capture"] += clk() - c
-        tap(i, cap)
+        if i == 0:
+            print(f"{CW.FRAME_HEAD}0/{len(steps)} (step {st})", flush=True)
+        if tap(i, cap):
+            print(
+                f"{CW.FRAME_HEAD}early abort at {i}/{len(steps)} (brightness gate listed for re-render)",
+                flush=True,
+            )
+            return first_cap, True
         # mp4 x3 and depth conversion on the background thread (waits when the queue is full)
         W.add(cap)
         c = clk()
@@ -33,9 +40,9 @@ def capture_frames(steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, h
             c = clk()
             hv.add({s: v["pts"][st] for s, v in hv_sides.items()}, eye[0], eye[1], cal["zed"])
             tm["headview"] += clk() - c
-        if i % 60 == 0:
+        if i > 0 and i % 60 == 0:
             print(f"{CW.FRAME_HEAD}{i}/{len(steps)} (step {st})", flush=True)
-    return first_cap
+    return first_cap, False
 
 
 def episode_meta(T, look_settle, steps, cal, rig, heads, vis_meta, S, extra):

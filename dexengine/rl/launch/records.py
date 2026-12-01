@@ -140,6 +140,18 @@ def ckpt_saved(text: str) -> list[tuple[str, int]]:
     return [(m.group(1), int(m.group(2))) for m in _SAVED.finditer(text)]
 
 
+def recorded_mps_workers(manifest_path: Path) -> int | None:
+    """Resolved MPS_WORKERS recorded in an earlier training manifest (`RECIPE::MPS_WORKERS=<w>`), or None."""
+    if not manifest_path.is_file():
+        return None
+    for ln in manifest_path.read_text(errors="replace").splitlines():
+        if ln.startswith("RECIPE::MPS_WORKERS="):
+            val = ln.split("=", 1)[1].strip()
+            if val.isdigit() and int(val) >= 1:
+                return int(val)
+    return None
+
+
 def coll_preset_marker(tree: Path, run: str, render_rundir: str = "") -> Path:
     """The collision-preset record of a run (the folder that holds checkpoints/; `tree` = the run tree)."""
     return Path(render_rundir) / "coll_preset.txt" if render_rundir else run_dir(run, tree) / "coll_preset.txt"

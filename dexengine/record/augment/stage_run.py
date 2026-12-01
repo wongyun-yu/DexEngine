@@ -38,11 +38,11 @@ from dexengine.record.augment.stage import (
 from dexengine.record.render import fov as FOW
 
 
-def gen_for(a, cell: dict, clip: str, root: Path, shadow: Path, env: dict, fp: str) -> tuple:
+def gen_for(a, cell: dict, clip: str, root: Path, shadow: Path, env: dict, fp: str, pools=None) -> tuple:
     bundle = judged_bundle(a, cell)
     fp = judge_key(fp, bundle)
     d = root / "clips" / fp / clip
-    return bundle, d, gen(a, cell, clip, d, shadow, env, bundle)
+    return bundle, d, gen(a, cell, clip, d, shadow, env, bundle, pools=pools)
 
 
 def _post_check(pj, vj, a, shadow, rd, fo, d, env):
@@ -243,8 +243,11 @@ def run(a, per_cell: list[tuple[dict, list[str]]], skipped: dict | None = None, 
     say(VISUAL_NOTE)
     print(PF.pool_line(), flush=True)
     items, counts = [], []
+    from dexengine.record.augment import bake as AB  # noqa: PLC0415
+
+    pools = AB.SharedPoolGroup()
     PF.start(
-        [(f"{id(c)}/{k}", (a, c, k, root, shadow, env, fp)) for c, ks in per_cell for k in ks],
+        [(f"{id(c)}/{k}", (a, c, k, root, shadow, env, fp, pools)) for c, ks in per_cell for k in ks],
         gen_for,
         PF.pool_sizes()["gen"],
     )
@@ -254,7 +257,7 @@ def run(a, per_cell: list[tuple[dict, list[str]]], skipped: dict | None = None, 
                 a,
                 cell,
                 clips,
-                [PF.take(f"{id(cell)}/{k}") or gen_for(a, cell, k, root, shadow, env, fp) for k in clips],
+                [PF.take(f"{id(cell)}/{k}") or gen_for(a, cell, k, root, shadow, env, fp, pools) for k in clips],
                 shadow,
                 canon_problem,
                 canon_tech_fail,
@@ -271,6 +274,7 @@ def run(a, per_cell: list[tuple[dict, list[str]]], skipped: dict | None = None, 
                 )
     finally:
         PF.stop()
+        pools.stop_all()
     want = AP.PER_CLIP * len(counts)
     short = sum(max(0, AP.PER_CLIP - c["picked"]) for c in counts)  # the record-only path keeps <= CAND_MAX candidates
     unsecured = [c["clip"] for c in counts if (c.get("admit") or {}).get("secured", 0) < AP.SECURE]

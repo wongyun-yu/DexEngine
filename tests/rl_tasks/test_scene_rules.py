@@ -63,7 +63,7 @@ def test_extra_slot_rows_and_expectation():
     got = xa.rows(slots, [None, None], robot, obj, filt)
     assert got == {"RE": "empty:OFF(filter 2) empty:ON", "OE": "empty:ON empty:OFF(filter 1)"}
     assert xa.norm("empty:OFF(filter 2) empty:partial(filter 1 / 2)") == "empty:OFF empty:partial"
-    assert xa.expected([None]) == {"RE": "empty:ON", "OE": "empty:OFF"}
+    assert xa.expected([None]) == {"RE": "empty:ON", "OE": "empty:ON"}
 
 
 def test_extra_slot_check_raises_on_mismatch_and_missing_kinds():
@@ -72,7 +72,7 @@ def test_extra_slot_check_raises_on_mismatch_and_missing_kinds():
         xa.check(res, [0], None)
     with pytest.raises(RuntimeError, match="differs"):
         xa.check(res, [0], [[None]])
-    ok = [{"extra_slots": 1, "extra": {"RE": "empty:ON", "OE": "empty:OFF(filter 1)"}}]
+    ok = [{"extra_slots": 1, "extra": {"RE": "empty:ON", "OE": "empty:ON"}}]
     xa.check(ok, [0], [[None]])
     xa.check([{"extra_slots": 0}], [0], None)
 

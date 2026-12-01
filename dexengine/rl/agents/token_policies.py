@@ -4,17 +4,12 @@ The trunk is a standard pre-LN transformer (ViT/DiT-block style: MHA + 4x GELU M
 of the observation (``obs_layout``). PPO needs a tractable log-probability, so the action head is Gaussian. Pure
 torch + skrl mixins (no Isaac import); class and attribute names are part of the checkpoint format.
 
-Update-pass acceleration: a trunk call that computes gradients on CUDA (the PPO update) runs under bf16 autocast and
-through ``torch.compile`` (LayerNorm, GELU and residual fusion; relative output difference about 3e-7). Rollouts and
-evaluation run under ``no_grad`` and always take the eager FP32 path, so actions and evaluation results of the same
-weights do not depend on it. Heads, distributions and log-probabilities stay FP32. The compiled backward pass needs
+Update-pass and training-rollout acceleration: on CUDA, gradient calls (the PPO update) and no-grad calls with
+batch >= 16 (rollout and deferred critic) run under bf16 autocast through ``torch.compile`` with the written-out
+attention (``_attention_grad``) and single-bmm packed live tokenizer (``_packed_embed_grad``). Frozen replay / judge
+(``DEXENGINE_FROZEN_REPLAY=1``), ``DEXENGINE_TOKEN_EAGER_FP32=1``, CPU calls, and small batches (< 16) run the eager
+FP32 module path (``_trunk``). Heads, distributions and log-probabilities stay FP32. The compiled backward pass needs
 networkx 3.x.
-
-The gradient pass computes the attention written out (``_attention_grad``: the MultiheadAttention's own projections,
-softmax(q k^T / sqrt(d_head)) v) instead of the module call: with 17-34 tokens and 16-wide heads the fused
-scaled-dot-product kernels the module dispatches to (flash attention) took 54 % of the update's GPU time, and the
-written-out form compiles to a few dense matmuls (update minibatch 55.6 -> 36.6 ms bimanual, 78.9 -> 37.4 ms one
-hand, one 24 GB GPU). Same parameters, same function; rollouts and evaluation keep the module call (bit-identical).
 """
 
 from __future__ import annotations
@@ -30,14 +25,8 @@ from skrl.models.torch import DeterministicMixin, GaussianMixin, Model
 from dexengine.rl.agents.obs_layout import _token_slices_bimanual
 
 print(
-    "[NUMERICS] token trunk under bf16 autocast in the update (gradient) pass · rollout/eval FP32",
-    flush=True,
-)
-print(
-    "[NUMERICS] token trunk compiled with torch.compile in the update (gradient) pass · rollout/eval eager", flush=True
-)
-print(
-    "[NUMERICS] gradient-pass attention written out (_attention_grad) · rollout/eval module call",
+    "[NUMERICS] token trunk: CUDA update & rollout (batch>=16) bf16 autocast + torch.compile + _attention_grad"
+    " · frozen replay/judge FP32 eager",
     flush=True,
 )
 
@@ -93,18 +82,76 @@ class _TokenTrunk(nn.Module):
     def __init__(self, slices: dict, d_model: int, n_layers: int, n_heads: int):
         super().__init__()
         self.token_names = list(slices.keys())
+        self._slice_lens = [len(slices[n]) for n in self.token_names]
+        self._max_tok_dim = max(self._slice_lens)
+        flat_idx = []
+        mask = torch.zeros(len(self.token_names), self._max_tok_dim)
         for i, name in enumerate(self.token_names):
-            self.register_buffer(f"_idx_{i}", torch.tensor(slices[name], dtype=torch.long))
+            sl = slices[name]
+            self.register_buffer(f"_idx_{i}", torch.tensor(sl, dtype=torch.long))
+            flat_idx.extend(sl + [sl[0]] * (self._max_tok_dim - len(sl)))
+            mask[i, : len(sl)] = 1.0
+        self.register_buffer("_flat_idx", torch.tensor(flat_idx, dtype=torch.long), persistent=False)
+        self.register_buffer("_tok_mask", mask, persistent=False)
         self.embed = nn.ModuleList([nn.Linear(len(slices[n]), d_model) for n in self.token_names])
         self.type_embed = nn.Parameter(torch.zeros(len(self.token_names), d_model))
         nn.init.normal_(self.type_embed, std=0.02)
         self.blocks = nn.ModuleList([_TokenBlock(d_model, n_heads) for _ in range(n_layers)])
         self.ln_f = nn.LayerNorm(d_model)
 
+    def _rebuild_flat_idx(self) -> None:
+        """Keep non-persistent ``_flat_idx`` synchronized with persistent ``_idx_<i>`` buffers after checkpoint load."""
+        parts = []
+        k_max = self._max_tok_dim
+        for i in range(len(self.token_names)):
+            idx = getattr(self, f"_idx_{i}")
+            pad = k_max - idx.numel()
+            parts.append(torch.cat([idx, idx[:1].expand(pad)]) if pad > 0 else idx)
+        self._flat_idx.copy_(torch.cat(parts, dim=0).to(device=self._flat_idx.device, dtype=self._flat_idx.dtype))
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        self._rebuild_flat_idx()
+
     def forward(self, obs):  # (B, obs_dim) -> (B, d_model)
-        if torch.is_grad_enabled() and obs.is_cuda:
-            return _trunk_update(self, obs)
+        if obs.is_cuda:
+            if torch.is_grad_enabled():
+                return _trunk_update(self, obs)
+            if (
+                obs.shape[0] >= 16
+                and os.environ.get("DEXENGINE_TOKEN_EAGER_FP32", "0") != "1"
+                and (
+                    os.environ.get("DEXENGINE_FROZEN_REPLAY", "0") != "1"
+                    or os.environ.get("DEXENGINE_TOKEN_FROZEN_BF16", "0") == "1"
+                )
+            ):
+                return _trunk_infer(self, obs)
         return self._trunk(obs)
+
+    def _packed_embed_grad(self):
+        """Pack live (W_pad, b_tot) for single-bmm tokenization (used by both update and no-grad rollout)."""
+        k_max = self._max_tok_dim
+        w_pad = torch.stack(
+            [F.pad(emb.weight.T, (0, 0, 0, k_max - k)) for emb, k in zip(self.embed, self._slice_lens, strict=True)],
+            dim=0,
+        )
+        b_tot = torch.stack([emb.bias for emb in self.embed], dim=0) + self.type_embed
+        return w_pad, b_tot
+
+    def _trunk_fast(self, obs, w_pad, b_tot):
+        t_cnt = len(self.embed)
+        if torch.is_autocast_enabled():
+            dt = torch.get_autocast_dtype("cuda")
+            g = obs.to(dt).index_select(-1, self._flat_idx).view(obs.shape[0], t_cnt, self._max_tok_dim)
+            g = g * self._tok_mask.to(dt)
+            x = torch.bmm(g.transpose(0, 1), w_pad.to(dt)).transpose(0, 1) + b_tot.to(dt)
+        else:
+            g = obs.index_select(-1, self._flat_idx).view(obs.shape[0], t_cnt, self._max_tok_dim) * self._tok_mask
+            x = torch.bmm(g.transpose(0, 1), w_pad).transpose(0, 1) + b_tot
+        for blk in self.blocks:
+            x = x + _attention_grad(blk.attn, blk.ln1(x))
+            x = x + blk.mlp(blk.ln2(x))
+        return self.ln_f(x).mean(dim=1)
 
     def _trunk(self, obs):
         toks = [emb(obs.index_select(-1, getattr(self, f"_idx_{i}"))) for i, emb in enumerate(self.embed)]
@@ -115,13 +162,23 @@ class _TokenTrunk(nn.Module):
 
 
 def _trunk_update_path(trunk, obs):
-    """The gradient-computing trunk call: bf16 autocast, output cast back to FP32."""
+    """The gradient-computing trunk call: bf16 autocast + packed single-bmm tokenizer, output cast back to FP32."""
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        return trunk._trunk(obs).float()
+        w_pad, b_tot = trunk._packed_embed_grad()
+        return trunk._trunk_fast(obs, w_pad, b_tot).float()
 
 
-# Compiled as a module-level function, not an instance attribute, so state_dict and deepcopy are unaffected.
+def _trunk_infer_path(trunk, obs):
+    """Compiled bf16 rollout/eval path reading live embedding params (immune to fused-Adam _version invariance)."""
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        w_pad, b_tot = trunk._packed_embed_grad()
+        return trunk._trunk_fast(obs, w_pad, b_tot).float()
+
+
+# Compiled as module-level functions, not instance attributes, so state_dict and deepcopy are unaffected.
+# Use default inductor mode (no mode="reduce-overhead" / CUDA graphs, which conflict with PhysX/Isaac Sim CUDA state).
 _trunk_update = torch.compile(_trunk_update_path)
+_trunk_infer = torch.compile(_trunk_infer_path)
 
 
 class TokenResidualPolicy(GaussianMixin, Model):
@@ -239,6 +296,7 @@ def _load_dual_policy_fn(raw_env, device, log_std_bounds, size, r_ckpt, l_ckpt):
         # checkpoint stored (one-hand 0-based, possibly in another order).
         for i, name in enumerate(pol.trunk.token_names):
             getattr(pol.trunk, f"_idx_{i}").copy_(torch.as_tensor(slices[name], dtype=torch.long, device=device))
+        pol.trunk._rebuild_flat_idx()
         pol.eval()
         pre = RunningStandardScaler(size=obs207, device=device)
         pre.load_state_dict(ck["state_preprocessor"])

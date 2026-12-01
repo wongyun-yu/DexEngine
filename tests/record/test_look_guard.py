@@ -23,6 +23,7 @@ SCAN = ("dexengine", "experiments", "ops", "scripts")
 #: (file, function) of every frame producer; each must call look_guard.require (the inventory of the report)
 GUARDED = {
     ("dexengine/record/render/rig.py", "rgb"),
+    ("dexengine/record/render/rig.py", "rgb_gpu"),
     ("dexengine/record/render/writer.py", "__init__"),
     ("dexengine/record/render/writer.py", "add"),
     ("dexengine/record/looks/augvis/render.py", "save"),

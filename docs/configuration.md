@@ -47,6 +47,10 @@ no redistribution). Download it once per data root, together with the look D mat
 python -m dexengine.record.looks.look_d --mirror   # each user downloads it from NVIDIA under NVIDIA's terms
 ```
 
+Look D is part of every scene, so training and judging read the look D materials and props from the mirror as well
+(unless the RL switch `look_train_lite` is on, which leaves them out of training and judge processes; the shipped
+recipe `configs/rl/recipe.yaml` sets it on, so a recipe launch trains and judges without them).
+
 The files land in the look mirror under the data root (`dexengine.record.looks.look_assets.MIRROR_REL`). The code
 pins their sha256 (`look_assets.WILLOW_SHA256`). A missing or changed file stops the run with a `ConfigError` that
 names the download step. Every Isaac Lab process prints a `[DESK]` line with the file it spawned. There is no desk
@@ -70,7 +74,11 @@ choice: `--set scene.…`, `DEXENGINE_DESK` and `DEXENGINE_DESK_USD` are refused
 both hands. It also has a `launcher` table of launcher-only defaults. Keys that start with `DEXENGINE_` are handed to
 the Isaac Lab trainer process as environment variables. Every other key becomes part of the trainer's argv. Values a
 caller gives with `--set` win when they are non-empty. Per-hand settings come from
-`dexengine.core.hands.HAND_RL_RECIPES`, and the launch prints them as `[HAND_RECIPE]`.
+`dexengine.core.hands.HAND_RL_RECIPES`, and the launch prints them as `[HAND_RECIPE]`. The switch `look_train_lite`
+(`--set look_train_lite=1`; default off, and on in the shipped recipe) builds training and judge scenes without look
+D's visual-only parts (`dexengine.record.looks.look_d.TRAIN_LITE_DROP`) and the visual desk mesh; physics is the
+same, and the trainer prints
+`[SCENE_LOOK] mode=…`. Replay, record and render processes always build the full look and die with the switch on.
 
 **Shell stages.** `configs/pipeline.env` accepts only the keys in `PIPELINE_CONFIG_KEYS` (`scripts/_lib.sh`). Any
 other key, or a line that is not `KEY=VALUE`, stops the stage. Empty values mean "required": the stage dies and names
@@ -185,7 +193,8 @@ gym entry point, at import time, where no command line reaches.
   `scripts/stage3_rl.py` become. A recorded launch environment can be replayed as is. `RENDER_ONLY` and
   `FROZEN_RENDER_OUT` only write dumps for a record session (with `DUMP_ONLY=1` or `DRYRUN=1`).
 - The scene inputs of those dumps (`DEXENGINE_KEY_LIGHT`, `DEXENGINE_CAMERA_FOCAL_MM`) come from
-  `dexengine.record.looks.scene_env`; the look itself is `dexengine.record.looks.look_d`. The knobs of the old render
+  `dexengine.record.looks.scene_env`; the look itself is `dexengine.record.looks.look_d`, built with the scene, and
+  the launcher sets `look_train_lite` off for them. The knobs of the old render
   look (`DEXENGINE_AUG_*`, `DEXENGINE_LOG_EGO_PITCH`, `RENDER_EGO_FOCAL_MM`, `PRESET`) and the other removed renderer
   inputs (`dexengine.rl.render_removed`) die when set.
 - The trainer-side `DEXENGINE_*` knobs come from the recipe.

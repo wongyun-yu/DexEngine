@@ -12,51 +12,52 @@ Requirements this PPO learner assumes:
      (TokenPerHandResidualPolicy / SmallPerHandResidualPolicy) — per-dim
      log-probs are separable, so per-side log-probs are exact partial sums.
 
-Overridden skrl internals:
-  - ``init``: extra memory tensors (rewards_right/left, values_two, returns_two,
-    advantages_right/left, log_prob_r/l) and the per-side sampled-tensor list.
-  - ``act``: additionally stores per-side OLD log-probs (partial sums of the
-    per-dim Gaussian log-probs over each tower's action dims).
-  - ``record_transition``: reads reward_right/left from infos, evaluates the
-    two-head critic once, applies per-side time-limit bootstrap, stores all
-    tensors in a single add_samples call.
-  - ``_update``: per-side GAE (same gamma/lambda), per-side PPO-clip losses
-    summed, value loss = MSE(V_r, ret_r) + MSE(V_l, ret_l), KL (threshold
-    early-stop AND any adaptive-LR scheduler) = sum of the per-side KLs.
-    DISTRIBUTED (multigpu): the KL is all-reduced to the global mean BEFORE the
-    early-stop break so every rank takes the same branch (stock skrl 1.4.3
-    breaks on the local KL — desyncs the gradient all-reduce count). The
-    reduce_parameters() gradient all-reduce + KLAdaptiveLR all-reduce mirror
-    stock PPO. On a single GPU the all-reduce branches are not taken.
-
-Checkpoint format: module names unchanged (policy/value/optimizer/
-state_preprocessor/value_preprocessor) but value + value_preprocessor are
-2-dim — a format of its own. Runs without --per_side_advantage never construct this class, so their
-checkpoint format is the stock one.
+Checkpoint format: module names unchanged (policy/value/optimizer/state_preprocessor/value_preprocessor)
+with 2-dim value + value_preprocessor.
 """
 
 # Portions follow skrl (MIT; Copyright (c) 2021 Toni-SM). The licence text is in THIRD_PARTY.md.
 
-import itertools
 from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from skrl import config
-from skrl.agents.torch import Agent
 from skrl.agents.torch.ppo import PPO
 from skrl.resources.schedulers.torch import KLAdaptiveLR
 
 from dexengine.rl.agents.loss_sums import LossSums
+from dexengine.rl.agents.ppo_fast import (
+    can_use_gpu_kl_skip,
+    compute_gae_both_fast,
+    current_policy_stddev,
+    eval_value_chunked,
+    fast_act_gaussian,
+    per_side_policy_loss_fast,
+    per_side_value_loss_fast,
+)
+from dexengine.rl.agents.track_fast import flush_reward_tracker, record_transition_fast
 
 
 class PerSidePPO(PPO):
     """PPO with per-side reward streams, per-side GAE, and factored policy loss."""
 
+    _IPC_TENSORS = (
+        "states",
+        "actions",
+        "terminated",
+        "truncated",
+        "rewards_right",
+        "rewards_left",
+        "values_two",
+        "log_prob_r",
+        "log_prob_l",
+        "dones_right",
+        "dones_left",
+    )
+
     def __init__(self, models, memory=None, observation_space=None, action_space=None, device=None, cfg=None):
         cfg = dict(cfg or {})
-        # (right_dim, left_dim) action split; mu layout is [right | left].
         self._per_side_dims = tuple(cfg.pop("per_side_dims", (12, 12)))
         super().__init__(
             models=models,
@@ -68,10 +69,20 @@ class PerSidePPO(PPO):
         )
         self._current_log_prob_r = None
         self._current_log_prob_l = None
+        self._values_deferred = False
+        self._kl_tripped_epochs: set[int] = set()
+        self._all_params: list[nn.Parameter] = []
 
     def init(self, trainer_cfg=None) -> None:
-        """Create the per-side memory tensors on top of the stock PPO set."""
+        """Create per-side memory tensors, cache parameter list, and bind zero-copy MPS IPC bridge if active."""
+        from dexengine.rl.train import mps_ipc_ppo  # noqa: PLC0415
+
         super().init(trainer_cfg=trainer_cfg)
+        self._all_params = (
+            list(self.policy.parameters())
+            if self.policy is self.value
+            else list(self.policy.parameters()) + list(self.value.parameters())
+        )
         if self.memory is not None:
             self.memory.create_tensor(name="rewards_right", size=1, dtype=torch.float32)
             self.memory.create_tensor(name="rewards_left", size=1, dtype=torch.float32)
@@ -81,13 +92,8 @@ class PerSidePPO(PPO):
             self.memory.create_tensor(name="advantages_left", size=1, dtype=torch.float32)
             self.memory.create_tensor(name="log_prob_r", size=1, dtype=torch.float32)
             self.memory.create_tensor(name="log_prob_l", size=1, dtype=torch.float32)
-            # reset_scheme=decoupled: per-side done streams. Under the per-side snap the env publishes
-            # done_right/done_left extras (a side's gate failure no longer ends the episode); each side's GAE must
-            # terminate at ITS OWN done so the value function never bootstraps across the side teleport. Absent
-            # extras -> zeros -> the per-side dones reduce to the env-level dones.
             self.memory.create_tensor(name="dones_right", size=1, dtype=torch.bool)
             self.memory.create_tensor(name="dones_left", size=1, dtype=torch.bool)
-            # Per-side minibatch fields (replaces the stock 1-stream list).
             self._tensors_names = [
                 "states",
                 "actions",
@@ -98,36 +104,34 @@ class PerSidePPO(PPO):
                 "advantages_right",
                 "advantages_left",
             ]
+            if mps_ipc_ppo.enabled(self.device):
+                self._mps_bridge = mps_ipc_ppo.MPSRank0Bridge(self, self._IPC_TENSORS)
 
-    def _split_log_prob(self, actions: torch.Tensor) -> tuple:
-        """Per-side log-probs of `actions` under the CURRENT policy distribution.
-
-        Diagonal Gaussian -> per-dim log-probs are independent; each side's
-        log-prob is the partial sum over its tower's action dims.
-        """
-        d_r = self._per_side_dims[0]
-        lp = self.policy.distribution(role="policy").log_prob(actions)  # (N, act_dim)
-        return lp[..., :d_r].sum(-1, keepdim=True), lp[..., d_r:].sum(-1, keepdim=True)
-
-    def act(self, states: torch.Tensor, timestep: int, timesteps: int) -> torch.Tensor:
-        actions, log_prob, outputs = super().act(states, timestep, timesteps)
-        # random_timesteps path has no distribution; unused in this repo (always 0).
-        if timestep >= self._random_timesteps:
-            with torch.no_grad():
-                self._current_log_prob_r, self._current_log_prob_l = self._split_log_prob(actions)
+    def act(self, states: torch.Tensor, timestep: int, timesteps: int):
+        if timestep < self._random_timesteps:
+            return super().act(states, timestep, timesteps)
+        with torch.no_grad(), torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
+            s = self._state_preprocessor(states)
+            actions, log_prob, lp_r, lp_l, outputs = fast_act_gaussian(
+                self.policy, s, split_dim=self._per_side_dims[0]
+            )
+            self._current_log_prob = log_prob
+            self._current_log_prob_r = lp_r
+            self._current_log_prob_l = lp_l
         return actions, log_prob, outputs
+
+    def write_tracking_data(self, timestep: int, timesteps: int) -> None:
+        """Flush buffered GPU episode rewards/timesteps before skrl's TensorBoard write."""
+        flush_reward_tracker(self)
+        super().write_tracking_data(timestep, timesteps)
 
     def record_transition(
         self, states, actions, rewards, next_states, terminated, truncated, infos: Any, timestep: int, timesteps: int
     ) -> None:
-        # The skrl base class handles cumulative-reward tracking / timestep bookkeeping.
-        Agent.record_transition(
-            self, states, actions, rewards, next_states, terminated, truncated, infos, timestep, timesteps
-        )
+        record_transition_fast(self, rewards, terminated, truncated, timestep)
         if self.memory is None:
             return
         self._current_next_states = next_states
-
         try:
             r_r = infos["reward_right"].detach().to(self.device, dtype=torch.float32).view(-1, 1)
             r_l = infos["reward_left"].detach().to(self.device, dtype=torch.float32).view(-1, 1)
@@ -136,8 +140,6 @@ class PerSidePPO(PPO):
                 "[PerSidePPO] env extras missing reward_right/reward_left — the env must be "
                 "built with cfg.per_side_reward=True (--per_side_advantage 1)"
             ) from e
-
-        # Per-side dones (reset_scheme=decoupled). Missing extras -> zeros (env-level dones only).
         _d_r = infos.get("done_right") if hasattr(infos, "get") else None
         _d_l = infos.get("done_left") if hasattr(infos, "get") else None
         d_r = (
@@ -150,53 +152,135 @@ class PerSidePPO(PPO):
             if _d_l is not None
             else torch.zeros_like(terminated, dtype=torch.bool)
         )
-
         if self._rewards_shaper is not None:
             rewards = self._rewards_shaper(rewards, timestep, timesteps)
             r_r = self._rewards_shaper(r_r, timestep, timesteps)
             r_l = self._rewards_shaper(r_l, timestep, timesteps)
 
-        # Two-head critic: one forward gives both side values (raw scale after inverse).
-        with torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
-            values_two, _, _ = self.value.act({"states": self._state_preprocessor(states)}, role="value")  # (N, 2)
-            values_two = self._value_preprocessor(values_two, inverse=True)
-        values_total = values_two.sum(-1, keepdim=True)
-
-        # Time-limit bootstrap per stream (total kept consistent = sum of sides).
-        if self._time_limit_bootstrap:
-            rewards = rewards + self._discount_factor * values_total * truncated
-            r_r = r_r + self._discount_factor * values_two[:, 0:1] * truncated
-            r_l = r_l + self._discount_factor * values_two[:, 1:2] * truncated
-
-        _samples = {
+        samples = {
             "states": states,
             "actions": actions,
             "rewards": rewards,
-            "next_states": next_states,
             "terminated": terminated,
             "truncated": truncated,
             "log_prob": self._current_log_prob,
-            "values": values_total,
             "rewards_right": r_r,
             "rewards_left": r_l,
-            "values_two": values_two,
             "log_prob_r": self._current_log_prob_r,
             "log_prob_l": self._current_log_prob_l,
             "dones_right": d_r,
             "dones_left": d_l,
         }
-        self.memory.add_samples(**_samples)
+        if not self.secondary_memories:
+            # Hoist critic forward + time-limit bootstrap to batched _update (saves 32 critic launches/worker).
+            self._values_deferred = True
+            self.memory.add_samples(**samples)
+            return
+
+        with torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
+            values_two, _, _ = self.value.act({"states": self._state_preprocessor(states)}, role="value")
+            values_two = self._value_preprocessor(values_two, inverse=True)
+        values_total = values_two.sum(-1, keepdim=True)
+        if self._time_limit_bootstrap:
+            samples["rewards"] = rewards + self._discount_factor * values_total * truncated
+            samples["rewards_right"] = r_r + self._discount_factor * values_two[:, 0:1] * truncated
+            samples["rewards_left"] = r_l + self._discount_factor * values_two[:, 1:2] * truncated
+        samples["values"] = values_total
+        samples["values_two"] = values_two
+        self.memory.add_samples(**samples)
         for memory in self.secondary_memories:
-            memory.add_samples(**_samples)
+            memory.add_samples(**samples)
 
     def _update(self, timestep: int, timesteps: int) -> None:
-        """Per-side GAE + factored PPO update (mirrors stock PPO._update structure)."""
+        """Per-side GAE + factored PPO update (routes through Rank-0 CUDA IPC bridge under intra-GPU MPS)."""
+        from dexengine.rl.train import mps_ipc_ppo  # noqa: PLC0415
 
+        if mps_ipc_ppo.enabled(self.device):
+            self._update_mps_rank0()
+            return
         sampled_batches, sums = self._advantages_and_minibatches()
+        self._run_update_epochs(sampled_batches, sums, distributed=config.torch.is_distributed)
+        self._record_transition_data(sums)
 
+    def _resolve_values_and_rewards(
+        self, states, next_states, r_r, r_l, truncated, existing_values_two
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluate hoisted critic values + time-limit bootstrap, or reuse pre-filled values_two."""
+        if self._values_deferred:
+            values_two, last_values_two = eval_value_chunked(
+                self.value,
+                self._state_preprocessor,
+                self._value_preprocessor,
+                states,
+                next_states,
+                device_type=self._device_type,
+                mixed_precision=self._mixed_precision,
+            )
+            self._values_deferred = False
+            rewards_two = torch.cat([r_r, r_l], dim=-1)
+            if self._time_limit_bootstrap:
+                rewards_two = rewards_two + self._discount_factor * values_two * truncated
+            return values_two, last_values_two, rewards_two
+        rewards_two = torch.cat([r_r, r_l], dim=-1)
+        last_values_two = self._eval_last_values(next_states)
+        return existing_values_two, last_values_two, rewards_two
+
+    def _update_mps_rank0(self) -> None:
+        """Intra-GPU MPS Rank-0 merged update: zero-copy IPC rollout merge, single-process PPO, 1 weight sync."""
+        from dexengine.rl.train import dist_mps, mps_ipc_ppo  # noqa: PLC0415
+
+        bridge = getattr(self, "_mps_bridge", None)
+        if bridge is None:
+            bridge = self._mps_bridge = mps_ipc_ppo.MPSRank0Bridge(self, self._IPC_TENSORS)
+        merged, merged_next = bridge.gather_and_merge(self._current_next_states.float())
+        if bridge.is_rank0:
+            with dist_mps.local_scaler_updates():
+                values_two, merged_last, rewards_two = self._resolve_values_and_rewards(
+                    merged["states"],
+                    merged_next,
+                    merged["rewards_right"],
+                    merged["rewards_left"],
+                    merged["truncated"],
+                    merged["values_two"],
+                )
+                dones = merged["terminated"] | merged["truncated"]
+                dones_two = torch.cat([dones | merged["dones_right"], dones | merged["dones_left"]], dim=-1)
+                returns_two, adv_r, adv_l = self._compute_gae_both(
+                    rewards_two, dones_two, values_two, merged_last, self._discount_factor, self._lambda
+                )
+                merged["values_two"] = self._value_preprocessor(values_two, train=True)
+                merged["returns_two"] = self._value_preprocessor(returns_two, train=True)
+                merged["advantages_right"] = adv_r
+                merged["advantages_left"] = adv_l
+                sampled_batches = mps_ipc_ppo.sample_merged_minibatches(merged, self._tensors_names, self._mini_batches)
+                merged.clear()
+                sums = LossSums(("policy", "policy_r", "policy_l", "value", "entropy"), self.device)
+                self._run_update_epochs(sampled_batches, sums, distributed=False)
+                self._record_transition_data(sums)
+        else:
+            self._values_deferred = False
+        bridge.broadcast_weights()
+
+    def _run_update_epochs(self, sampled_batches, sums, *, distributed: bool) -> None:
+        """Run PPO learning epochs over sampled mini-batches (compiled losses + sequential backward + GPU KL skip)."""
+        gpu_kl_ok = bool(self._kl_threshold) and can_use_gpu_kl_skip(
+            self.optimizer, distributed=distributed, mixed_precision=self._mixed_precision
+        )
+        loss_kw = {
+            "d_r": self._per_side_dims[0],
+            "ratio_clip": float(self._ratio_clip),
+            "value_clip": float(self._value_clip),
+            "clip_pred_v": bool(self._clip_predicted_values),
+            "ent_scale": float(self._entropy_loss_scale),
+            "val_scale": float(self._value_loss_scale),
+        }
         for epoch in range(self._learning_epochs):
             kl_divergences = []
-
+            use_gpu_skip = gpu_kl_ok and epoch >= 1
+            alive = torch.ones((), dtype=torch.bool, device=self.device) if use_gpu_skip else None
+            kl_sum = torch.zeros((), device=self.device) if use_gpu_skip else None
+            kl_cnt = torch.zeros((), device=self.device) if use_gpu_skip else None
+            mb_idx = 0
             for (
                 sampled_states,
                 sampled_actions,
@@ -208,167 +292,121 @@ class PerSidePPO(PPO):
                 sampled_advantages_l,
             ) in sampled_batches:
                 with torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
-                    sampled_states = self._state_preprocessor(sampled_states, train=not epoch)
-
-                    # Refresh the policy distribution on the sampled states, then take
-                    # per-side partial log-prob sums of the taken actions.
-                    _, _, _ = self.policy.act(
-                        {"states": sampled_states, "taken_actions": sampled_actions}, role="policy"
+                    st = self._state_preprocessor(sampled_states, train=not epoch)
+                    kl_div, entropy_loss, policy_loss, policy_loss_l, policy_loss_r = per_side_policy_loss_fast(
+                        self.policy, st, sampled_actions, sampled_log_prob_r, sampled_log_prob_l,
+                        sampled_advantages_r, sampled_advantages_l, **loss_kw,
                     )
-                    next_log_prob_r, next_log_prob_l = self._split_log_prob(sampled_actions)
+                    if distributed:
+                        torch.distributed.all_reduce(kl_div, op=torch.distributed.ReduceOp.SUM)
+                        kl_div = kl_div / config.torch.world_size
+                    if use_gpu_skip:
+                        kl_sum = kl_sum + torch.where(alive, kl_div, kl_div.new_zeros(()))
+                        kl_cnt = kl_cnt + alive.to(kl_div.dtype)
+                        alive = alive & (kl_div <= self._kl_threshold)
+                        found_inf = (~alive).to(torch.float32)
+                    else:
+                        kl_divergences.append(kl_div)
+                        found_inf = None
+                        if self._kl_threshold and kl_div > self._kl_threshold:
+                            break
+                value_loss = self._backward_and_step(
+                    st, sampled_values_two, sampled_returns_two, loss_kw,
+                    entropy_loss, policy_loss, distributed=distributed, found_inf=found_inf,
+                )
+                self._accum_losses(sums, policy_loss, policy_loss_r, policy_loss_l, value_loss, entropy_loss, alive)
+                if use_gpu_skip and (mb_idx & 3) == 3 and not alive:
+                    break
+                mb_idx += 1
+            if use_gpu_skip:
+                if not bool(alive):
+                    self._kl_tripped_epochs.add(epoch)
+                else:
+                    self._kl_tripped_epochs.discard(epoch)
+                kl_divergences = [kl_sum / kl_cnt.clamp_min(1.0)]
+            self._step_learning_rate(kl_divergences, distributed=distributed)
 
-                    # KL per side; the total (sum) drives early-stop + adaptive LR.
-                    with torch.no_grad():
-                        rr = next_log_prob_r - sampled_log_prob_r
-                        rl = next_log_prob_l - sampled_log_prob_l
-                        _kl_r = ((torch.exp(rr) - 1) - rr).mean()
-                        _kl_l = ((torch.exp(rl) - 1) - rl).mean()
-                        kl_divergence = _kl_r + _kl_l
-                        # DISTRIBUTED: the early-stop break below MUST take the same
-                        # branch on every rank — a per-rank break desyncs the
-                        # reduce_parameters() all-reduce count (cross-minibatch
-                        # gradient mixing, eventual NCCL hang; stock skrl 1.4.3 has
-                        # this bug). All-reduce the KL to the global mean so the
-                        # decision (and the logged value) is rank-identical.
-                        if config.torch.is_distributed:
-                            torch.distributed.all_reduce(kl_divergence, op=torch.distributed.ReduceOp.SUM)
-                            kl_divergence /= config.torch.world_size
-                        kl_divergences.append(kl_divergence)
-
-                    if self._kl_threshold and kl_divergence > self._kl_threshold:
-                        break
-
-                    entropy_loss, policy_loss, policy_loss_l, policy_loss_r, value_loss = self._per_side_losses(
-                        next_log_prob_l,
-                        next_log_prob_r,
-                        sampled_advantages_l,
-                        sampled_advantages_r,
-                        sampled_log_prob_l,
-                        sampled_log_prob_r,
-                        sampled_returns_two,
-                        sampled_states,
-                        sampled_values_two,
-                    )
-
-                self._optimizer_step(entropy_loss, policy_loss, value_loss)
-
-                sums.add("policy", policy_loss)
-                sums.add("policy_r", policy_loss_r)
-                sums.add("policy_l", policy_loss_l)
-                sums.add("value", value_loss)
-                if self._entropy_loss_scale:
-                    sums.add("entropy", entropy_loss)
-
-            self._step_learning_rate(kl_divergences)
-
-        self._record_transition_data(sums)
-
-    def _per_side_losses(
-        self,
-        next_log_prob_l,
-        next_log_prob_r,
-        sampled_advantages_l,
-        sampled_advantages_r,
-        sampled_log_prob_l,
-        sampled_log_prob_r,
-        sampled_returns_two,
-        sampled_states,
-        sampled_values_two,
-    ):
-        """Entropy, factored per-side clipped-surrogate policy and two-head value losses of one mini-batch."""
+    def _accum_losses(self, sums, pol, pol_r, pol_l, val, ent, alive: torch.Tensor | None) -> None:
+        if alive is not None:
+            z = pol.new_zeros(())
+            pol, pol_r, pol_l = torch.where(alive, pol, z), torch.where(alive, pol_r, z), torch.where(alive, pol_l, z)
+            val, ent = torch.where(alive, val, z), torch.where(alive, ent, z)
+        sums.add("policy", pol)
+        sums.add("policy_r", pol_r)
+        sums.add("policy_l", pol_l)
+        sums.add("value", val)
         if self._entropy_loss_scale:
-            entropy_loss = -self._entropy_loss_scale * self.policy.get_entropy(role="policy").mean()
+            sums.add("entropy", ent)
+
+    def _backward_and_step(
+        self, st, old_v, returns_two, loss_kw, entropy_loss, policy_loss, *, distributed: bool, found_inf=None
+    ) -> torch.Tensor:
+        """Sequential policy/value backward (halves peak activation VRAM when trunks are separate) + optimizer step."""
+        self.optimizer.zero_grad(set_to_none=True)
+        if self.policy is self.value:
+            with torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
+                value_loss = per_side_value_loss_fast(self.value, st, old_v, returns_two, **loss_kw)
+            self.scaler.scale(policy_loss + entropy_loss + value_loss).backward()
         else:
-            entropy_loss = 0
+            self.scaler.scale(policy_loss + entropy_loss).backward()
+            with torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
+                value_loss = per_side_value_loss_fast(self.value, st, old_v, returns_two, **loss_kw)
+            self.scaler.scale(value_loss).backward()
+        self._finish_optimizer_step(distributed=distributed, found_inf=found_inf)
+        return value_loss
 
-        # Factored policy loss: each tower's ratio graded ONLY by its
-        # own side's advantage (PPO-clip per side, summed).
-        ratio_r = torch.exp(next_log_prob_r - sampled_log_prob_r)
-        surrogate_r = sampled_advantages_r * ratio_r
-        surrogate_r_clipped = sampled_advantages_r * torch.clip(ratio_r, 1.0 - self._ratio_clip, 1.0 + self._ratio_clip)
-        policy_loss_r = -torch.min(surrogate_r, surrogate_r_clipped).mean()
+    def _finish_optimizer_step(self, *, distributed: bool, found_inf=None) -> None:
+        if distributed:
+            from dexengine.rl.train.dist_mps import reduce_models  # noqa: PLC0415
 
-        ratio_l = torch.exp(next_log_prob_l - sampled_log_prob_l)
-        surrogate_l = sampled_advantages_l * ratio_l
-        surrogate_l_clipped = sampled_advantages_l * torch.clip(ratio_l, 1.0 - self._ratio_clip, 1.0 + self._ratio_clip)
-        policy_loss_l = -torch.min(surrogate_l, surrogate_l_clipped).mean()
-
-        policy_loss = policy_loss_r + policy_loss_l
-
-        # Two-head value loss: MSE per side, summed (optional clip per side).
-        predicted_values, _, _ = self.value.act({"states": sampled_states}, role="value")
-        if self._clip_predicted_values:
-            predicted_values = sampled_values_two + torch.clip(
-                predicted_values - sampled_values_two, min=-self._value_clip, max=self._value_clip
-            )
-        value_loss = self._value_loss_scale * (
-            F.mse_loss(sampled_returns_two[:, 0:1], predicted_values[:, 0:1])
-            + F.mse_loss(sampled_returns_two[:, 1:2], predicted_values[:, 1:2])
-        )
-        return entropy_loss, policy_loss, policy_loss_l, policy_loss_r, value_loss
-
-    def _optimizer_step(self, entropy_loss, policy_loss, value_loss):
-        """Backward pass, gradient reduce/clip and optimizer step on the summed loss (identical to stock PPO)."""
-        # optimization step (identical to stock PPO)
-        self.optimizer.zero_grad()
-        self.scaler.scale(policy_loss + entropy_loss + value_loss).backward()
-
-        if config.torch.is_distributed:
-            self.policy.reduce_parameters()
-            if self.policy is not self.value:
-                self.value.reduce_parameters()
-
+            reduce_models(self.policy, self.value)
         if self._grad_norm_clip > 0:
             self.scaler.unscale_(self.optimizer)
-            if self.policy is self.value:
-                nn.utils.clip_grad_norm_(self.policy.parameters(), self._grad_norm_clip)
-            else:
-                nn.utils.clip_grad_norm_(
-                    itertools.chain(self.policy.parameters(), self.value.parameters()), self._grad_norm_clip
-                )
-
-        self.scaler.step(self.optimizer)
+            nn.utils.clip_grad_norm_(self._all_params, self._grad_norm_clip)
+        if found_inf is not None:
+            self.optimizer.found_inf = found_inf
+        try:
+            self.scaler.step(self.optimizer)
+        finally:
+            if found_inf is not None:
+                self.optimizer.found_inf = None
         self.scaler.update()
 
-    def _step_learning_rate(self, kl_divergences):
+    def _step_learning_rate(self, kl_divergences, *, distributed: bool | None = None):
         """Scheduler step after an epoch; the KL-adaptive scheduler reads the mean (rank-averaged) total KL."""
-        # adaptive LR: total KL (sum of per-side KLs)
+        is_dist = config.torch.is_distributed if distributed is None else distributed
         if self._learning_rate_scheduler:
             if isinstance(self.scheduler, KLAdaptiveLR):
-                kl = torch.tensor(kl_divergences, device=self.device).mean()
-                if config.torch.is_distributed:
+                kl = torch.stack(kl_divergences).mean() if kl_divergences else torch.zeros((), device=self.device)
+                if is_dist:
                     torch.distributed.all_reduce(kl, op=torch.distributed.ReduceOp.SUM)
                     kl /= config.torch.world_size
                 self.scheduler.step(kl.item())
             else:
                 self.scheduler.step()
 
+    @staticmethod
+    def _compute_gae_both(rewards, dones, values, last_values, discount_factor, lambda_coefficient):
+        """Compiled vectorized GAE over (T, N, 2) streams; normalizes each side independently."""
+        return compute_gae_both_fast(rewards, dones, values, last_values, discount_factor, lambda_coefficient)
+
+    def _eval_last_values(self, next_states: torch.Tensor | None = None) -> torch.Tensor:
+        """Bootstrap values for the final transition (two heads, raw scale)."""
+        ns = self._current_next_states if next_states is None else next_states
+        with torch.no_grad(), torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
+            self.value.train(False)
+            v_last, _ = self.value.compute({"states": self._state_preprocessor(ns.float())}, role="value")
+            if getattr(self.value, "_d_clip_actions", False):
+                v_last = torch.clamp(v_last, min=self.value._d_clip_actions_min, max=self.value._d_clip_actions_max)
+            self.value.train(True)
+            return self._value_preprocessor(v_last, inverse=True)
+
     def _advantages_and_minibatches(self):
-        """Per-side GAE returns and advantages, then the sampled mini-batches and loss sums."""
-
-        def compute_gae_side(rewards, dones, values, last_values, discount_factor, lambda_coefficient):
-            """Standard GAE over one side's (T, N, 1) streams; returns/normalized adv."""
-            advantage = 0
-            advantages = torch.zeros_like(rewards)
-            not_dones = dones.logical_not()
-            memory_size = rewards.shape[0]
-            for i in reversed(range(memory_size)):
-                next_values = values[i + 1] if i < memory_size - 1 else last_values
-                advantage = (
-                    rewards[i]
-                    - values[i]
-                    + discount_factor * not_dones[i] * (next_values + lambda_coefficient * advantage)
-                )
-                advantages[i] = advantage
-            returns = advantages + values
-            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-            return returns, advantages
-
-        sampled_batches, sums = self._bootstrap_final_values(compute_gae_side)
-        return sampled_batches, sums
+        """Vectorized two-side GAE returns and advantages, then sampled mini-batches and loss sums."""
+        return self._bootstrap_final_values(self._compute_gae_both)
 
     def _record_transition_data(self, sums):
-        """record data (stock keys + per-side diagnostics)."""
+        """Record training diagnostics (stock keys + per-side)."""
         mean = sums.means(self._learning_epochs * self._mini_batches)
         self.track_data("Loss / Policy loss", mean["policy"])
         self.track_data("Loss / Value loss", mean["value"])
@@ -376,54 +414,42 @@ class PerSidePPO(PPO):
         self.track_data("PerSide / Policy loss left", mean["policy_l"])
         if self._entropy_loss_scale:
             self.track_data("Loss / Entropy loss", mean["entropy"])
-
-        self.track_data("Policy / Standard deviation", self.policy.distribution(role="policy").stddev.mean().item())
-
+        self.track_data("Policy / Standard deviation", current_policy_stddev(self.policy))
         if self._learning_rate_scheduler:
             self.track_data("Learning / Learning rate", self.scheduler.get_last_lr()[0])
 
-    def _bootstrap_final_values(self, compute_gae_side):
-        """Bootstrap values for the final transition (two heads, raw scale)."""
-        with torch.no_grad(), torch.autocast(device_type=self._device_type, enabled=self._mixed_precision):
-            self.value.train(False)
-            last_values_two, _, _ = self.value.act(
-                {"states": self._state_preprocessor(self._current_next_states.float())}, role="value"
-            )
-            self.value.train(True)
-            last_values_two = self._value_preprocessor(last_values_two, inverse=True)  # (N, 2)
-
-        values_two = self.memory.get_tensor_by_name("values_two")  # (T, N, 2) raw scale
-        dones = self.memory.get_tensor_by_name("terminated") | self.memory.get_tensor_by_name("truncated")
-        # Per-side dones: env-level dones OR the side's own snap-done (zeros unless
-        # reset_scheme=decoupled -> reduces to `dones`).
-        dones_r = dones | self.memory.get_tensor_by_name("dones_right")
-        dones_l = dones | self.memory.get_tensor_by_name("dones_left")
-        returns_r, advantages_r = compute_gae_side(
-            rewards=self.memory.get_tensor_by_name("rewards_right"),
-            dones=dones_r,
-            values=values_two[..., 0:1],
-            last_values=last_values_two[..., 0:1],
+    def _bootstrap_final_values(self, compute_gae_both):
+        """Evaluate deferred critic values (if needed), run per-side GAE, and sample mini-batches."""
+        states = self.memory.get_tensor_by_name("states")
+        truncated = self.memory.get_tensor_by_name("truncated")
+        values_two, last_values_two, rewards_two = self._resolve_values_and_rewards(
+            states,
+            self._current_next_states,
+            self.memory.get_tensor_by_name("rewards_right"),
+            self.memory.get_tensor_by_name("rewards_left"),
+            truncated,
+            self.memory.get_tensor_by_name("values_two"),
+        )
+        dones = self.memory.get_tensor_by_name("terminated") | truncated
+        dones_two = torch.cat(
+            [
+                dones | self.memory.get_tensor_by_name("dones_right"),
+                dones | self.memory.get_tensor_by_name("dones_left"),
+            ],
+            dim=-1,
+        )
+        returns_two, advantages_r, advantages_l = compute_gae_both(
+            rewards=rewards_two,
+            dones=dones_two,
+            values=values_two,
+            last_values=last_values_two,
             discount_factor=self._discount_factor,
             lambda_coefficient=self._lambda,
         )
-        returns_l, advantages_l = compute_gae_side(
-            rewards=self.memory.get_tensor_by_name("rewards_left"),
-            dones=dones_l,
-            values=values_two[..., 1:2],
-            last_values=last_values_two[..., 1:2],
-            discount_factor=self._discount_factor,
-            lambda_coefficient=self._lambda,
-        )
-        returns_two = torch.cat([returns_r, returns_l], dim=-1)  # (T, N, 2)
-
-        # 2-dim value preprocessor: values then returns update the running stats
-        # (same double-train order as stock PPO).
         self.memory.set_tensor_by_name("values_two", self._value_preprocessor(values_two, train=True))
         self.memory.set_tensor_by_name("returns_two", self._value_preprocessor(returns_two, train=True))
         self.memory.set_tensor_by_name("advantages_right", advantages_r)
         self.memory.set_tensor_by_name("advantages_left", advantages_l)
-
         sampled_batches = self.memory.sample_all(names=self._tensors_names, mini_batches=self._mini_batches)
-
         sums = LossSums(("policy", "policy_r", "policy_l", "value", "entropy"), self.device)
         return sampled_batches, sums

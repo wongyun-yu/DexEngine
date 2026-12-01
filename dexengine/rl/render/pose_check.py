@@ -11,8 +11,9 @@ Reused, not re-derived:
   * TrajectoryManager.root_quat_rotated / _desk_height, the transform from MANO coordinates to world;
   * scene["front_camera"] as the render camera, moved per view (created by create_env for --pose_render_out:
     record.render.cameras.add_scene_cameras, --num_envs 1);
-  * the one canonical look (record.looks.look_d.apply — room, lights, materials; it sets the frame-guard token) and
-    the frame guard (record.looks.look_guard.require) before a pixel is read or written.
+  * the scene's look D, applied by the env's scene build before physics started (rl.env_setup.scene_look; it sets
+    the frame-guard token; record.looks.look_d.applied checks it) and the frame guard
+    (record.looks.look_guard.require) before a pixel is read or written.
 """
 
 from __future__ import annotations
@@ -265,7 +266,7 @@ def run_pose_render(raw_env, args_cli, out_dir: str, tag: str) -> None:
 
     from dexengine.record.looks import look_d as LOOK
 
-    LOOK.apply(omni.usd.get_context().get_stage())  # the one canonical look (sets the frame-guard token)
+    LOOK.applied(omni.usd.get_context().get_stage())  # the scene build's full look D on this stage (else dies)
     raw_env.sim.render()
 
     # Numbers before pictures: a wrong transform puts the green points tens of cm away from the robot.

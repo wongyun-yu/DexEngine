@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-from dexengine.rl.tasks.mdp.rewards.contact_base import surf_pts_for, tip_to_surface_dist
+from dexengine.rl.tasks.mdp.rewards.contact_base import surf_pts_and_clips_for, tip_to_surface_dist
 from dexengine.rl.tasks.mdp.rewards.contact_grasp import grasp_centroid_world, safe_normalize
 from dexengine.rl.tasks.mdp.rewards.contact_match import ContactMatchBase
 
@@ -211,7 +211,8 @@ class RewardGraspAperture(ContactMatchBase):
         m = 0.5 * (tips[:, 0] + tips[:, 1:5].mean(dim=1))  # (N,3) pinch midpoint
         if self._target == "surface":  # distance from pinch midpoint to nearest object-surface point
             obj = env.scene[self._object_key]
-            d = tip_to_surface_dist(m.unsqueeze(1), obj, surf_pts_for(self, env)).squeeze(1).clamp(min=0.0)
+            surf, cids = surf_pts_and_clips_for(self, env)
+            d = tip_to_surface_dist(m.unsqueeze(1), obj, surf, clip_ids=cids).squeeze(1).clamp(min=0.0)
         else:  # MANO witness grasp centroid
             d = torch.norm(grasp_centroid_world(self, env) - m, dim=-1)
         r = torch.exp(-self._k * d)
@@ -243,8 +244,9 @@ class RewardDiagApertureDist(ContactMatchBase):
         tips = self._tip_positions_w(env)  # (N,5,3) tip SITES
         m = 0.5 * (tips[:, 0] + tips[:, 1:5].mean(dim=1))
         if aperture_target == "surface":
+            surf, cids = surf_pts_and_clips_for(self, env)
             return (
-                tip_to_surface_dist(m.unsqueeze(1), env.scene[self._object_key], surf_pts_for(self, env))
+                tip_to_surface_dist(m.unsqueeze(1), env.scene[self._object_key], surf, clip_ids=cids)
                 .squeeze(1)
                 .clamp(min=0.0)
             )

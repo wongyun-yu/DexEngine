@@ -12,4 +12,37 @@ rotation:
 provisional: true
 provenance: 'vendor gripper attach frame (tool_* joint, z=-0.1261) + Rx(180) flip + the rotation of the earlier arm pairing'
 assumptions: []
-render_visual_parts: []
+# The 16 mm of this mount is empty in the hand maker's files: their flange is the hand root, and their public part
+# drawings hold no spacer for it, so the render body showed a gap between the arm flange and the hand. A spacer
+# designed in this repository fills it in the render only (dexengine/robots/mount_parts.py — a drawing, not a measured
+# part): a ring body and a thin band in its waist, both solids of revolution about the mount axis so that one pose
+# fits both sides. The training body and the mount transform are unchanged.
+render_visual_parts:
+- name: spacer_body
+  mesh: assets/robots/mounts/rby1+sharpa_wave/spacer_body.stl
+  mesh_sha256: 73d2a3c69cb1682d11ee4dc80c027bdc98d80292e4888151e0c2e9aa15043cc6
+  ee_to_part_pos: [0.0, 0.0, -0.1261]
+  ee_to_part_quat: [1.0, 0.0, 0.0, 0.0]
+  part_to_mesh_pos: [0.0, 0.0, 0.0]
+  part_to_mesh_quat: [1.0, 0.0, 0.0, 0.0]
+  color: [0.115, 0.125, 0.14]
+  metallic: 0.6
+  roughness: 0.45
+  sources:
+  - [mesh, 'dexengine/robots/mount_parts.py PARTS[(rby1, sharpa_wave)][spacer_body]: designed here, z -0.016…0 in the part frame = this mount''s adapter_thickness, outer radius 31.5 mm at the arm face, bore radius 17 mm (clears the hand flange''s pilot boss)']
+  - [ee_to_part, 'the arm flange face of configs/robots/arms/rby1.yaml (z -0.1261), identity rotation: the part is a solid of revolution, the same on both sides']
+  - [material, 'chosen for the drawing (dark anodised grey); not a measured surface']
+- name: spacer_band
+  mesh: assets/robots/mounts/rby1+sharpa_wave/spacer_band.stl
+  mesh_sha256: 490fe9327ebf8db4f12120570472607e3dec8e78e269cc6af03964de24954e94
+  ee_to_part_pos: [0.0, 0.0, -0.1261]
+  ee_to_part_quat: [1.0, 0.0, 0.0, 0.0]
+  part_to_mesh_pos: [0.0, 0.0, 0.0]
+  part_to_mesh_quat: [1.0, 0.0, 0.0, 0.0]
+  color: [0.05, 0.47, 0.52]
+  metallic: 0.3
+  roughness: 0.4
+  sources:
+  - [mesh, 'dexengine/robots/mount_parts.py PARTS[(rby1, sharpa_wave)][spacer_band]: designed here, a 2.1 mm band seated in the body''s waist']
+  - [ee_to_part, 'as spacer_body']
+  - [material, 'chosen for the drawing (teal accent); not a measured surface']

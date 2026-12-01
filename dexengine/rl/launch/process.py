@@ -36,8 +36,10 @@ from dexengine.rl.tasks import switches
 
 #: Threads of the trainer's CPU math libraries.
 CPU_THREADS = "8"
-#: PhysX's line for a GPU buffer that was too small in a frame ("… Contacts have been dropped"); group 1 = the buffer.
-PHYSX_OVERFLOW_RE = re.compile(r"PhysX error: (\S+) buffer overflow detected")
+#: PhysX's lines for a GPU buffer that was too small in a frame (contacts or interactions dropped); group = the buffer.
+PHYSX_OVERFLOW_RE = re.compile(
+    r"(?:PhysX error: (\S+) buffer overflow detected|needs to increase PxGpuDynamicsMemoryConfig::(\S+))"
+)
 #: Result of a process whose log holds a PhysX overflow line: the run is invalid (dropped contacts).
 PHYSX_OVERFLOW_RC = 13
 PHYSX_OVERFLOW_MARK = "[PHYSX_OVERFLOW]"
@@ -56,7 +58,7 @@ def physx_overflow(log: Path) -> Counter:
     if not p.is_file():
         return Counter()
     with open(p, errors="replace") as f:
-        return Counter(m.group(1) for ln in f if (m := PHYSX_OVERFLOW_RE.search(ln)))
+        return Counter(m.group(1) or m.group(2) for ln in f if (m := PHYSX_OVERFLOW_RE.search(ln)))
 
 
 def overflow_verdict(log: Path, rc: int) -> int:
@@ -82,6 +84,9 @@ class Launch:
     switches: switches.RLSwitches = dataclasses.field(default_factory=switches.RLSwitches)
     given: frozenset = frozenset()
     preflight: bool = False  # a dry run starts this process once in its preflight mode (Request.preflight)
+    mps_workers: int = 1  # >1 = intra-GPU CUDA MPS split-and-merge workers (dexengine.rl.launch.mps)
+    mps_workers_explicit: bool = False  # True when caller explicitly set MPS_WORKERS (no silent fallback)
+    mps_workers_resolved: bool = False  # True once live GPU VRAM auto-selection has run for this launch
 
     def write_switches(self) -> Path:
         """Write the switches file this process reads (the path in its DEXENGINE_RL_SWITCHES)."""
@@ -199,8 +204,10 @@ def resolve_call(plan: Plan, call: Call, log_dir: Path) -> Launch:
     if call.entry not in TK.ENTRIES:
         raise RecipeError(f"call {call.exp}: entry {call.entry!r} not one of {TK.ENTRIES}")
     env[TK.ENTRY_ENV] = call.entry
-    texts = {k: env.pop(k) for k in list(env) if k in switches.FIELD_OF}
+    texts = {k: env.pop(k) for k in list(env) if k in switches.FIELD_OF or k in switches.SR.ENV}
     try:
+        switches.SR.die_on_env(texts, switches.SwitchError, switches.MARK)  # a removed switch given on dies
+        texts = {k: v for k, v in texts.items() if k in switches.FIELD_OF}
         if plan.req.switches_from:
             sw, given = from_record(plan, call, texts)
         else:
@@ -209,14 +216,30 @@ def resolve_call(plan: Plan, call: Call, log_dir: Path) -> Launch:
         raise RecipeError(str(e)) from None
     log = log_dir / call.log_name
     env[switches.SWITCHES_ENV] = str(switches_path(log))
+    argv = trainer_args(call, plan.values, plan.req.dataset)
+    mps_w = call.mps_workers
+    mps_explicit = bool(getattr(plan.req, "mps_workers_explicit", False))
+    if mps_w > 1:
+        from dexengine.rl.launch import mps as _mps  # noqa: PLC0415
+
+        try:
+            _mps.worker_argv(argv, mps_w, 0)  # validate NE divisibility at resolve time
+        except RecipeError:
+            if mps_explicit:
+                raise
+            print(f"{_mps.MARK} default MPS_WORKERS={mps_w} skipped (NE={call.ne}) -> single process", flush=True)
+            mps_w = 1
     return Launch(
-        argv=trainer_args(call, plan.values, plan.req.dataset),
+        argv=argv,
         env=env,
         process_env={"CUDA_VISIBLE_DEVICES": visible, **call.process_env},
         log=log,
         switches=sw,
         given=given,
         preflight=plan.req.preflight,
+        mps_workers=mps_w,
+        mps_workers_explicit=mps_explicit,
+        mps_workers_resolved=bool(getattr(plan.req, "mps_workers_resolved", False)),
     )
 
 
@@ -225,6 +248,8 @@ def child_environ(launch: Launch, root: Path) -> dict:
     lab = isaaclab_dir(root)
     venv = lab / "env_isaaclab"
     base = {k: v for k, v in os.environ.items() if not k.startswith("DEXENGINE_") and k != "PYTHONHOME"}
+    if not base.get("TERM") or base.get("TERM") == "dumb":
+        base["TERM"] = "xterm"  # isaaclab.sh calls `tabs -4`, which fails under TERM=dumb
     pp = os.environ.get("PYTHONPATH", "")
     base.update(
         PYTHONUNBUFFERED="1",
@@ -237,7 +262,19 @@ def child_environ(launch: Launch, root: Path) -> dict:
         PYTHONPATH=str(root) + (f":{pp}" if pp else ""),
         ISAACLAB_DIR=str(lab),
     )
-    return {**base, **launch.env, **launch.process_env}
+    # In-process Inductor compile avoids the pool of forked compile workers every rank would otherwise keep (tens of
+    # GiB of host memory with several workers); glibc arena/mmap tuning cuts multi-thread heap fragmentation after the
+    # USD/PhysX scene build. Explicit caller env wins.
+    base.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+    base.setdefault("MALLOC_ARENA_MAX", "2")
+    base.setdefault("MALLOC_MMAP_THRESHOLD_", "131072")
+    env = {**base, **launch.env, **launch.process_env}
+    from dexengine.rl.launch import mps as _mps  # noqa: PLC0415
+
+    if os.environ.get(_mps.PINNED_GPU_ENV, "").strip() and env.get("CUDA_VISIBLE_DEVICES", ""):
+        # the process is a client of a shared MPS daemon that shows one GPU as device 0 (the cluster runner's)
+        env["CUDA_VISIBLE_DEVICES"] = _mps.client_visible_devices(env["CUDA_VISIBLE_DEVICES"])
+    return env
 
 
 def start(launch: Launch, root: Path, dry_run: bool) -> int:
@@ -249,6 +286,20 @@ def start(launch: Launch, root: Path, dry_run: bool) -> int:
     if dry_run:
         launch.log.write_text(launch.dump())
         return preflight(launch, root) if launch.preflight else 0
+    if launch.mps_workers > 1:
+        import shutil as _shutil  # noqa: PLC0415
+
+        from dexengine.rl.launch import mps as _mps  # noqa: PLC0415
+
+        mps_pipe = os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "").strip()
+        has_mps = bool((mps_pipe and Path(mps_pipe, "control").exists()) or _shutil.which("nvidia-cuda-mps-control"))
+        if has_mps or launch.mps_workers_explicit:
+            return _mps.start_mps_workers(launch, root)
+        print(
+            f"{_mps.MARK} nvidia-cuda-mps-control not in PATH — default MPS_WORKERS={launch.mps_workers} "
+            "falling back to single process",
+            flush=True,
+        )
     cmd = [str(isaaclab_dir(root) / "isaaclab.sh"), "-p", *launch.argv]
     print(f"[launch {time.strftime('%T')}] {launch.argv[0]} exp -> {launch.log}", flush=True)
     with open(launch.log, "wb") as f:
@@ -339,8 +390,12 @@ def dry_done(rc: int, what: str, preflight: bool) -> int:
     return rc
 
 
-def wait_gpu(gpu: str, need_mib: int, max_wait_s: int = 600) -> None:
-    """Wait until the first GPU of `gpu` has `need_mib` free (exit 6 after `max_wait_s`)."""
+def wait_gpu(gpu: str, need_mib: int, max_wait_s: int = 600) -> tuple[int, int] | None:
+    """Wait until the first GPU of `gpu` has `need_mib` free (exit 6 after `max_wait_s`).
+
+    Returns ``(total_mib, free_mib)`` from the final ``nvidia-smi`` query (reused by MPS worker auto-selection so
+    VRAM-based ``W=2``/``4`` adds zero extra latency), or ``None`` if ``nvidia-smi`` failed.
+    """
     g, waited, free = gpu.split(",")[0], 0, None
     while waited < max_wait_s:
         r = subprocess.run(
@@ -350,13 +405,13 @@ def wait_gpu(gpu: str, need_mib: int, max_wait_s: int = 600) -> None:
         )
         if r.returncode or not r.stdout.strip():
             print("[launch] nvidia-smi failed — not waiting for GPU memory", flush=True)
-            return
+            return None
         total, used = (int(x) for x in r.stdout.split(",")[:2])
         free = total - used
         if free >= need_mib:
             if waited:
                 print(f"[launch] GPU{g} {free} MiB free after {waited}s", flush=True)
-            return
+            return total, free
         if waited == 0:
             print(f"[launch] GPU{g} has {free} MiB < {need_mib} MiB free — waiting for the previous job", flush=True)
         time.sleep(10)

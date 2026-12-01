@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -158,7 +159,7 @@ class HandModel:
         from dexengine.robots import urdf_load  # noqa: PLC0415
 
         self.model = urdf_load.build_model(str(self.urdf_path))
-        self.data = self.model.createData()
+        self._data_tls = threading.local()
         self.base_frame = self.model.getFrameId(HC.base_frame(side))
         # The wrist cache holds the rig palm. The training robot's URDF palm stands at rig palm + R · palm offset (arm
         # IK, judge and bake build their target so; owner placement.arm_ik.palm_frame_offset), so every palm-relative
@@ -215,6 +216,15 @@ class HandModel:
         # A joint without a vendor limit stays unbounded.
         ref = finger_limits()[1]
         self.limits = {fj: ref.get(jn, (-np.inf, np.inf)) for fj, jn in zip(HC.order, self.jnames, strict=True)}
+
+    @property
+    def data(self):
+        """Per-thread Pinocchio Data so concurrent prep threads never race on C++ FK scratch."""
+        d = getattr(self._data_tls, "data", None)
+        if d is None:
+            d = self.model.createData()
+            self._data_tls.data = d
+        return d
 
     def fingers12(self, indep6):
         return HC.expand(indep6)

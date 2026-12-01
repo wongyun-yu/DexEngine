@@ -216,14 +216,39 @@ def _bind(S: Session, k: int, clip: str, path: str, tm: dict, hv: bool) -> dict:
     return T
 
 
-def load_traj(S: Session, k: int, clip: str, path: str, tm: dict, camera_only: bool = False) -> dict:
+def _load_scene_extras(S: Session, T: dict, clip: str, wshift: float, tm: dict) -> dict:
+    """Apply extra objects, place all-object collision bodies, and verify frame-0 physics vs visual prims."""
+    from dexengine.record.render import framing as CF
+
+    raw_env, rig, write, steps = S.env, S.rig, T["write"], T["steps"]
+    exo = CF.exo_cam(S.cal)[0]  # fixed for the session (world)
+
+    def cam_fn() -> dict:  # render camera world positions: head left eye (per step) · exo
+        return {"ego_left": rig.pose("collect_ego_left")[0], "exo": exo}
+
+    t = time.perf_counter()
+    extras = EXV.apply(
+        raw_env, T["binds"], write, steps, _tree_dir(S.args_cli, clip), clip, wshift, cam_fn, T["per"], FPS
+    )
+    tm["extras"] += time.perf_counter() - t
+    from dexengine.rl.tasks.scene.all_obj_collision import assert_all_obj_ready, place_all_obj_bodies
+
+    place_all_obj_bodies(raw_env, extras, wshift)  # off = does nothing
+    # physics pose vs visual prims (marker 'pose check frame 0'; beyond tol dies; off = as is)
+    assert_all_obj_ready(raw_env)
+    return extras
+
+
+def load_traj(
+    S: Session, k: int, clip: str, path: str, tm: dict, camera_only: bool = False, *, scene: bool = True
+) -> dict:
     """Load one trajectory and set the scene up to the first frame: reset (clip_ids = k) · entity binding · body ·
     track points (_bind) · idle hands · supports · extra objects · cameras (first trajectory = calibrate + unused
     cameras off · later trajectories = check_view: fixed session camera). Returns the trajectory context.
     camera_only (clip_phases.orig_camera: the original loaded only to fix the camera; its context is discarded and
     never drawn) = the idle hand is not measured: IDLE.skipped prints the marker line saying so, nothing is cached (a
     later drawing load of the same trajectory measures it), and the context has no 'idle' (render_episode refuses
-    it)."""
+    it). scene=False (with camera_only=True when LookRun.measure is not called) skips supports/markers/extras."""
     from dexengine.record.render import clip_session as RCL
 
     clk = time.perf_counter
@@ -241,44 +266,19 @@ def load_traj(S: Session, k: int, clip: str, path: str, tm: dict, camera_only: b
     write(0)
     if S.prims0 is None:
         S.prims0 = RCL.prims()  # scene prim baseline: the first trajectory before supports and extras
+    skip_scene = camera_only and not scene
+    wshift = body.get("world_shift_m", 0.0)
     t = clk()
-    supports = SUP.show(raw_env, rig.desk_local(), body.get("world_shift_m", 0.0))
+    supports = {"visible": 0, "discs": [], "slots": 0} if skip_scene else SUP.show(raw_env, rig.desk_local(), wshift)
     tm["supports"] += clk() - t
-    marker = PM.show(raw_env, T["binds"], T["P"][0], _tree_dir(S.args_cli, clip), S.k, body.get("world_shift_m", 0.0))
+    marker = None if skip_scene else PM.show(raw_env, T["binds"], T["P"][0], _tree_dir(S.args_cli, clip), S.k, wshift)
     t = clk()
     if S.cal is None:  # before the extras, so the occlusion gate reads the render camera
-        S.cal = rig.calibrate(T["groups"])
-        S.off = RCL.cams_off(rig)
-        view = None
+        S.cal, S.off, view = rig.calibrate(T["groups"]), RCL.cams_off(rig), None
     else:
         view = RCL.check_view(rig, T["groups"])
     tm["calibrate"] += clk() - t
-    from dexengine.record.render import framing as CF
-
-    exo = CF.exo_cam(S.cal)[0]  # fixed for the session (world)
-
-    def cam_fn() -> dict:  # render camera world positions: head left eye (per step) · exo
-        return {"ego_left": rig.pose("collect_ego_left")[0], "exo": exo}
-
-    t = clk()
-    extras = EXV.apply(
-        raw_env,
-        T["binds"],
-        write,
-        steps,
-        _tree_dir(S.args_cli, clip),
-        clip,
-        body.get("world_shift_m", 0.0),
-        cam_fn,
-        T["per"],
-        FPS,
-    )
-    tm["extras"] += clk() - t
-    from dexengine.rl.tasks.scene.all_obj_collision import assert_all_obj_ready, place_all_obj_bodies
-
-    place_all_obj_bodies(raw_env, extras, body.get("world_shift_m", 0.0))  # off = does nothing
-    # physics pose vs visual prims (marker 'pose check frame 0'; beyond tol dies; off = as is)
-    assert_all_obj_ready(raw_env)
+    extras = {"placed": []} if skip_scene else _load_scene_extras(S, T, clip, wshift, tm)
     write(0)
     T.update(**idle_kw, look=dict(S.look, supports=supports), supports=supports, extras=extras, view=view)
     if marker is not None:
@@ -341,12 +341,19 @@ def render_episode(
     heads, tally = [], VIS.Tally(VIS.object_margins(T["binds"]))
     hv = HV.Recorder({s: v["links"] for s, v in hv_sides.items()}) if hv_sides is not None else None
     first_cap = 0.0
-    first_cap = EFR.capture_frames(steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, hv, hv_sides, first_cap)
+    first_cap, aborted = EFR.capture_frames(
+        steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, hv, hv_sides, first_cap
+    )
     c = clk()
     vis_meta = tally.meta(len(steps))
     tm["visible"] += clk() - c
     meta = EFR.episode_meta(T, look_settle, steps, cal, rig, heads, vis_meta, S, extra)
-    if hv is not None:
+    if aborted:
+        meta["probe_aborted"] = True
+        if hv is not None:
+            n_done = len(next(iter(hv.ins.values()), ()))
+            HV.aborted(n_done, len(steps))
+    elif hv is not None:
         c = clk()
         hv.oracle([s["side"] for s in T["tf"].meta["sides"]], meta["visibility"]["hand"]["in_frame"])
         meta["head_view"] = hv.write(out, steps)
@@ -358,7 +365,10 @@ def render_episode(
         # the previous episode's write overlapped this render: join now (<= 1 pending)
         prev.finalize("overlap depth 1")
     # close the mp4s; depth compression continues in the background (overlaps the next)
-    W.seal()
+    if aborted:
+        W.abort()
+    else:
+        W.seal()
     return Pending(
         W,
         meta,
@@ -415,10 +425,20 @@ def _finalize(p: Pending, mode: str) -> dict:
         f"write wait {tm['write_wait']:.1f} · store {tm['save']:.2f} · render function total {clk() - x['t0']:.1f} s",
         flush=True,
     )
-    ok = wres["frames"] == n and dinfo["frames"] == n and all((out / m).is_file() for m in media_files(out))
+    aborted = bool(wres.get("aborted") or meta.get("probe_aborted"))
+    ok = (
+        True
+        if aborted
+        else wres["frames"] == n and dinfo["frames"] == n and all((out / m).is_file() for m in media_files(out))
+    )
     print(
-        f"[COLLECT_RENDER] DONE frames={wres['frames']}/{n} · depth {dinfo['frames']} "
-        f"({dinfo['bytes'] / 1e6:.1f} MB · raw {dinfo['raw_bytes'] / 1e6:.0f} MB · round trip equal) · {out}",
+        f"[COLLECT_RENDER] DONE frames={wres['frames']}/{n}"
+        + (
+            f" · probe_aborted=True · {out}"
+            if aborted
+            else f" · depth {dinfo['frames']} ({dinfo['bytes'] / 1e6:.1f} MB · raw {dinfo['raw_bytes'] / 1e6:.0f} MB · "
+            f"zstd integrity checked) · {out}"
+        ),
         flush=True,
     )
     return {

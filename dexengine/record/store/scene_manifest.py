@@ -108,9 +108,35 @@ def trajectories(final: Path, eps: list) -> dict:
     return out
 
 
+def _warm_self_pen(trajs: dict, *, use_cache: bool = True) -> dict:
+    """Batch-measure distinct trajectories in parallel (when ``use_cache=False``, bypasses RAM/SQLite for oracle check)."""
+    if getattr(MF.self_penetration, "__module__", "") != MF.__name__:
+        return {}
+    from dexengine.placement.collision import self_pen as SP  # noqa: PLC0415
+
+    uniq: dict[str, tuple[Path, dict]] = {}
+    for t, tk in trajs.values():
+        if t is not None and tk and tk not in uniq and Path(t["parquet"]).is_file():
+            uniq[tk] = (Path(t["parquet"]), t["info"])
+    if not uniq or (use_cache and len(uniq) < 2):
+        return {}
+    by_combo: dict[tuple[str, tuple[str, ...]], list[tuple[str, object]]] = {}
+    for tk, (pq, info) in uniq.items():
+        combo = str(info["robot_type"])
+        names = tuple(info["features"][SP.JOINTS]["names"])
+        by_combo.setdefault((combo, names), []).append((tk, SP.read_joints(pq)))
+    fresh: dict = {}
+    for (combo, names), items in by_combo.items():
+        res_map = SP.measure_joints_batch(combo, list(names), items, use_cache=use_cache)
+        for tk, res in res_map.items():
+            fresh[(combo, names, tk)] = res
+    return fresh
+
+
 def build_rows(arm: str, hand: str, ds: str, final: Path, eps: list) -> tuple[list, dict]:
     """(rows of the episodes whose tree is found, {reason: count} of the others); one scene per tree and joint table."""
     paths, trajs = _tree_paths(arm, hand, ds, eps), trajectories(final, eps)
+    _warm_self_pen(trajs)
     scenes, rows, why = {}, [], {}
     for e in eps:
         tree, where = paths[e["episode_index"]]
@@ -166,17 +192,22 @@ def row_problems(row, hand: str, ds: str, seen: dict, trajs: dict) -> list:
 
 def check_scene_manifest(final: Path, hand: str, ds: str) -> list:
     """The oracle of the sidecar of one final (module doc): [] when it holds, else one line per problem."""
+    from dexengine.placement.collision import self_pen as SP  # noqa: PLC0415
+
     p = _sidecar(final)
     if not p.is_file():
         return [f"{final}: no meta/{SIDECAR}"]
     eps = live_episodes(final)
     by = trajectories(final, eps)
+    # Oracle check re-measures from scratch (bypassing RAM/SQLite cache), sharing only within this single check pass.
+    fresh = _warm_self_pen(by, use_cache=False)
     trajs = {_key(card(hand, ds, e)): by[e["episode_index"]] for e in eps}
     rows, bad, seen, keys = MC.jsonl(p), [], {}, []
-    for r in rows:
-        bad += row_problems(r, hand, ds, seen, trajs)
-        if isinstance(r, dict) and isinstance(r.get("card"), dict) and set(r["card"]) == set(CARD_KEYS):
-            keys.append(_key(r["card"]))
+    with SP.no_cache(fresh=fresh or None):
+        for r in rows:
+            bad += row_problems(r, hand, ds, seen, trajs)
+            if isinstance(r, dict) and isinstance(r.get("card"), dict) and set(r["card"]) == set(CARD_KEYS):
+                keys.append(_key(r["card"]))
     live = [_key(card(hand, ds, e)) for e in eps]
     bad += [f"repeated cards {len(keys) - len(set(keys))}"] * (len(keys) != len(set(keys)))
     bad += [f"missing rows {len(m)}: {sorted(m)[:2]}" for m in [set(live) - set(keys)] if m]

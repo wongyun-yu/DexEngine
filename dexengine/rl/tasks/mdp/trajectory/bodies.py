@@ -38,72 +38,74 @@ class BodyPositionMixin:
         """
         return self._cached_body_pos(frame_ids)
 
-    def _cached_body_pos(self, frame_ids):
-        """Per-step cache: avoids redundant indexing when called by multiple reward terms A changed sum empties the
-        whole cache (as before); an equal sum with different real inputs is not a hit.
-        """
-        sig = self._ref_input_sig(frame_ids)
-        env_step, e_body = self._cache_probe(frame_ids, sig, self._cache_body_sig)
-        self._check_cache_valid(env_step)
-        if self._cache_body_pos is not None:
-            if e_body:
-                return self._cache_body_pos
-            self._ref_cache_collision("get_reference_body_pos", env_step)
-            self._cache_body_pos = self._cache_state = self._cache_state_p1 = None
-            self._cache_state_key = self._cache_state_p1_key = -1
-
-        # Slowdown-aware: floor(frame_ids / slowdown) + start, clamped per-clip.
-        # PER-SIDE CLOCK (reset_scheme=decoupled): right_* tables read the right
-        # clock's frames, left_* the left clock's. Disabled -> both identical (legacy).
-        # (sig already holds that frame; it is not recomputed by the same function)
-        clamped_r = sig[1]
-        clamped_l = sig[2] if self.per_side_clock else sig[1]
-        clip_ids = self.clip_ids
-
-        result = {
-            "right_body_pos": self._right_body_pos[clip_ids, clamped_r],
-            "left_body_pos": self._left_body_pos[clip_ids, clamped_l],
-            "right_body_vel": self._right_body_vel[clip_ids, clamped_r],
-            "left_body_vel": self._left_body_vel[clip_ids, clamped_l],
-            "right_tip_pos": self._right_tip_pos[clip_ids, clamped_r],
-            "left_tip_pos": self._left_tip_pos[clip_ids, clamped_l],
-        }
-
-        if self._has_body_orientations:
-            result["right_body_quat"] = self._right_body_quat[clip_ids, clamped_r]
-            result["left_body_quat"] = self._left_body_quat[clip_ids, clamped_l]
-            result["right_body_ang_vel"] = self._right_body_ang_vel[clip_ids, clamped_r]
-            result["left_body_ang_vel"] = self._left_body_ang_vel[clip_ids, clamped_l]
-
-        # Apply coordinate rotation if enabled
+    def _rotated_body_tables(self) -> dict[str, torch.Tensor]:
+        """Static (C, T, B, 3/4) body tables, pre-rotated once on GPU when `_rotate` is enabled."""
+        cached = getattr(self, "_body_tables_cache", None)
+        if cached is not None:
+            return cached
+        pos_keys = (
+            ("right_body_pos", self._right_body_pos),
+            ("left_body_pos", self._left_body_pos),
+            ("right_tip_pos", self._right_tip_pos),
+            ("left_tip_pos", self._left_tip_pos),
+        )
+        vel_keys = (("right_body_vel", self._right_body_vel), ("left_body_vel", self._left_body_vel))
+        tbl: dict[str, torch.Tensor] = {}
         if self._rotate:
-            for key in ["right_body_pos", "left_body_pos", "right_tip_pos", "left_tip_pos"]:
-                # (N, n_bodies, 3) → rotate each body position
-                orig = result[key]
-                shape = orig.shape  # (N, B, 3)
-                flat = orig.reshape(-1, 3)
-                rotated = flat @ self._rz_mat.T + self._z_offset
-                result[key] = rotated.reshape(shape)
-            for key in ["right_body_vel", "left_body_vel"]:
-                # Velocities: rotate direction only (no Z offset)
-                orig = result[key]
-                shape = orig.shape
-                flat = orig.reshape(-1, 3)
-                result[key] = (flat @ self._rz_mat.T).reshape(shape)
+            rz_t = self._rz_mat.T
+            for k, t in pos_keys:
+                tbl[k] = (t.reshape(-1, 3) @ rz_t + self._z_offset).reshape(t.shape)
+            for k, t in vel_keys:
+                tbl[k] = (t.reshape(-1, 3) @ rz_t).reshape(t.shape)
             if self._has_body_orientations:
-                for key in ["right_body_quat", "left_body_quat"]:
-                    orig = result[key]  # (N, B, 4) wxyz
-                    shape = orig.shape
-                    flat = orig.reshape(-1, 4)
-                    result[key] = self._rotate_quat_batch(flat).reshape(shape)
-                for key in ["right_body_ang_vel", "left_body_ang_vel"]:
-                    orig = result[key]
-                    shape = orig.shape
-                    flat = orig.reshape(-1, 3)
-                    result[key] = (flat @ self._rz_mat.T).reshape(shape)
+                for k, t in (("right_body_quat", self._right_body_quat), ("left_body_quat", self._left_body_quat)):
+                    tbl[k] = self._rotate_quat_batch(t.reshape(-1, 4)).reshape(t.shape)
+                for k, t in (
+                    ("right_body_ang_vel", self._right_body_ang_vel),
+                    ("left_body_ang_vel", self._left_body_ang_vel),
+                ):
+                    tbl[k] = (t.reshape(-1, 3) @ rz_t).reshape(t.shape)
+        else:
+            tbl = dict((*pos_keys, *vel_keys))
+            if self._has_body_orientations:
+                tbl["right_body_quat"] = self._right_body_quat
+                tbl["left_body_quat"] = self._left_body_quat
+                tbl["right_body_ang_vel"] = self._right_body_ang_vel
+                tbl["left_body_ang_vel"] = self._left_body_ang_vel
+        self._body_tables_cache = tbl
+        return tbl
+
+    def _cached_body_pos(self, frame_ids):
+        """Zero-sync per-step cache keyed by PyTorch tensor version counters; gathers from pre-rotated tables."""
+        vkey, refs = self._ref_version_key(frame_ids)
+        if self._cache_body_pos is not None and getattr(self, "_cache_body_vkey", None) == vkey:
+            return self._cache_body_pos
+
+        if self.per_side_clock:
+            clamped_r = self.side_abs_frames("right", frame_ids, clamp=True)
+            clamped_l = self.side_abs_frames("left", frame_ids, clamp=True)
+        else:
+            clamped_r = self._abs_frames(frame_ids)
+            clamped_l = clamped_r
+        clip_ids = self.clip_ids
+        tbl = self._rotated_body_tables()
+        result = {
+            "right_body_pos": tbl["right_body_pos"][clip_ids, clamped_r],
+            "left_body_pos": tbl["left_body_pos"][clip_ids, clamped_l],
+            "right_body_vel": tbl["right_body_vel"][clip_ids, clamped_r],
+            "left_body_vel": tbl["left_body_vel"][clip_ids, clamped_l],
+            "right_tip_pos": tbl["right_tip_pos"][clip_ids, clamped_r],
+            "left_tip_pos": tbl["left_tip_pos"][clip_ids, clamped_l],
+        }
+        if self._has_body_orientations:
+            result["right_body_quat"] = tbl["right_body_quat"][clip_ids, clamped_r]
+            result["left_body_quat"] = tbl["left_body_quat"][clip_ids, clamped_l]
+            result["right_body_ang_vel"] = tbl["right_body_ang_vel"][clip_ids, clamped_r]
+            result["left_body_ang_vel"] = tbl["left_body_ang_vel"][clip_ids, clamped_l]
 
         self._cache_body_pos = result
-        self._cache_body_sig = sig
+        self._cache_body_vkey = vkey
+        self._cache_body_refs = refs
         return result
 
     @property

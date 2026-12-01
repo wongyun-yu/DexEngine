@@ -44,22 +44,14 @@ def build_agent(*, _dist, exp_dir, exp_name, raw_env, rollouts, wrapped, args_cl
             f"per-side GAE + two-head critic + factored PPO-clip loss"
         )
     else:
-        # DISTRIBUTED + stock PPO + KL early-stop: upstream skrl 1.4.3 breaks the
-        # minibatch loop on the LOCAL (un-synced) KL — ranks can take different
-        # branch counts, desyncing the reduce_parameters() all-reduce sequence
-        # (silent cross-minibatch gradient mixing, eventual NCCL hang).
-        # Fix: KLSafePPO = skrl's _update (restructured) with the early-stop
-        # KL all-reduced across ranks (same fix PerSidePPO carries). Selected ONLY
-        # when distributed — the single-GPU path keeps upstream PPO.
-        _stock_ppo_cls = PPO
-        if _dist and float(ppo_cfg.get("kl_threshold") or 0.0) > 0.0:
-            from dexengine.rl.train.klsafe_ppo import KLSafePPO as _stock_ppo_cls
+        from dexengine.rl.train.klsafe_ppo import KLSafePPO
 
-            print(
-                "  [AGENT] KLSafePPO (distributed stock path): KL early-stop "
-                "rank-synced via all-reduce (upstream skrl compares local KL)"
-            )
-        agent = _stock_ppo_cls(
+        mode_tag = "distributed" if _dist else "single-process"
+        print(
+            f"  [AGENT] KLSafePPO ({mode_tag} stock path): compiled PPO losses/GAE, hoisted critic, "
+            "and rank-synced KL early-stop"
+        )
+        agent = KLSafePPO(
             models=models,
             memory=memory,
             cfg=ppo_cfg,
@@ -67,6 +59,8 @@ def build_agent(*, _dist, exp_dir, exp_name, raw_env, rollouts, wrapped, args_cl
             action_space=wrapped.action_space,
             device=device,
         )
+
+    _enable_fused_adam(agent, device, ppo_cfg)
 
     # Exp-1 stability: apply weight decay to the PPO optimizer (actor + critic).
     # Directly opposes the actor weight-norm inflation that drives residual-actor collapse
@@ -80,6 +74,43 @@ def build_agent(*, _dist, exp_dir, exp_name, raw_env, rollouts, wrapped, args_cl
             f"({len(agent.optimizer.param_groups)} param group(s))"
         )
     return agent, timesteps
+
+
+def _enable_fused_adam(agent, device, ppo_cfg) -> None:
+    """Swap skrl's default Adam for fused CUDA Adam (same state_dict, 1 kernel/step, supports GPU KL skip)."""
+    if getattr(agent, "optimizer", None) is None or torch.device(device).type != "cuda":
+        return
+    params = (
+        list(agent.policy.parameters())
+        if agent.policy is agent.value
+        else list(agent.policy.parameters()) + list(agent.value.parameters())
+    )
+    if not params or not all(p.is_cuda and p.is_floating_point() for p in params):
+        return
+    opt = torch.optim.Adam(params, lr=ppo_cfg["learning_rate"], fused=True)
+    agent.optimizer = opt
+    agent.checkpoint_modules["optimizer"] = opt
+    if getattr(agent, "scheduler", None) is not None:
+        agent.scheduler.optimizer = opt
+
+
+def ensure_fused_adam_after_load(agent) -> None:
+    """Restore ``fused=True`` and CUDA float32 ``step`` tensors after ``agent.load()`` from legacy checkpoints.
+
+    ``Optimizer.load_state_dict()`` replaces ``param_groups`` from the checkpoint, resetting ``group["fused"]`` to
+    ``False`` on pre-fused checkpoints and potentially leaving ``state[p]["step"]`` on CPU.
+    """
+    opt = getattr(agent, "optimizer", None)
+    if not isinstance(opt, torch.optim.Adam) or not opt.defaults.get("fused", False):
+        return
+    for g in opt.param_groups:
+        ps = g.get("params", ())
+        if ps and all(p.is_cuda and p.is_floating_point() for p in ps):
+            g["fused"] = True
+            for p in ps:
+                st = opt.state.get(p)
+                if st and torch.is_tensor(st.get("step")):
+                    st["step"] = st["step"].to(device=p.device, dtype=torch.float32)
 
 
 def _ppo_rollouts(exp_dir, exp_name, raw_env, rollouts, wrapped, args_cli, agent_cfg, agent_params):

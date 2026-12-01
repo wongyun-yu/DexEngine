@@ -91,7 +91,7 @@ def _check_finger_penalty_markers(
     exp_name = args_cli.exp_name or f"dexengine_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     exp_dir = str(P.work_area("work_ckpt") / exp_name)  # the run tree's checkpoint area (RUN_CKPT_ROOT), not the cwd
     os.makedirs(exp_dir, exist_ok=True)
-    if os.environ.get("DEXENGINE_FROZEN_REPLAY", "0") != "1":  # a replay did not train under this condition
+    if os.environ.get("DEXENGINE_FROZEN_REPLAY", "0") != "1" and _dist_rank == 0:  # rank 0 writes ledgers
         _hr_ledger.record(exp_dir, args_cli)
         extra_slots_ledger_record(exp_dir, getattr(env.unwrapped, "_coll_author_info", {}).get("extra"))
 

@@ -84,6 +84,22 @@ Stages 2–4 also need Isaac Lab; the MANO models and four shipped inputs are do
 | [Changelog](CHANGELOG.md) | every behaviour change, per version |
 | [Paper experiments](experiments/README.md) | the code behind the paper's tables |
 
+## What changed in v0.2.1
+
+v0.2.1 is v0.1 made faster in all four stages, with defects fixed on the way. Speed was chosen over bit-identical
+outputs: results differ from v0.1's in the places the [changelog](CHANGELOG.md) lists, each with the switch that
+restores the v0.1 path where there is one. Among the changes:
+
+- RL training splits one run over several worker processes on one GPU (about 1.7 times faster per iteration in our
+  measurement), and `python -m dexengine.cluster run` can train two bundles on one GPU of 48 GiB or more.
+- Stage 1 and stage 2 use fused and float32 GPU kernels by default.
+- Look D is part of every scene; training and judging build it without its visual-only parts.
+- The record render stops a brightness attempt at its probe frame.
+- The RB-Y1 + SharpA Wave render body has a spacer between the arm flange and the hand.
+
+The branch `v0` is the release that matches the released v0 data, and `v0.1` is the last version before this
+acceleration.
+
 ## What changed in v0.1
 
 v0.1 is v0 with a list of behaviour changes, each stated in the [changelog](CHANGELOG.md). Among

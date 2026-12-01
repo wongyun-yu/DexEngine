@@ -44,15 +44,18 @@ def touch_labels(tips: np.ndarray, objs: dict[str, np.ndarray], surf: dict[str, 
     lab = np.array([None] * T, dtype=object)
     for uid, pose in objs.items():
         pts = surf[uid]
-        for t in range(T):
-            if not np.isfinite(tips[t]).all():
-                continue
-            R = Rot.from_quat(pose[t, [4, 5, 6, 3]]).as_matrix()
-            w = pts @ R.T + pose[t, :3]
-            d = cKDTree(w).query(tips[t], k=1)[0].min()
-            if d < CONTACT_M and d < best[t]:
-                best[t] = d
-                lab[t] = uid
+        tree = cKDTree(pts)
+        valid = np.flatnonzero(np.isfinite(tips).all(axis=(1, 2)))
+        if not len(valid):
+            continue
+        R = Rot.from_quat(pose[valid][:, [4, 5, 6, 3]]).as_matrix()  # (Tv, 3, 3)
+        rel = tips[valid] - pose[valid, None, :3]  # (Tv, F, 3)
+        local = np.einsum("tfi,tij->tfj", rel, R)  # (tips - t) @ R == R.T @ (tips - t)
+        dists = tree.query(local.reshape(-1, 3), k=1)[0].reshape(len(valid), -1).min(axis=1)
+        hit = (dists < CONTACT_M) & (dists < best[valid])
+        hit_t = valid[hit]
+        best[hit_t] = dists[hit]
+        lab[hit_t] = uid
     out = list(lab)
     # bridge: None runs ≤ BRIDGE between identical labels
     t = 0

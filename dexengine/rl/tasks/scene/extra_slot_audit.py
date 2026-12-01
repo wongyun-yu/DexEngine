@@ -93,7 +93,7 @@ def expected(kinds_row) -> dict:
 
     re_, oe = [], []
     for kind in kinds_row:
-        t = extra_collide(kind) if kind is not None else {"hand": "ON", "arm": "ON", "objects": "OFF"}
+        t = extra_collide(kind) if kind is not None else {"hand": "ON", "arm": "ON", "objects": "ON"}
         if t["hand"] != t["arm"]:
             raise RuntimeError(f"[COLL_AUDIT] kind {kind}: hand {t['hand']} != arm {t['arm']}; RE needs one value")
         re_.append(f"{kind or 'empty'}:{t['hand']}")

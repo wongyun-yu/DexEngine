@@ -33,11 +33,11 @@ import torch
 
 from dexengine.core.hashing import sha256_file
 from dexengine.core.run_identity import tree_identity
+from dexengine.rl.app import TRAJ_RECORD as ENV_VAR  # noqa: F401  (value: output .npz path; empty = no recording)
 from dexengine.rl.eval import traj_select
 from dexengine.rl.eval.traj_file import SCHEMA_VERSION  # the file format belongs to traj_file
 from dexengine.rl.eval.traj_meta import _extra_slots_meta
 
-ENV_VAR = "DEXENGINE_TRAJ_RECORD"  # value = output file path (.npz); empty = no recording
 K_KEEP = 2  # successful trajectories kept per clip (selected + spare)
 ROOT_W = 7  # root link pose columns (pos 3 + quat wxyz 4)
 HIDDEN_SLOT_MARGIN_M = 1.0  # empty-slot test margin: up to 1 m above the hidden z of the scene builder (below floor)

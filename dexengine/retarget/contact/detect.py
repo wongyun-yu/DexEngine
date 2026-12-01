@@ -36,12 +36,13 @@ def evaluate(scene: ContactScene, z: dict) -> tuple[np.ndarray, np.ndarray]:
     raw = np.zeros((T, 10), dtype=bool)
     pos = np.zeros((T, 10, 3))
     hinge_angle = dict.fromkeys(scene.hinge_qadr, 0.0)
+    free_adr = [int(m.jnt_qposadr[j]) for j in range(m.njnt) if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE]
+    if len(free_adr) != n_free:
+        raise RuntimeError(f"[CONTACT] scene has {len(free_adr)} free joints, expected {n_free}")
+    q = np.zeros(m.nq)
     for t in range(T):
         poses = np.concatenate([np.asarray(p, dtype=np.float64) for p in frame_poses(z, t)])
-        q = np.zeros(m.nq)
-        free_adr = [int(m.jnt_qposadr[j]) for j in range(m.njnt) if m.jnt_type[j] == mujoco.mjtJoint.mjJNT_FREE]
-        if len(free_adr) != n_free:
-            raise RuntimeError(f"[CONTACT] scene has {len(free_adr)} free joints, expected {n_free}")
+        q.fill(0.0)
         for k, a in enumerate(free_adr):
             q[a : a + 7] = poses[7 * k : 7 * k + 7]
         for side, adr in scene.hinge_qadr.items():
@@ -93,9 +94,9 @@ def contact_keys(emb: str, c: np.ndarray, mean: np.ndarray) -> dict[str, np.ndar
     if emb == "bimanual":
         right, left, pos_right, pos_left = c[:, 0:5], c[:, 5:10], mean[0:5], mean[5:10]
     elif emb == "right":
-        right, left, pos_right, pos_left = c, np.zeros((T, 10)), mean, np.zeros((10, 3))
+        right, left, pos_right, pos_left = c[:, 0:5], np.zeros((T, 5)), mean[0:5], np.zeros((5, 3))
     elif emb == "left":
-        right, left, pos_right, pos_left = np.zeros((T, 10)), c, np.zeros((10, 3)), mean
+        right, left, pos_right, pos_left = np.zeros((T, 5)), c[:, 5:10], np.zeros((5, 3)), mean[5:10]
     else:
         raise ValueError(f"[CONTACT] unknown embodiment {emb!r}")
     return {"contact_left": left, "contact_pos_left": pos_left, "contact_right": right, "contact_pos_right": pos_right}

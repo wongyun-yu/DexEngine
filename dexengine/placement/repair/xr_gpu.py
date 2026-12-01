@@ -35,7 +35,13 @@ from dexengine.core import runtime_env as RE
 
 # isort: split
 from dexengine.placement.collision import det_math as D
-from dexengine.placement.repair.xr_kernels import _kernel, _mjw_commit, _warp, struct_of  # noqa: F401 — re-exported
+from dexengine.placement.repair.xr_kernels import (  # noqa: F401 — re-exported
+    _gjk_kernel,
+    _kernel,
+    _mjw_commit,
+    _warp,
+    struct_of,
+)
 from dexengine.placement.repair.xr_solver import BatchSolver, RowSet, _Inst, _quat2mat  # noqa: F401 — re-exported
 
 MESH, CAPSULE = 7, 3  # mjtGeom
@@ -55,6 +61,7 @@ class GpuDist:
             raise RuntimeError("[XR_GPU] a mesh has no hull graph — CrossSetModel did not build the hulls")
         vis = os.environ.get("CUDA_VISIBLE_DEVICES")
         self.use_gpu = vis != ""  # empty string = the caller asked for a CPU bake (DEXENGINE_BAKE_CPU=1)
+        self.direct_gpu = os.environ.get("DEXENGINE_XR_GPU_DIRECT", "0") == "1"
         self.tol = float(m.opt.ccd_tolerance if tol is None else tol)
         self.iters = int(m.opt.ccd_iterations if iters is None else iters)
         self.gtype = np.asarray(m.geom_type, int)
@@ -111,27 +118,43 @@ class GpuDist:
         W = _warp()
         wp = W["wp"]
         cap = max(n, int(self.cap * 1.5) + 1024)
-        it = self.iters
         d = self.dev
-        nv, nf = 5 + it, 6 + W["NF"] * it
-        self.buf = {
-            "ev": wp.empty((cap, nv), dtype=wp.vec3, device=d),
-            "ev1": wp.empty((cap, nv), dtype=wp.vec3, device=d),
-            "ev2": wp.empty((cap, nv), dtype=wp.vec3, device=d),
-            "evi1": wp.empty((cap, nv), dtype=int, device=d),
-            "evi2": wp.empty((cap, nv), dtype=int, device=d),
-            "ef": wp.empty((cap, nf), dtype=wp.vec3i, device=d),
-            "epr": wp.empty((cap, nf), dtype=wp.vec3, device=d),
-            "en2": wp.empty((cap, nf), dtype=float, device=d),
-            "eix": wp.empty((cap, nf), dtype=int, device=d),
-            "emap": wp.empty((cap, nf), dtype=int, device=d),
-            "ehor": wp.empty((cap, 2 * W["NH"]), dtype=int, device=d),
+        buf = {
+            "q_g1": wp.empty(cap, dtype=int, device=d),
+            "q_g2": wp.empty(cap, dtype=int, device=d),
+            "q_dx": wp.empty(cap, dtype=float, device=d),
+            "q_p2": wp.empty(cap, dtype=wp.vec3, device=d),
+            "q_r1": wp.empty(cap, dtype=wp.mat33, device=d),
+            "q_r2": wp.empty(cap, dtype=wp.mat33, device=d),
             "out_d": wp.empty(cap, dtype=float, device=d),
             "out_w1": wp.empty(cap, dtype=wp.vec3, device=d),
             "out_w2": wp.empty(cap, dtype=wp.vec3, device=d),
             "out_n": wp.empty(cap, dtype=int, device=d),
         }
-        self.epa_args, self.out_args = struct_of("epa", self.buf), struct_of("out", self.buf)
+        if self.direct_gpu:
+            it = self.iters
+            nv, nf = 5 + it, 6 + W["NF"] * it
+            buf.update(
+                {
+                    "ev": wp.empty((cap, nv), dtype=wp.vec3, device=d),
+                    "ev1": wp.empty((cap, nv), dtype=wp.vec3, device=d),
+                    "ev2": wp.empty((cap, nv), dtype=wp.vec3, device=d),
+                    "evi1": wp.empty((cap, nv), dtype=int, device=d),
+                    "evi2": wp.empty((cap, nv), dtype=int, device=d),
+                    "ef": wp.empty((cap, nf), dtype=wp.vec3i, device=d),
+                    "epr": wp.empty((cap, nf), dtype=wp.vec3, device=d),
+                    "en2": wp.empty((cap, nf), dtype=float, device=d),
+                    "eix": wp.empty((cap, nf), dtype=int, device=d),
+                    "emap": wp.empty((cap, nf), dtype=int, device=d),
+                    "ehor": wp.empty((cap, 2 * W["NH"]), dtype=int, device=d),
+                }
+            )
+            self.epa_args = struct_of("epa", buf)
+        else:
+            self.epa_args = None
+        self.buf = buf
+        self.q_args = struct_of("query", buf)
+        self.out_args = struct_of("out", buf)
         self.cap = cap
 
     CHUNK = 65536
@@ -171,9 +194,53 @@ class GpuDist:
                 ow2[i] = ft[3:]
         return out_d, ow1, ow2
 
+    def _launch_one_kind(self, k1: int, k2: int, qg1, qg2, qdx, p2, r1, r2, cutoff):
+        wp = _warp()["wp"]
+        n = len(qg1)
+        swapped = k1 > k2 and not np.any(qdx)
+        if swapped:
+            k1, k2 = k2, k1
+            qg1, qg2 = qg2, qg1
+            r1, r2 = r2, r1
+            p2 = -p2
+        self._ensure(n)
+        bf = self.buf
+        wp.copy(bf["q_g1"], wp.array(np.ascontiguousarray(qg1, np.int32), dtype=int, device="cpu"), count=n)
+        wp.copy(bf["q_g2"], wp.array(np.ascontiguousarray(qg2, np.int32), dtype=int, device="cpu"), count=n)
+        wp.copy(bf["q_dx"], wp.array(np.ascontiguousarray(qdx, np.float32), dtype=float, device="cpu"), count=n)
+        wp.copy(bf["q_p2"], wp.array(np.ascontiguousarray(p2, np.float32), dtype=wp.vec3, device="cpu"), count=n)
+        wp.copy(bf["q_r1"], wp.array(np.ascontiguousarray(r1, np.float32), dtype=wp.mat33, device="cpu"), count=n)
+        wp.copy(bf["q_r2"], wp.array(np.ascontiguousarray(r2, np.float32), dtype=wp.mat33, device="cpu"), count=n)
+        if self.direct_gpu:
+            kern = _kernel(k1, k2)
+            inputs = [
+                self.model_args,
+                self.q_args,
+                float(self.tol),
+                float(cutoff),
+                int(self.iters),
+                self.epa_args,
+                self.out_args,
+            ]
+        else:
+            kern = _gjk_kernel(k1, k2)
+            inputs = [self.model_args, self.q_args, float(self.tol), float(cutoff), int(self.iters), self.out_args]
+        RE.launch(kern, dim=n, device=self.dev, inputs=inputs)
+        d = bf["out_d"][:n].numpy().astype(float)
+        nc = bf["out_n"][:n].numpy().astype(int)
+        if self.direct_gpu:
+            w1 = bf["out_w1"][:n].numpy().astype(float)
+            w2 = bf["out_w2"][:n].numpy().astype(float)
+            if swapped:
+                w1, w2 = w2 - p2, w1 - p2
+        else:
+            w1 = np.zeros((n, 3))
+            w2 = np.zeros((n, 3))
+        return d, w1, w2, nc
+
     def _launch(self, qg1, qg2, qdx, p2, r1, r2, cutoff):
         n = len(qg1)
-        if n > self.CHUNK:  # the EPA buffers grow with the query count — large batches run in chunks
+        if n > self.CHUNK:  # large batches run in chunks
             parts = [
                 self._launch(
                     qg1[i : i + self.CHUNK],
@@ -187,8 +254,6 @@ class GpuDist:
                 for i in range(0, n, self.CHUNK)
             ]
             return tuple(np.concatenate([x[j] for x in parts]) for j in range(4))
-        W = _warp()
-        wp = W["wp"]
         if n == 0:
             return np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0, int)
         t1s, t2s = self.gtype[qg1], self.gtype[qg2]
@@ -200,44 +265,11 @@ class GpuDist:
             nc = np.empty(n, int)
             for k1, k2 in kinds:
                 s_ = np.where((t1s == k1) & (t2s == k2))[0]
-                d[s_], w1[s_], w2[s_], nc[s_] = self._launch(qg1[s_], qg2[s_], qdx[s_], p2[s_], r1[s_], r2[s_], cutoff)
+                d[s_], w1[s_], w2[s_], nc[s_] = self._launch_one_kind(
+                    k1, k2, qg1[s_], qg2[s_], qdx[s_], p2[s_], r1[s_], r2[s_], cutoff
+                )
             return d, w1, w2, nc
-        kern = _kernel(*kinds[0])
-        self._ensure(n)
-        bf = self.buf
-
-        def a(x, dt):
-            return wp.array(x, dtype=dt, device=self.dev)
-
-        RE.launch(  # inside runtime_env.nvrtc_scope: the first launch compiles the kernel with NVRTC
-            kern,
-            dim=n,
-            device=self.dev,
-            inputs=[
-                self.model_args,
-                struct_of(
-                    "query",
-                    {
-                        "q_g1": a(qg1.astype(np.int32), int),
-                        "q_g2": a(qg2.astype(np.int32), int),
-                        "q_dx": a(qdx.astype(np.float32), float),
-                        "q_p2": a(p2.astype(np.float32), wp.vec3),
-                        "q_r1": a(r1.astype(np.float32), wp.mat33),
-                        "q_r2": a(r2.astype(np.float32), wp.mat33),
-                    },
-                ),
-                float(self.tol),
-                float(cutoff),
-                int(self.iters),
-                self.epa_args,
-                self.out_args,
-            ],
-        )
-        d = bf["out_d"].numpy()[:n].astype(float)
-        w1 = bf["out_w1"].numpy()[:n].astype(float)
-        w2 = bf["out_w2"].numpy()[:n].astype(float)
-        nc = bf["out_n"].numpy()[:n].astype(int)
-        return d, w1, w2, nc
+        return self._launch_one_kind(*kinds[0], qg1, qg2, qdx, p2, r1, r2, cutoff)
 
     def query(
         self,
@@ -266,12 +298,28 @@ class GpuDist:
             p2 = gx[qb, g2] - o1
             r1 = gR[qb, g1]
             r2 = gR[qb, g2]
-            # drop only GJK's separating-plane certificate at distmax + margin (module doc); all else → CPU
-            dg, _, _, nc = self._launch(g1, g2, np.zeros(len(qb)), p2, r1, r2, distmax + EXACT_MARGIN)
-            sel = np.where(~((nc == 1) & (dg >= _warp()["FAR"])))[0]
+            if self.direct_gpu:
+                # Relaxed-tolerance mode: trust GPU GJK/EPA distances & witness points directly;
+                # only EPA failures (nc == 0) fall back to CPU mj_geomDistance.
+                dg, wg1, wg2, nc = self._launch(g1, g2, np.zeros(len(qb)), p2, r1, r2, distmax)
+                far = (nc == 1) & (dg >= _warp()["FAR"])
+                fail = nc == 0
+                d = np.where(far, float(distmax), dg)
+                w1 = wg1 + o1
+                w2 = wg2 + o1
+                if np.any(fail):
+                    sel = np.where(fail)[0]
+                    dc, c1, c2 = self._cpu(qb, g1, g2, sel, distmax, robust_zero, mocap)
+                    d[sel], w1[sel], w2[sel] = dc[sel], c1[sel], c2[sel]
+                else:
+                    self.nexact[1] += len(qb)
+            else:
+                # Lossless filter mode: drop only GJK's separating-plane certificate at distmax + margin; all else → CPU
+                dg, _, _, nc = self._launch(g1, g2, np.zeros(len(qb)), p2, r1, r2, distmax + EXACT_MARGIN)
+                sel = np.where(~((nc == 1) & (dg >= _warp()["FAR"])))[0]
+                d, w1, w2 = self._cpu(qb, g1, g2, sel, distmax, robust_zero, mocap)
         else:
-            sel = np.arange(len(qb))
-        d, w1, w2 = self._cpu(qb, g1, g2, sel, distmax, robust_zero, mocap)
+            d, w1, w2 = self._cpu(qb, g1, g2, np.arange(len(qb)), distmax, robust_zero, mocap)
         self.ncall += 1
         self.nq_total += len(qb)
         near = d < distmax

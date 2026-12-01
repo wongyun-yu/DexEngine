@@ -69,6 +69,21 @@ def split_author_off_rows(scene, rows: set[str]) -> dict[str, list[str]]:
     if not src or not left:
         raise RuntimeError(f"[SPLIT_OFF] no links to pair: rows={sorted(rows)} src={len(src)} left={len(left)}")
     pairs = {p: list(left) for p in src}
+
+    # When both r2 and r3l are OFF (all /Robot links vs all /RobotL links) on a non-replicated PostSpawnHookScene,
+    # author 2 collision groups per env instead of ~450 FilteredPairsAPI targets/env (0 FilteredPairs, exact parity).
+    from dexengine.rl.tasks.scene import collision_split_off as SG  # noqa: PLC0415
+
+    if rows == set(_SPLIT_OFF_ROWS) and set(src) == set(right) and SG.can_use_groups(scene):
+        SG.plan(scene, roots)
+        scene._split_off_pairs = pairs
+        print(
+            f"[SPLIT_OFF] {sorted(rows)}: planned collision groups for {len(roots)} envs "
+            f"(replaces {len(src) * len(left) * len(roots)} FilteredPairs targets)",
+            flush=True,
+        )
+        return pairs
+
     t0 = time.perf_counter()
     n_rel, n_env = _collcurr_edit(scene, pairs, range(len(roots)), add=True)
     want = len(src) * len(left) * len(roots)

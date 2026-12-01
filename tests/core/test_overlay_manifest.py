@@ -30,7 +30,7 @@ MARKED = b"""#usda 1.0
 SHELL = MARKED.replace(b'"applied(raw)"', b'"none(no texture)"')
 
 
-def _overlay(root, ds="capture_raw", obj="white_eraser", body=MARKED):
+def _overlay(root, ds="hot3d", obj="white_eraser", body=MARKED):
     p = root / "data" / ds / "usd" / obj / f"object{TP.RENDER_USD_SUFFIX}.usd"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(body)
@@ -159,13 +159,13 @@ def _bake_main(monkeypatch, root, argv):
 
     from dexengine.robots.objects import render_overlay as RO
 
-    usd = root / "data" / "capture_raw" / "usd" / "white_eraser" / "object.usd"
+    usd = root / "data" / "hot3d" / "usd" / "white_eraser" / "object.usd"
     usd.parent.mkdir(parents=True, exist_ok=True)
     usd.write_bytes(b"#usda 1.0\n")
     spec = root / "spec.json"
     spec.write_text(_json.dumps({"objects": {}}))
     monkeypatch.setattr(RO.RR, "axis_output", lambda _name: str(spec))
-    monkeypatch.setattr(RO.OCH, "targets", lambda _a: [("capture_raw", "white_eraser", 0, usd)])
+    monkeypatch.setattr(RO.OCH, "targets", lambda _a: [("hot3d", "white_eraser", 0, usd)])
     monkeypatch.setattr(RO.RTP, "setup", lambda _a, _ds: None)
 
     def bake_one(ds, oid, art, f, specs, scratch, dry, packs=None, overlay_root=None):
@@ -180,7 +180,7 @@ def _bake_main(monkeypatch, root, argv):
     monkeypatch.setattr(RO, "mesh_table", lambda *_a: {})
     monkeypatch.setattr(RO, "_write_link_table", lambda *_a: None)
     monkeypatch.setattr(RO, "_write_usd_table", lambda *_a: None)
-    monkeypatch.setattr(_sys, "argv", ["render_overlay", "--dataset", "capture_raw", "--out", str(root / "t"), *argv])
+    monkeypatch.setattr(_sys, "argv", ["render_overlay", "--dataset", "hot3d", "--out", str(root / "t"), *argv])
     return RO.main(), TP.overlay_manifest_key(str(usd.with_name(f"object{TP.RENDER_USD_SUFFIX}.usd")))
 
 

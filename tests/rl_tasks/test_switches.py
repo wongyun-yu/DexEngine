@@ -46,7 +46,6 @@ UNSET_TEXT = {
     "DEXENGINE_FULL_PHYSICS": "0",
     "DEXENGINE_OBJ_SPAWN_HOLD": "0",
     "DEXENGINE_OBJ_REF_VEL_INIT": "0",
-    "DEXENGINE_PHYSX_LITE": "0",
     "DEXENGINE_PHYSX_CAP_AUTO": "0",
     "DEXENGINE_PHYSX_CONTACT_CAP_LOG2": "",
     "DEXENGINE_PHYSX_PATCH_CAP_LOG2": "",
@@ -56,6 +55,7 @@ UNSET_TEXT = {
     "DEXENGINE_CAMERA_RES": "1920",
     "DEXENGINE_CAMERA_FOCAL_MM": "8.0",
     "DEXENGINE_KEY_LIGHT": "",
+    "DEXENGINE_LOOK_TRAIN_LITE": "0",
 }
 #: Old names kept on the environment boundary (dexengine.core.config.ENV_VARS: core, record and placement read them).
 KEPT_ON_ENV = ("DEXENGINE_SEQ_LIST", "DEXENGINE_ROSTER", "DEXENGINE_ARM_IK_DIR_SUFFIX")
@@ -224,19 +224,19 @@ def test_override_needs_the_file():
 
 
 def test_dump_env_view_restores_the_old_names(tmp_path):
-    sw, given = switches.from_env_names({"DEXENGINE_PHYSX_LITE": "1", "DEXENGINE_KEY_LIGHT": "3200"})
+    sw, given = switches.from_env_names({"DEXENGINE_PHYSX_CAP_AUTO": "1", "DEXENGINE_KEY_LIGHT": "3200"})
     p = switches.write(tmp_path / "s.json", sw, given)
     env = {"DEXENGINE_ARM": "rby1", switches.SWITCHES_ENV: str(p)}
     assert switches.dump_env_view(env) == {
         "DEXENGINE_ARM": "rby1",
-        "DEXENGINE_PHYSX_LITE": "1",
+        "DEXENGINE_PHYSX_CAP_AUTO": "1",
         "DEXENGINE_KEY_LIGHT": "3200",
     }
 
 
 def test_cli_writes_a_file_for_a_manual_run(tmp_path):
     out = tmp_path / "m.json"
-    assert switches.main(["--write", str(out), "--set", "physx_lite=1", "--set", "camera_res=480"]) == 0
+    assert switches.main(["--write", str(out), "--set", "physx_cap_auto=1", "--set", "camera_res=480"]) == 0
     sw, given = switches.read(out)
-    assert (sw.physx_lite, sw.camera_res, given) == (True, 480, {"physx_lite", "camera_res"})
+    assert (sw.physx_cap_auto, sw.camera_res, given) == (True, 480, {"physx_cap_auto", "camera_res"})
     assert switches.main(["--write", str(out), "--set", "nope=1"]) == 2

@@ -144,12 +144,16 @@ def human_pose_and_obs_overrides(args_cli, cfg):
     if hasattr(cfg, "observations"):
         apply_obs_v2(cfg, args_cli, "train_cfg_overrides")
 
-    # Reward audit fix: strip the dead RewardPower term (exp(-10*P)
-    # saturates to 0 on the full robot — zero gradient, 0.000 in every logged return).
-    if (
-        bool(getattr(args_cli, "strip_power_reward", 0))
-        and hasattr(cfg, "rewards")
-        and getattr(cfg.rewards, "power", None) is not None
-    ):
-        cfg.rewards.power = None
-        print("[train_cfg_overrides] STRIP power reward (audit: saturated-dead on full robot)")
+    # Reward audit fix: strip the dead RewardPower terms (exp(-10*P) saturates to 0 on the full robot — zero gradient,
+    # 0.000 in every logged return; strip both right `power` and bimanual `power_left`).
+    if bool(getattr(args_cli, "strip_power_reward", 0)) and hasattr(cfg, "rewards"):
+        stripped = []
+        for _pw_name in ("power", "power_left"):
+            if getattr(cfg.rewards, _pw_name, None) is not None:
+                setattr(cfg.rewards, _pw_name, None)
+                stripped.append(_pw_name)
+        if stripped:
+            print(
+                f"[train_cfg_overrides] STRIP power reward ({', '.join(stripped)}; "
+                f"audit: saturated-dead on full robot)"
+            )

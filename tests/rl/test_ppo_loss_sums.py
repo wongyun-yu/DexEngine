@@ -58,7 +58,7 @@ def test_negative_zero_and_nan_follow_the_python_sum():
 
 def _minibatch_loops(tree: ast.AST):
     for fn in ast.walk(tree):
-        if isinstance(fn, ast.FunctionDef) and fn.name == "_update":
+        if isinstance(fn, ast.FunctionDef) and fn.name in ("_update", "_run_update_epochs"):
             for node in ast.walk(fn):
                 if isinstance(node, ast.For) and isinstance(node.iter, ast.Name) and node.iter.id == "sampled_batches":
                     yield node

@@ -41,6 +41,11 @@ def log_problems(text: str) -> list[str]:
     return [] if has else [f"head view marker '{MARK} on' missing"]
 
 
+def aborted(n_done: int, n_total: int) -> None:
+    """Emit the head-view session marker when brightness early-abort skips writing ``head_view.npz``."""
+    print(f"{MARK} on · {CAMERA} probe_aborted {n_done}/{n_total} frames (no {FILE})", flush=True)
+
+
 def dataset_path(i: int) -> str:
     return PATH.format(episode_chunk=0, episode_index=i)
 

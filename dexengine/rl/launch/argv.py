@@ -44,6 +44,7 @@ class Call:
     render_tag: str = ""  # replay: log name tag (_<clip>)
     env: dict = dataclasses.field(default_factory=dict)  # extra trainer environment of this process
     gpu: str = "0"  # CUDA_VISIBLE_DEVICES of the process
+    mps_workers: int = 1  # >1 = intra-GPU MPS split-and-merge workers (train only)
     process_env: dict = dataclasses.field(default_factory=dict)  # non-DEXENGINE environment (e.g. WANDB_MODE)
     #: switch names (environment form) this process sets for its own context (the record scene env of a drawing dump);
     #: over a training run's switches record they are the only values the record does not own

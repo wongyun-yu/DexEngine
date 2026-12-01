@@ -29,6 +29,46 @@ def collision_stack(num_envs: int) -> int:
     return max(ISAAC_COLLISION_STACK, 1 << (need - 1).bit_length())
 
 
+#: Per-env PhysX GPU buffers sized for NE=4096 in residual_env.py, scaled down proportionally at smaller NE
+#: (e.g. MPS workers at NE=2048 or NE=1024) with safe floors for tiny renders/smokes.
+_SCALABLE_BUFFERS = (
+    ("gpu_max_rigid_contact_count", 2**18),
+    ("gpu_max_rigid_patch_count", 2**16),
+    ("gpu_found_lost_pairs_capacity", 2**18),
+    ("gpu_found_lost_aggregate_pairs_capacity", 2**18),
+    ("gpu_total_aggregate_pairs_capacity", 2**18),
+)
+
+
+def scale_physx_buffers(physx_cfg, num_envs: int, *, skip_contact: bool = False, skip_patch: bool = False) -> dict:
+    """Scale NE=4096-sized PhysX GPU buffers proportionally by ``max(num_envs, 256) / 4096`` (ceiling pow2).
+
+    At ``num_envs >= 4096`` every buffer stays unchanged. Explicit ``DEXENGINE_PHYSX_CONTACT_CAP_LOG2`` /
+    ``PATCH_CAP_LOG2`` / ``CAP_AUTO`` overrides are preserved via ``skip_contact`` / ``skip_patch``.
+    """
+    n = int(num_envs)
+    if n < 1:
+        raise ValueError(f"[PHYSX_BUFFERS] num_envs {num_envs!r} < 1")
+    if n >= PHYSX_COLLISION_STACK_REF_NE:
+        return {}
+    eff = max(n, 256)
+    changed = {}
+    for field, floor_val in _SCALABLE_BUFFERS:
+        if field == "gpu_max_rigid_contact_count" and skip_contact:
+            continue
+        if field == "gpu_max_rigid_patch_count" and skip_patch:
+            continue
+        cur = int(getattr(physx_cfg, field, 0) or 0)
+        if cur <= floor_val:
+            continue
+        need = -(-cur * eff // PHYSX_COLLISION_STACK_REF_NE)
+        scaled = min(cur, max(floor_val, 1 << (need - 1).bit_length()))
+        if scaled != cur:
+            setattr(physx_cfg, field, scaled)
+            changed[field] = (cur, scaled)
+    return changed
+
+
 RULE = (
     f"2^{PHYSX_COLLISION_STACK_LOG2} x NE/{PHYSX_COLLISION_STACK_REF_NE}, floor 2^26 · measured peak "
     f"{PHYSX_COLLISION_STACK_PEAK_B:,} B at NE {PHYSX_COLLISION_STACK_REF_NE}"

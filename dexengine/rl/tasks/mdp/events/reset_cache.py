@@ -401,6 +401,11 @@ def _envz_apply_root_z(env, robot, traj_mgr, env_ids) -> None:
         # silently.
         print("[ENVZ] WARNING: no dz tensor — called before the arm-IK cache was loaded (check the call site)")
         return
+    # Fixed-base articulations never move during physics; once a full reset has written every env's root z and
+    # clip_ids has not changed, subsequent partial resets are a no-op (auto-invalidates if clip_ids mutates).
+    clip_ver = (id(traj_mgr.clip_ids), traj_mgr.clip_ids._version)
+    if getattr(env, "_envz_all_applied_ver", None) == clip_ver:
+        return
     _cid_z = traj_mgr.clip_ids[env_ids]
     _rz7 = robot.data.default_root_state[env_ids, :7].clone()
     _rz7[:, :3] += env.scene.env_origins[env_ids]
@@ -412,6 +417,8 @@ def _envz_apply_root_z(env, robot, traj_mgr, env_ids) -> None:
     from dexengine.rl.tasks.scene import split_artic as _split_artic_z
 
     _split_artic_z.mirror_root_pose(env, _rz7, env_ids)
+    if len(env_ids) == env.num_envs:
+        env._envz_all_applied_ver = clip_ver
     if not hasattr(env, "_envz_applied_logged"):
         env._envz_applied_logged = True
         print(

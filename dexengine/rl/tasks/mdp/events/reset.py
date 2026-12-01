@@ -21,78 +21,96 @@ from dexengine.rl.tasks.mdp.events.reset_arm import reset_arm_to_trajectory  # n
 _ROOT_QUAT_WXYZ = [0.0, 0.0, 0.7071068, -0.7071068]
 
 
+def _cached_hand_ids(traj_mgr) -> tuple[list[int] | None, list[int] | None]:
+    """Return cached Python int lists of finger joint IDs (avoids per-reset GPU->CPU .tolist() sync)."""
+    if not getattr(traj_mgr, "_fingers_only", False):
+        return None, None
+    pair = getattr(traj_mgr, "_hand_ids_lists_cache", None)
+    if pair is None:
+        pair = traj_mgr._hand_ids_lists_cache = (
+            traj_mgr._right_hand_ids.tolist(),
+            traj_mgr._left_hand_ids.tolist(),
+        )
+    return pair
+
+
+def _can_coalesce_hand_arm(env, right_hand, rh_joint_ids, left_hand, lh_joint_ids) -> bool:
+    """True when reset_hands can defer its finger writes to reset_arm_to_trajectory inside _reset_idx."""
+    if not getattr(env, "_in_reset_idx", False):
+        return False
+    if right_hand is left_hand and not set(rh_joint_ids).isdisjoint(lh_joint_ids):
+        return False
+    tm = getattr(env, "trajectory_manager", None)
+    em = getattr(env, "event_manager", None)
+    if tm is None or not getattr(tm, "_fingers_only", False) or em is None:
+        return False
+    names = getattr(em, "_mode_term_names", {}).get("reset", ())
+    cfgs = getattr(em, "_mode_term_cfgs", {}).get("reset", ())
+    if "reset_hands" not in names or "reset_arm" not in names:
+        return False
+    ih, ia = names.index("reset_hands"), names.index("reset_arm")
+    if ih >= ia:
+        return False
+    from dexengine.rl.tasks.mdp.events.reset_arm import reset_arm_to_trajectory  # noqa: PLC0415
+
+    if cfgs[ia].func is not reset_arm_to_trajectory:
+        return False
+    for k in range(ih + 1, ia):
+        if cfgs[k].func is randomize_initial_pose and float(cfgs[k].params.get("randomize_fraction", 0.0)) > 0.0:
+            return False
+    return True
+
+
 def reset_hands_to_trajectory(
     env: ManagerBasedEnv,
     env_ids: torch.Tensor,
     right_hand_cfg: SceneEntityCfg = SceneEntityCfg("right_hand"),  # noqa: B008 — Isaac Lab term signature: the default names the scene entity
     left_hand_cfg: SceneEntityCfg = SceneEntityCfg("left_hand"),  # noqa: B008 — Isaac Lab term signature: the default names the scene entity
 ) -> None:
-    """Reset hands to trajectory reference pose at RSI start frame.
-
-    Sets joint positions, joint velocities (zero), root pose (pinned at env origin
-    with correct rotation), and joint position targets.
-    """
-    # Get reference state at RSI start frame for the reset envs
+    """Reset hands to trajectory reference pose at RSI start frame."""
     start_frames = env.trajectory_manager.start_frames[env_ids]
     ref = env.trajectory_manager.get_reference_state_for_envs(env_ids, start_frames)
 
     right_hand = env.scene[right_hand_cfg.name]
     left_hand = env.scene[left_hand_cfg.name]
+    rh_qpos = ref["right_hand_qpos"]
+    lh_qpos = ref["left_hand_qpos"]
 
-    # Set joint states (position + zero velocity)
-    rh_qpos = ref["right_hand_qpos"]  # (N, 18) or (N, 12) PhysX order
-    lh_qpos = ref["left_hand_qpos"]  # (N, 18) or (N, 12) PhysX order
-    zero_vel_r = torch.zeros_like(rh_qpos)
-    zero_vel_l = torch.zeros_like(lh_qpos)
-
-    # For full robot (finger-only mode), specify joint_ids to write only hand joints.
-    # For floating hand (18 joints), joint_ids=None writes all joints.
     traj_mgr = env.trajectory_manager
-    if hasattr(traj_mgr, "_fingers_only") and traj_mgr._fingers_only:
-        rh_joint_ids = traj_mgr._right_hand_ids.tolist()
-        lh_joint_ids = traj_mgr._left_hand_ids.tolist()
-    else:
-        rh_joint_ids = None
-        lh_joint_ids = None
+    rh_joint_ids, lh_joint_ids = _cached_hand_ids(traj_mgr)
 
-    # LEFT-UNI: DEXENGINE_RIGHT_PARK=1 — park the RIGHT hand fingers at
-    # their DEFAULT pose instead of the trajectory reference (mirror of how the uni
-    # right-only scene leaves the left hand at default). Full-robot mode only.
     if env_flags.get("DEXENGINE_RIGHT_PARK") == "1" and rh_joint_ids is not None:
         rh_qpos = right_hand.data.default_joint_pos[env_ids][:, rh_joint_ids]
 
+    if (
+        rh_joint_ids is not None
+        and lh_joint_ids is not None
+        and _can_coalesce_hand_arm(env, right_hand, rh_joint_ids, left_hand, lh_joint_ids)
+    ):
+        env._pending_hand_reset = (env_ids, right_hand, rh_qpos, rh_joint_ids, left_hand, lh_qpos, lh_joint_ids)
+        return
+
+    zero_vel_r = torch.zeros_like(rh_qpos)
+    zero_vel_l = torch.zeros_like(lh_qpos)
     right_hand.write_joint_state_to_sim(rh_qpos, zero_vel_r, rh_joint_ids, env_ids)
     left_hand.write_joint_state_to_sim(lh_qpos, zero_vel_l, lh_joint_ids, env_ids)
-
-    # Set joint position targets so PD controller matches
     right_hand.set_joint_position_target(rh_qpos, joint_ids=rh_joint_ids, env_ids=env_ids)
     left_hand.set_joint_position_target(lh_qpos, joint_ids=lh_joint_ids, env_ids=env_ids)
-
-    # Pin root bodies at env origins with correct rotation
-    # Use rotated root if trajectory manager has +X forward rotation enabled
-    if hasattr(env, "trajectory_manager") and env.trajectory_manager.root_quat_rotated is not None:
-        root_quat = env.trajectory_manager.root_quat_rotated.unsqueeze(0)
-        # Add desk height Z offset to env origins
-        origins = env.scene.env_origins[env_ids].clone()
-        origins[:, 2] += env.trajectory_manager._desk_height
-    elif hasattr(env, "trajectory_manager") and hasattr(env.trajectory_manager, "_base_root_quat"):
-        # Non-rotated case: use base root quat (identity for URDF, y_180_x_m90 for MJCF)
-        root_quat = env.trajectory_manager._base_root_quat.unsqueeze(0)
-        origins = env.scene.env_origins[env_ids]
-    else:
-        root_quat = torch.tensor([_ROOT_QUAT_WXYZ], device=env.device, dtype=torch.float32)
-        origins = env.scene.env_origins[env_ids]
-    root_pose = torch.cat(
-        [
-            origins,
-            root_quat.expand(len(env_ids), -1),
-        ],
-        dim=-1,
-    )  # (N, 7)
 
     # Pin root bodies — skip for full robot (finger-only mode) where right_hand
     # is aliased to the full robot articulation and pinning would teleport it.
     if not (hasattr(traj_mgr, "_fingers_only") and traj_mgr._fingers_only):
+        if hasattr(env, "trajectory_manager") and env.trajectory_manager.root_quat_rotated is not None:
+            root_quat = env.trajectory_manager.root_quat_rotated.unsqueeze(0)
+            origins = env.scene.env_origins[env_ids].clone()
+            origins[:, 2] += env.trajectory_manager._desk_height
+        elif hasattr(env, "trajectory_manager") and hasattr(env.trajectory_manager, "_base_root_quat"):
+            root_quat = env.trajectory_manager._base_root_quat.unsqueeze(0)
+            origins = env.scene.env_origins[env_ids]
+        else:
+            root_quat = torch.tensor([_ROOT_QUAT_WXYZ], device=env.device, dtype=torch.float32)
+            origins = env.scene.env_origins[env_ids]
+        root_pose = torch.cat([origins, root_quat.expand(len(env_ids), -1)], dim=-1)
         zero_root_vel = torch.zeros(len(env_ids), 6, device=env.device)
         right_hand.write_root_pose_to_sim(root_pose, env_ids)
         right_hand.write_root_velocity_to_sim(zero_root_vel, env_ids)
@@ -242,9 +260,7 @@ def reset_object_to_trajectory(
     # The initial velocity comes from the reference finite difference. Default OFF = byte-identical.
     if env_flags.get("DEXENGINE_OBJ_REF_VEL_INIT") == "1":
         _tm_v = env.trajectory_manager
-        # The same index guard as above: no out-of-range index when a subset is loaded.
-        _ci_v = _tm_v.clip_ids[env_ids].clamp(max=int(_tm_v.clip_lengths.numel()) - 1)
-        _f2 = torch.minimum(start_frames + 1, _tm_v.clip_lengths[_ci_v] - 1)
+        _f2 = torch.minimum(start_frames + 1, (_tm_v.clip_lengths[env_ids] - 1).clamp(min=0))
         _ref2 = _tm_v.get_reference_state_for_envs(env_ids, _f2)
         _dtv = 0.02
         _dp = (_ref2[f"{side}_obj_pos"] - ref[f"{side}_obj_pos"]) / _dtv

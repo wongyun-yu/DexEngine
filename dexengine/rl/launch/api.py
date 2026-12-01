@@ -35,9 +35,9 @@ def resolve(req: Request) -> list[Launch]:
     elif req.mode == "judge":
         calls = [modes.judge_call(plan)]
     elif req.mode == "render":
-        calls = modes.render_calls(plan, modes.scene_env(plan, physx_lite=True))
+        calls = modes.render_calls(plan, modes.scene_env(plan))
     elif req.mode == "replay":
-        look = modes.scene_env(plan, physx_lite=req.path == "bi")
+        look = modes.scene_env(plan)
         calls = []
         for c in modes.replay_clips(plan):
             view = Path(tempfile.mkdtemp(prefix="replay_seq_"))

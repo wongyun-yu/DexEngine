@@ -56,7 +56,7 @@ class RenderVisualPart:
     """Prim name under the EE link's ``visuals`` (and the marker's word)."""
 
     mesh: str
-    """Mesh file, repository-relative with an explicit first part: ``source/…`` (a tracked asset of the code tree) or a
+    """Mesh file, repository-relative with an explicit first part: ``assets/…`` (a tracked asset of the code tree) or a
     data-layer top (``data/…`` — the vendor stages, read from the data root); any other prefix dies
     (``render_visual_parts.mesh_file``)."""
 

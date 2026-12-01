@@ -11,7 +11,13 @@ import os
 
 import torch
 
+from dexengine.rl.agents.track_fast import flush_reward_tracker
 from dexengine.rl.judge.snapshot_metrics import snapshot_metrics
+from dexengine.rl.train.async_ckpt import (
+    install_async_checkpoint,
+    submit_pending_checkpoint,
+    wait_pending_checkpoint,
+)
 from dexengine.rl.train.nonfinite_guard import check_after_update
 
 
@@ -55,14 +61,17 @@ def prepare_post_state(*, agent, exp_dir, runner, args_cli):
     # voc.flush_complete; ALSO lock skrl's rolling-reward fallback now so no
     # assist-active phase can write best_agent.pt through it either.
     _voc_flush_on = int(getattr(args_cli, "voc", 0)) == 1 and float(getattr(args_cli, "voc_flush_frac", 0.0)) > 0.0
-    if _voc_flush_on:
+    _no_fe = bool(getattr(args_cli, "no_frozen_eval", False)) and not getattr(args_cli, "heldout_data_dir", None)
+    if _voc_flush_on or _no_fe:
         agent.checkpoint_best_modules["reward"] = float("inf")
         agent.checkpoint_best_modules["saved"] = True
         agent.checkpoint_best_modules["modules"] = {}
-        print(
-            "[VOC] flush enabled — best_agent.pt restricted to POST-flush frozen "
-            "evals (skrl reward-based fallback locked)."
-        )
+        if _voc_flush_on:
+            print(
+                "[VOC] flush enabled — best_agent.pt restricted to POST-flush frozen "
+                "evals (skrl reward-based fallback locked)."
+            )
+    install_async_checkpoint(agent)
     return (_ckpt_path_at, _voc_flush_on, best_frozen_completion, best_frozen_return, last_eval_iter, original_post)
 
 
@@ -78,12 +87,11 @@ def _mem_restart_check(iteration, *, args_cli, frozen_eval_snapshot):
     # Skip the iteration the run resumed at (iteration == --resume_iteration): restarting there would repeat the
     # same iteration forever.
     _mr_resume_it = int(getattr(args_cli, "resume_iteration", 0) or 0)
-    if (
-        _mr_thr > 0
-        and torch.cuda.is_available()
-        and os.environ.get("LOCAL_RANK", "0") == "0"
-        and int(iteration) > _mr_resume_it
-    ):
+    from skrl import config as _skrl_cfg  # noqa: PLC0415
+
+    _is_rank0 = (not _skrl_cfg.torch.is_distributed) or int(_skrl_cfg.torch.rank) == 0
+    _want_stop = False
+    if _mr_thr > 0 and torch.cuda.is_available() and _is_rank0 and int(iteration) > _mr_resume_it:
         _mr_free, _mr_total = torch.cuda.mem_get_info()
         _mr_headroom = (_mr_free - (torch.cuda.max_memory_reserved() - torch.cuda.memory_reserved())) / 2**30
         print(
@@ -93,15 +101,20 @@ def _mem_restart_check(iteration, *, args_cli, frozen_eval_snapshot):
             flush=True,
         )
         if _mr_headroom < _mr_thr:
-            _es = frozen_eval_snapshot
-            _es._mem_restart = int(iteration)
-            _es._stop = True
+            _want_stop = True
             print(
                 f"[MEM_RESTART] iter {iteration}: expected headroom after resume {_mr_headroom:.2f}G < "
                 f"{_mr_thr:.1f}G — planned restart from this iteration's ckpt (PhysX heap "
                 f"{_physx_gpu_stats()[:60]}…)",
                 flush=True,
             )
+    if _skrl_cfg.torch.is_distributed and _mr_thr > 0 and int(iteration) > _mr_resume_it:
+        from dexengine.rl.train.dist_mps import sync_stop_flag  # noqa: PLC0415
+
+        _want_stop = sync_stop_flag(_want_stop, _skrl_cfg.torch.device)
+    if _want_stop:
+        frozen_eval_snapshot._mem_restart = int(iteration)
+        frozen_eval_snapshot._stop = True
 
 
 def patched_post(
@@ -178,17 +191,31 @@ def _check_update_finite(
     """
     check_after_update(runner.agent, timestep, rollouts, _ckpt_path_at)
     # Checkpoint marker: the launcher's auto-resume picks "the last checkpoint saved before the first error line"
-    # from these lines. Independent of the in-training eval. The file is checked only when the save rule fires.
+    # from these lines. Independent of the in-training eval. Under async checkpointing, submit_pending_checkpoint
+    # writes atomically on the background thread and prints [CKPT_SAVED] only after os.replace completes.
     _ck_iv = int(getattr(runner.agent, "checkpoint_interval", 0) or 0)
     if _ck_iv > 0 and (timestep + 1) % _ck_iv == 0:
-        _ck_saved = _ckpt_path_at(timestep + 1)
-        if _ck_saved:
-            # The leading newline matters: skrl's tqdm bar writes to stdout without one, so the marker would
-            # otherwise follow a bar fragment on the same line (parsers match it anywhere in a line).
-            print(f"\n[CKPT_SAVED] {os.path.basename(_ck_saved)} iter={(timestep + 1) // rollouts}", flush=True)
+        if not submit_pending_checkpoint(runner.agent, (timestep + 1) // rollouts):
+            _ck_saved = _ckpt_path_at(timestep + 1)
+            if _ck_saved:
+                # The leading newline matters: skrl's tqdm bar writes to stdout without one, so the marker would
+                # otherwise follow a bar fragment on the same line (parsers match it anywhere in a line).
+                print(f"\n[CKPT_SAVED] {os.path.basename(_ck_saved)} iter={(timestep + 1) // rollouts}", flush=True)
     # No periodic torch.cuda.empty_cache() here (it destabilized training); the frozen eval empties the cache.
     if iteration > 0 and iteration % args_cli.eval_interval == 0 and iteration != last_eval_iter[0]:
         last_eval_iter[0] = iteration
+        from skrl import config as _skrl_cfg
+
+        if _skrl_cfg.torch.is_distributed and int(_skrl_cfg.torch.rank) != 0:
+            if not args_cli.no_frozen_eval:
+                frozen_eval_snapshot(iteration, evals_per_clip=int(args_cli.eval_evals_per_clip))
+            else:
+                _mem_restart_check(iteration)
+            if getattr(frozen_eval_snapshot, "_stop", False):
+                raise _Exp1EarlyStop()
+            return result
+        wait_pending_checkpoint(runner.agent, shutdown=False)
+        flush_reward_tracker(runner.agent)
         _fast_diag_flush()  # collect the step diagnostics before the episode / termination / snapshot output
         print(f"\n  Iteration {iteration:5d}  (timestep {timestep})")
         _print_chunk_stats(args_cli, diag, rollouts, iteration)

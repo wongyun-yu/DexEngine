@@ -35,8 +35,6 @@ ABSURD_VEL = 1.0e3
 ABSURD_DIST_M = 10.0
 #: (B) marker
 MARK = "[ABSURD_STATE]"
-#: (B) marker line cap: the first this many every time, then every 100th (the count goes on)
-MARK_FIRST = 50
 
 
 def absurd(obj, env_origins: torch.Tensor) -> torch.Tensor:
@@ -63,17 +61,6 @@ def note(env, key: str, bad: torch.Tensor, absurd_m: torch.Tensor) -> None:
     env._absurd_terms[key] = (bad, absurd_m)
 
 
-def _fix_rows(t, ids: torch.Tensor) -> int:
-    """Zero the non-finite elements of t[ids]; returns how many changed. 0 for a non-float tensor."""
-    if not torch.is_tensor(t) or not t.is_floating_point():
-        return 0
-    rows = t[ids]
-    nf = int((~torch.isfinite(rows)).sum().item())
-    if nf:
-        t[ids] = torch.nan_to_num(rows, nan=0.0, posinf=0.0, neginf=0.0)
-    return nf
-
-
 def _clip_names(env, ids: torch.Tensor) -> str:
     tm = getattr(env, "trajectory_manager", None)
     if tm is None or not hasattr(tm, "clip_ids"):
@@ -83,45 +70,55 @@ def _clip_names(env, ids: torch.Tensor) -> str:
     return ",".join(names[c] if c < len(names) else str(c) for c in cid)
 
 
-def _fh_nan_mark(env, ret) -> None:
-    """DEXENGINE_FH_NAN_RESET=1: envs whose reward this step (total or per side) is non-finite get a finite (0) reward;
-    those not ending this step are flagged for termination next step (mdp.terminations.fh_nan_reset); marker
-    [FH_NAN_RESET]. Without such envs it writes nothing."""
-    import torch
+def _fix_tensor_branchless(t, mask: torch.Tensor) -> None:
+    """Zero non-finite entries in rows where ``mask`` is True without GPU->CPU sync (bit-identical when mask is all False)."""
+    if not torch.is_tensor(t) or not t.is_floating_point():
+        return
+    m = mask
+    while m.ndim < t.ndim:
+        m = m.unsqueeze(-1)
+    t.copy_(torch.where(m, torch.nan_to_num(t, nan=0.0, posinf=0.0, neginf=0.0), t))
 
+
+def _fh_nan_mark(env, ret) -> None:
+    """DEXENGINE_FH_NAN_RESET=1: branchless GPU sanitize + periodic log flush (zero per-step sync)."""
     obs, rew, term, trunc, extras = ret
     bad = ~torch.isfinite(rew.reshape(rew.shape[0], -1)).all(dim=-1)
     for k in ("reward_right", "reward_left"):
         v = extras.get(k) if isinstance(extras, dict) else None
         if torch.is_tensor(v):
             bad = bad | ~torch.isfinite(v.reshape(v.shape[0], -1)).all(dim=-1)
-    if not bool(bad.any()):
-        return
-    ids = bad.nonzero(as_tuple=False).squeeze(-1)
-    n_r = _fix_rows(rew, ids)
-    n_s = sum(_fix_rows(extras.get(k), ids) for k in ("reward_right", "reward_left")) if isinstance(extras, dict) else 0
+    _fix_tensor_branchless(rew, bad)
+    if isinstance(extras, dict):
+        for k in ("reward_right", "reward_left"):
+            _fix_tensor_branchless(extras.get(k), bad)
     pend = getattr(env, "_fh_nan_pending", None)
     if pend is None:
         pend = env._fh_nan_pending = torch.zeros(env.num_envs, dtype=torch.bool, device=rew.device)
     pend |= bad & ~(term.bool() | trunc.bool())
-    env._fh_nan_count = int(getattr(env, "_fh_nan_count", 0)) + 1
-    env._fh_nan_envs = int(getattr(env, "_fh_nan_envs", 0)) + int(ids.numel())
-    k = env._fh_nan_count
-    if k <= MARK_FIRST or k % 100 == 0:
-        print(
-            f"[FH_NAN_RESET] event {k} · step {int(env.common_step_counter)} · {int(ids.numel())} envs (total "
-            f"{env._fh_nan_envs})"
-            f" {ids.tolist()[:8]} · clips {_clip_names(env, ids[:8])} · elements made finite: reward {n_r} · per side "
-            f"{n_s}"
-            " · terminated next step",
-            flush=True,
-        )
+    acc = getattr(env, "_fh_nan_acc_gpu", None)
+    if acc is None:
+        acc = env._fh_nan_acc_gpu = torch.zeros(2, dtype=torch.long, device=rew.device)
+    acc[0] += bad.any().long()
+    acc[1] += bad.sum().long()
+    step = int(env.common_step_counter)
+    if step % 256 == 0:
+        ev, n_env = acc.tolist()
+        if ev:
+            acc.zero_()
+            env._fh_nan_count = int(getattr(env, "_fh_nan_count", 0)) + ev
+            env._fh_nan_envs = int(getattr(env, "_fh_nan_envs", 0)) + n_env
+            print(
+                f"[FH_NAN_RESET] step {step} · events +{ev} (total {env._fh_nan_count}) · "
+                f"envs +{n_env} (total {env._fh_nan_envs}) · terminated next step",
+                flush=True,
+            )
 
 
 def sanitize_step(env, ret):
     """(B) Make the rewards and observations of the envs cut this step by a non-finite or ABSURD state finite.
 
-    ret = (obs, rew, terminated, truncated, extras); returns the same tuple (modified in place)."""
+    ret = (obs, rew, terminated, truncated, extras); returns the same tuple (modified in place, zero per-step sync)."""
     on = getattr(env, "_fh_nan_on", None)
     if on is None:
         from dexengine.rl.tasks import hooks
@@ -135,43 +132,46 @@ def sanitize_step(env, ret):
     if on:
         _fh_nan_mark(env, ret)
     terms = getattr(env, "_absurd_terms", None)
-    if not terms or getattr(env, "_absurd_step", None) != int(env.common_step_counter):
+    step = int(env.common_step_counter)
+    if not terms or getattr(env, "_absurd_step", None) != step:
         return ret
     m = None
     for bad, ab in terms.values():
         x = bad | ab
         m = x if m is None else (m | x)
-    if m is None or not bool(m.any()):
+    if m is None:
         return ret
-    ids = m.nonzero(as_tuple=False).squeeze(-1)
     obs, rew, _term, _trunc, extras = ret
-    n_r = _fix_rows(rew, ids)
-    n_s = 0
+    _fix_tensor_branchless(rew, m)
     if isinstance(extras, dict):
-        n_s = sum(_fix_rows(extras.get(k), ids) for k in ("reward_right", "reward_left"))
+        for k in ("reward_right", "reward_left"):
+            _fix_tensor_branchless(extras.get(k), m)
     if isinstance(obs, dict):
-        n_o = sum(_fix_rows(v, ids) for v in obs.values())
+        for v in obs.values():
+            _fix_tensor_branchless(v, m)
     else:
-        n_o = _fix_rows(obs, ids)
-    env._absurd_count = int(getattr(env, "_absurd_count", 0)) + 1
-    env._absurd_envs = int(getattr(env, "_absurd_envs", 0)) + int(ids.numel())
-    k = env._absurd_count
-    if k <= MARK_FIRST or k % 100 == 0:
-        why = []
-        for key, (bad, ab) in terms.items():
-            b = (bad & m).nonzero(as_tuple=False).flatten().tolist()
-            a = (ab & m).nonzero(as_tuple=False).flatten().tolist()
-            if b:
-                why.append(f"{key}:nonfinite{b[:8]}")
-            if a:
-                why.append(f"{key}:absurd{a[:8]}")
-        more = "…" if ids.numel() > 8 else ""
-        print(
-            f"{MARK} event {k} · step {int(env.common_step_counter)} · {int(ids.numel())} envs (total "
-            f"{env._absurd_envs})"
-            f" {ids.tolist()[:8]}{more}"
-            f" · clips {_clip_names(env, ids[:8])} · cause {' '.join(why) or '-'}"
-            f" · elements made finite: reward {n_r} · per side {n_s} · obs {n_o}",
-            flush=True,
-        )
+        _fix_tensor_branchless(obs, m)
+    seen = getattr(env, "_absurd_seen_gpu", None)
+    if seen is None:
+        seen = env._absurd_seen_gpu = torch.zeros_like(m)
+    seen |= m
+    acc = getattr(env, "_absurd_acc_gpu", None)
+    if acc is None:
+        acc = env._absurd_acc_gpu = torch.zeros(2, dtype=torch.long, device=m.device)
+    acc[0] += m.any().long()
+    acc[1] += m.sum().long()
+    if step % 256 == 0:
+        ev, n_env = acc.tolist()
+        if ev:
+            acc.zero_()
+            ids = seen.nonzero(as_tuple=False).squeeze(-1)[:8]
+            seen.zero_()
+            env._absurd_count = int(getattr(env, "_absurd_count", 0)) + ev
+            env._absurd_envs = int(getattr(env, "_absurd_envs", 0)) + n_env
+            print(
+                f"{MARK} step {step} · events +{ev} (total {env._absurd_count}) · "
+                f"envs +{n_env} (total {env._absurd_envs}) · sample_envs={ids.tolist()} · "
+                f"clips={_clip_names(env, ids)} · terms={','.join(sorted(terms))}",
+                flush=True,
+            )
     return ret

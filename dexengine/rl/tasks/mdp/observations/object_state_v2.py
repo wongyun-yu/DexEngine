@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.managers import ManagerTermBase, ObservationTermCfg
-from isaaclab.utils.math import axis_angle_from_quat, matrix_from_quat, quat_apply, quat_conjugate, quat_mul
+from isaaclab.utils.math import axis_angle_from_quat, quat_conjugate, quat_mul
 
 from dexengine.rl.tasks.mdp import physx_props
 from dexengine.rl.tasks.mdp.naming import resolve_link7_to_wrist_offset
-from dexengine.rl.tasks.mdp.observations.v2 import REF_FPS, q_rot_vecs, rot6d_from_quat
+from dexengine.rl.tasks.mdp.observations.v2 import REF_FPS, get_virtual_wrist_cached, rot6d_from_quat
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
@@ -197,83 +197,73 @@ class ObjectStateV2(ManagerTermBase):
         return out
 
     def _virtual_wrist_pose(self, env, N, device, hand, obj, origins):
-        """Virtual wrist pose (same math as HandObservationV2)."""
-        link7_pos_w = hand.data.body_link_pos_w[:, self._palm_body_id, :]
-        link7_quat_w = hand.data.body_link_quat_w[:, self._palm_body_id, :]
-        r_offset = self._link7_to_wrist_rot.unsqueeze(0).expand(N, -1).contiguous()
-        vw_quat = quat_mul(link7_quat_w, r_offset)
-        link7_rot = matrix_from_quat(link7_quat_w)
-        t_col = self._link7_to_wrist_trans.view(1, 3, 1).expand(N, -1, -1)
-        vw_pos = link7_pos_w + torch.bmm(link7_rot, t_col).squeeze(-1)
-        vw_conj = quat_conjugate(vw_quat)
+        """Virtual wrist pose shared with HandObservationV2 via per-step cache."""
+        vw_pos, _, _, _, vw_conj, vw_rot = get_virtual_wrist_cached(
+            env, self._side, hand, self._palm_body_id, self._link7_to_wrist_rot, self._link7_to_wrist_trans
+        )
+        return self._object_kinematics_wrist_frame(env, N, device, hand, obj, origins, vw_conj, vw_pos, vw_rot)
 
-        return self._object_kinematics_wrist_frame(env, N, device, hand, obj, origins, vw_conj, vw_pos)
-
-    def _object_kinematics_wrist_frame(self, env, N, device, hand, obj, origins, vw_conj, vw_pos):
-        """Object kinematics (15), wrist frame."""
+    def _object_kinematics_wrist_frame(self, env, N, device, hand, obj, origins, vw_conj, vw_pos, vw_rot):
+        """Object kinematics (15) + ref tracking (18) + surface (35) + privileged (19) via 1 batched bmm."""
         obj_pos = obj.data.root_pos_w - origins
         obj_quat = obj.data.root_quat_w
-        obj_pos_wf = quat_apply(vw_conj, obj_pos - (vw_pos - origins))
         obj_rot6d_wf = rot6d_from_quat(quat_mul(vw_conj, obj_quat))
-        obj_vel_wf = quat_apply(vw_conj, obj.data.root_lin_vel_w)
-        obj_ang_vel_wf = quat_apply(vw_conj, obj.data.root_ang_vel_w)
 
-        # ---- reference tracking (18), wrist frame ----
         ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        ref_state_next = self._traj_mgr.get_reference_state(env.episode_length_buf + 1)
         ref_obj_pos = ref_state[f"{self._side}_obj_pos"]
         ref_obj_quat = ref_state[f"{self._side}_obj_quat"]
-        ref_obj_quat_next = ref_state_next[f"{self._side}_obj_quat"]
-        ref_obj_vel = (ref_state_next[f"{self._side}_obj_pos"] - ref_obj_pos) * REF_FPS
-        (
-            delta_obj_ang_vel_wf,
-            delta_obj_pos_wf,
-            delta_obj_rot6d,
-            delta_obj_vel_wf,
-            mass_dev,
-            mat_props_dev,
-            ref_obj_ang_vel_wf,
-            signed_distance,
-            surface_nrm_wf,
-            surface_vec_wf,
-            tip_forces_wf,
-        ) = self._reference_angular_velocity(
-            env,
-            N,
-            device,
-            hand,
-            obj,
-            obj_pos,
-            obj_quat,
-            origins,
-            ref_obj_pos,
-            ref_obj_quat,
-            ref_obj_quat_next,
-            ref_obj_vel,
-            vw_conj,
+        pre = self._traj_mgr.get_reference_obj_derivs(env.episode_length_buf, self._side)
+        if pre is not None:
+            ref_obj_vel, ref_obj_ang_vel, _ = pre
+        else:
+            ref_state_next = self._traj_mgr.get_reference_state(env.episode_length_buf, frame_offset=1)
+            ref_obj_quat_next = ref_state_next[f"{self._side}_obj_quat"]
+            ref_obj_vel = (ref_state_next[f"{self._side}_obj_pos"] - ref_obj_pos) * REF_FPS
+            ref_obj_ang_vel = axis_angle_from_quat(quat_mul(ref_obj_quat_next, quat_conjugate(ref_obj_quat))) * REF_FPS
+
+        delta_obj_rot6d = rot6d_from_quat(quat_mul(quat_conjugate(obj_quat), ref_obj_quat))
+        mat_props_dev, signed_distance, surface_vec, nearest_nrm, tip_forces = self._contact_geometry_raw(
+            env, N, device, hand, obj, obj_pos, obj_quat, origins
         )
+        masses = physx_props.read_device(env, self._object_key, "mass", device)
+        mass_dev = masses.reshape(N, -1).sum(dim=1, keepdim=True)
 
+        # Rotate all 22 world vectors (7 scalar + 5 surface_vec + 5 nearest_nrm + 5 tip_forces) in 1 bmm.
+        obj_lin = obj.data.root_lin_vel_w
+        obj_ang = obj.data.root_ang_vel_w
+        v7 = torch.stack(
+            (
+                obj_pos - (vw_pos - origins),
+                obj_lin,
+                obj_ang,
+                ref_obj_pos - obj_pos,
+                ref_obj_vel - obj_lin,
+                ref_obj_ang_vel,
+                ref_obj_ang_vel - obj_ang,
+            ),
+            dim=1,
+        )
+        all_wf = torch.bmm(torch.cat((v7, surface_vec, nearest_nrm, tip_forces), dim=1), vw_rot)
         out = torch.cat(
-            [
-                obj_pos_wf,
+            (
+                all_wf[:, 0],
                 obj_rot6d_wf,
-                obj_vel_wf,
-                obj_ang_vel_wf,  # 15
-                delta_obj_pos_wf,
+                all_wf[:, 1],
+                all_wf[:, 2],
+                all_wf[:, 3],
                 delta_obj_rot6d,
-                delta_obj_vel_wf,  # 12
-                ref_obj_ang_vel_wf,
-                delta_obj_ang_vel_wf,  # 6
-                surface_vec_wf,
-                surface_nrm_wf,
-                signed_distance,  # 35
-                tip_forces_wf,
+                all_wf[:, 4],
+                all_wf[:, 5],
+                all_wf[:, 6],
+                all_wf[:, 7:12].reshape(N, 15),
+                all_wf[:, 12:17].reshape(N, 15),
+                signed_distance,
+                all_wf[:, 17:22].reshape(N, 15),
                 mat_props_dev,
-                mass_dev,  # 19
-            ],
+                mass_dev,
+            ),
             dim=-1,
-        )  # (N, 87)
-
+        )
         return self._articulated_objects_rule_d1(N, obj, out, ref_state)
 
     def _articulated_objects_rule_d1(self, N, obj, out, ref_state):
@@ -301,104 +291,47 @@ class ObjectStateV2(ManagerTermBase):
                 out = torch.cat([out, torch.ones((N, 1), device=out.device, dtype=out.dtype)], dim=-1)
         return out
 
-    def _reference_angular_velocity(
-        self,
-        env,
-        N,
-        device,
-        hand,
-        obj,
-        obj_pos,
-        obj_quat,
-        origins,
-        ref_obj_pos,
-        ref_obj_quat,
-        ref_obj_quat_next,
-        ref_obj_vel,
-        vw_conj,
-    ):
-        """Reference angular velocity via quat finite difference (V1 shipped zeros here): R_{t+1} = ΔR_world · R_t  ⇒
-        ω_world ≈ axis_angle(q_{t+1} ⊗ q_t*) · fps.
-        """
-        dq_world = quat_mul(ref_obj_quat_next, quat_conjugate(ref_obj_quat))
-        ref_obj_ang_vel = axis_angle_from_quat(dq_world) * REF_FPS
+    def _contact_geometry_raw(self, env, N, device, hand, obj, obj_pos, obj_quat, origins):
+        """Contact geometry (raw world vectors) + material properties for batched wrist-frame rotation."""
+        from dexengine.rl.tasks.mdp.tip_surface_gpu import nearest_surface as _nearest_surface  # noqa: PLC0415
+        from dexengine.rl.tasks.mdp.tip_surface_gpu import nearest_surface_artic as _nearest_surface_artic  # noqa: PLC0415
 
-        delta_obj_pos_wf = quat_apply(vw_conj, ref_obj_pos - obj_pos)
-        delta_obj_rot6d = rot6d_from_quat(quat_mul(quat_conjugate(obj_quat), ref_obj_quat))
-        delta_obj_vel_wf = quat_apply(vw_conj, ref_obj_vel - obj.data.root_lin_vel_w)
-        ref_obj_ang_vel_wf = quat_apply(vw_conj, ref_obj_ang_vel)
-        delta_obj_ang_vel_wf = quat_apply(vw_conj, ref_obj_ang_vel - obj.data.root_ang_vel_w)
-
-        mat_props_dev, signed_distance, surface_nrm_wf, surface_vec_wf, tip_forces_wf = (
-            self._contact_geometry_tip_nearest(env, N, device, hand, obj, obj_pos, obj_quat, origins, vw_conj)
-        )
-        masses = physx_props.read(env, self._object_key, "mass")  # CPU copy
-        mass_dev = masses.reshape(N, -1).sum(dim=1, keepdim=True).to(device)  # (N,1)
-        return (
-            delta_obj_ang_vel_wf,
-            delta_obj_pos_wf,
-            delta_obj_rot6d,
-            delta_obj_vel_wf,
-            mass_dev,
-            mat_props_dev,
-            ref_obj_ang_vel_wf,
-            signed_distance,
-            surface_nrm_wf,
-            surface_vec_wf,
-            tip_forces_wf,
-        )
-
-    def _contact_geometry_tip_nearest(self, env, N, device, hand, obj, obj_pos, obj_quat, origins, vw_conj):
-        """Contact geometry (35): per-tip nearest surface point, wrist frame."""
         tip_pos = hand.data.body_link_pos_w[:, self._tip_body_ids, :] - origins.unsqueeze(1)  # (N,5,3)
-        if self._surface_pts_multi is not None:  # --multi_object: per-env mesh clouds
-            _clip = self._traj_mgr.clip_ids
-            pts_local = self._surface_pts_multi[_clip]
-            nrm_local = self._surface_normals_multi[_clip]
-        else:
-            pts_local = self._surface_pts_local.unsqueeze(0).expand(N, -1, -1)
-            nrm_local = self._surface_normals_local.unsqueeze(0).expand(N, -1, -1)
+        clip_ids = self._traj_mgr.clip_ids if self._surface_pts_multi is not None else None
+        pts_local = self._surface_pts_multi if self._surface_pts_multi is not None else self._surface_pts_local
+        nrm_local = self._surface_normals_multi if self._surface_pts_multi is not None else self._surface_normals_local
         if self._artic_parts is not None:
-            pts_local, nrm_local = self._artic_parts.pose(
-                self._traj_mgr.clip_ids if self._surface_pts_multi is not None else None,
-                obj.data.joint_pos[:, 0],
-                pts_local,
-                nrm_local,
+            _, surface_vec, nearest_nrm = _nearest_surface_artic(
+                tip_pos, obj_pos, obj_quat, pts_local, nrm_local, self._artic_parts, obj.data.joint_pos[:, 0], clip_ids=clip_ids
             )
-        pts_rel = q_rot_vecs(obj_quat, pts_local)  # (N,P,3) object-centred
-        nrm_world = q_rot_vecs(obj_quat, nrm_local)
-        nrm_world = nrm_world / nrm_world.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        env_idx = torch.arange(N, device=device).unsqueeze(1).expand(-1, tip_pos.shape[1])
-        pts_world = pts_rel + obj_pos.unsqueeze(1)  # (N,P,3)
-        pts_rel = None  # same lifetime as the old path (same peak memory)
-        dist_mat = torch.cdist(tip_pos, pts_world, p=2)  # (N,5,P)
-        nearest_idx = dist_mat.argmin(dim=-1)  # (N,5)
-        nearest_pt = pts_world[env_idx, nearest_idx]  # (N,5,3)
-        nearest_nrm = nrm_world[env_idx, nearest_idx]  # (N,5,3)
-        surface_vec = nearest_pt - tip_pos  # tip → surface
+        else:
+            _, surface_vec, nearest_nrm = _nearest_surface(
+                tip_pos, obj_pos, obj_quat, pts_local, nrm_local, clip_ids=clip_ids
+            )
         signed_distance = -(surface_vec * nearest_nrm).sum(dim=-1)  # (N,5) +outside
-        surface_vec_wf = q_rot_vecs(vw_conj, surface_vec).reshape(N, -1)  # 15
-        surface_nrm_wf = q_rot_vecs(vw_conj, nearest_nrm).reshape(N, -1)  # 15
 
-        # ---- privileged (19): tip forces (wrist frame) + material + DR-true mass ----
-        contact_sensor = env.scene[f"{self._side}_hand_contact"]
-        if self._contact_tip_ids is None:
-            sensor_names = contact_sensor.body_names
-            self._contact_tip_ids = torch.tensor(
-                [sensor_names.index(n) if n in sensor_names else 0 for n in self._tip_names],
-                device=device,
-                dtype=torch.long,
-            )
-        tip_forces = contact_sensor.data.net_forces_w[:, self._contact_tip_ids, :]  # (N,5,3)
-        tip_forces_wf = q_rot_vecs(vw_conj, tip_forces).reshape(N, -1)  # 15
-        # Known limitation: these forces are not clamped. Fingertip contact forces up to 10,214 N were measured (EVAL
-        # FINGERPRINT per-dim max): contact solver penetration spikes. Such an outlier can inflate the running
-        # observation scaler's variance for that dimension, so normal contact forces (a few N) normalise to nearly 0.
+        hc_key = f"{self._side}_hand_contact"
+        tip_sensors = getattr(self, "_tip_net_sensors", None)
+        if tip_sensors is None and hc_key not in env.scene.sensors:
+            from dexengine.rl.tasks.mdp.rewards.contact_base import OBJ_SENSOR_NAMES  # noqa: PLC0415
 
-        # Friction and mass (privileged observations) are read through the physx_props window instead of PhysX CPU
-        # queries. The values are bit-identical with PhysX (except material key alias cells, which hold the written
-        # value
-        # until the next oracle comparison; difference < 1e-6, see the physx_props header): every writer (reset
-        # randomisation, friction ramp) goes through that window, and the oracle compares with PhysX periodically.
+            tip_sensors = self._tip_net_sensors = [env.scene[n] for n in OBJ_SENSOR_NAMES[self._side]]
+            for s, expected in zip(tip_sensors, self._tip_names, strict=True):
+                if s.body_names and s.body_names[0] != expected:
+                    raise RuntimeError(
+                        f"[ObjectStateV2:{self._side}] per-tip sensor body mismatch: {s.body_names[0]} != {expected}"
+                    )
+        if tip_sensors is not None:
+            tip_forces = torch.stack([s.data.net_forces_w[:, 0, :] for s in tip_sensors], dim=1)  # (N,5,3)
+        else:
+            contact_sensor = env.scene[hc_key]
+            if self._contact_tip_ids is None:
+                sensor_names = contact_sensor.body_names
+                self._contact_tip_ids = torch.tensor(
+                    [sensor_names.index(n) if n in sensor_names else 0 for n in self._tip_names],
+                    device=device,
+                    dtype=torch.long,
+                )
+            tip_forces = contact_sensor.data.net_forces_w[:, self._contact_tip_ids, :]  # (N,5,3)
         mat_props_dev = physx_props.read_device(env, self._object_key, "material", device)[:, 0, :]  # (N,3)
-        return mat_props_dev, signed_distance, surface_nrm_wf, surface_vec_wf, tip_forces_wf
+        return mat_props_dev, signed_distance, surface_vec, nearest_nrm, tip_forces

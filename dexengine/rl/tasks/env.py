@@ -15,6 +15,7 @@ The residual action term's base action is the kinematic reference
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from dexengine.rl.tasks import env_flags
@@ -22,7 +23,10 @@ from dexengine.rl.tasks.env_base import EvalEnv
 from dexengine.rl.tasks.env_load_steps import audit_collision_and_preset, reset_scheme_and_collcurr
 from dexengine.rl.tasks.env_objects import ObjectPinMixin
 from dexengine.rl.tasks.env_side_reset import PerSideResetMixin
+from dexengine.rl.tasks.guards import sanitize_step as _abs_sanitize
 from dexengine.rl.tasks.scene.extra_slots import pre_physics as _extra_slots_pre_physics
+from dexengine.rl.tasks.scene.spawn_hold import JOINTS_MARK as _hjm
+from dexengine.rl.tasks.scene.spawn_hold import spawn_hold_steps as _shs
 
 
 class ArmTrainEnv(EvalEnv):
@@ -167,17 +171,95 @@ class ArmResidualTrainEnv(PerSideResetMixin, ObjectPinMixin, ArmTrainEnv):
         # the scene clone hook is not called by the current Isaac Lab, so nothing may rely on it.
 
         self._audit_collision_and_preset()
+        self._spawn_hold_n = _shs()
+        self._sh_rem: np.ndarray | None = None
+        self._sh_expected_el_ver: int | None = None
+        self._sh_all_ids: torch.Tensor | None = None
 
     _reset_scheme_and_collcurr = reset_scheme_and_collcurr
 
     _audit_collision_and_preset = audit_collision_and_preset
 
+    def _reset_idx(self, env_ids):
+        self._vw_pose_cache = None
+        self._obj_kp_pose_cache = None
+        self._in_reset_idx = True
+        try:
+            super()._reset_idx(env_ids)
+        finally:
+            self._in_reset_idx = False
+            pending = getattr(self, "_pending_hand_reset", None)
+            if pending is not None:
+                self._pending_hand_reset = None
+                p_ids, rh_a, rh_q, rh_ids, lh_a, lh_q, lh_ids = pending
+                rh_a.write_joint_state_to_sim(rh_q, torch.zeros_like(rh_q), rh_ids, p_ids)
+                lh_a.write_joint_state_to_sim(lh_q, torch.zeros_like(lh_q), lh_ids, p_ids)
+                rh_a.set_joint_position_target(rh_q, joint_ids=rh_ids, env_ids=p_ids)
+                lh_a.set_joint_position_target(lh_q, joint_ids=lh_ids, env_ids=p_ids)
+        self._vw_pose_cache = None
+        self._obj_kp_pose_cache = None
+        hold_n = getattr(self, "_spawn_hold_n", None)
+        if hold_n is None:
+            hold_n = self._spawn_hold_n = _shs()
+        if hold_n > 0:
+            rem = getattr(self, "_sh_rem", None)
+            if rem is None or rem.shape[0] != self.num_envs:
+                rem = self._sh_rem = np.zeros(self.num_envs, dtype=np.int32)
+            n_ids = len(env_ids)
+            if n_ids == self.num_envs:
+                rem.fill(hold_n)
+                self._sh_expected_el_ver = self.episode_length_buf._version
+            elif n_ids > 0:
+                cached = getattr(self, "_dr_env_ids_cpu_cache", None)
+                if isinstance(env_ids, torch.Tensor) and cached is not None and cached[0] == (id(env_ids), env_ids._version):
+                    ids_np = cached[1].numpy()
+                elif isinstance(env_ids, torch.Tensor):
+                    ids_np = env_ids.detach().cpu().numpy()
+                else:
+                    ids_np = np.asarray(env_ids, dtype=np.int64)
+                rem[ids_np] = hold_n
+                if getattr(self, "_sh_expected_el_ver", None) is not None:
+                    self._sh_expected_el_ver = self.episode_length_buf._version
+
+    def _spawn_hold_ids(self, hold_n: int) -> torch.Tensor | None:
+        """Env indices currently in the SPAWN_HOLD window (el < hold_n), zero-sync via CPU countdown + _version guard."""
+        el = self.episode_length_buf
+        rem = getattr(self, "_sh_rem", None)
+        if rem is not None and getattr(self, "_sh_expected_el_ver", None) == el._version:
+            hold_np = np.flatnonzero(rem > 0)
+            if hold_np.size == 0:
+                return None
+            if hold_np.size == self.num_envs:
+                if self._sh_all_ids is None or self._sh_all_ids.numel() != self.num_envs:
+                    self._sh_all_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
+                return self._sh_all_ids
+            return torch.from_numpy(hold_np).to(self.device, dtype=torch.long, non_blocking=True)
+        # External mutation of episode_length_buf (or first step before reset): sync once and prime CPU countdown.
+        el_np = el.detach().cpu().numpy()
+        rem = self._sh_rem = np.maximum(0, hold_n - el_np).astype(np.int32)
+        self._sh_expected_el_ver = el._version
+        hold_np = np.flatnonzero(rem > 0)
+        if hold_np.size == 0:
+            return None
+        if hold_np.size == self.num_envs:
+            if self._sh_all_ids is None or self._sh_all_ids.numel() != self.num_envs:
+                self._sh_all_ids = torch.arange(self.num_envs, device=self.device, dtype=torch.long)
+            return self._sh_all_ids
+        return torch.from_numpy(hold_np).to(self.device, dtype=torch.long, non_blocking=True)
+
     def step(self, action):
         """Step; first snap the sides that failed their gates last step (_snap_failed_sides)."""
         self._snap_failed_sides()
+        # Advance SPAWN_HOLD countdown to match super().step()'s `episode_length_buf += 1` BEFORE super().step() runs
+        # _reset_idx() on newly-reset envs (which re-arms rem[reset_ids] = hold_n).
+        if getattr(self, "_sh_rem", None) is not None and getattr(self, "_sh_expected_el_ver", None) is not None:
+            np.maximum(self._sh_rem - 1, 0, out=self._sh_rem)
+            self._sh_expected_el_ver = None
         # Extra object slots (DEXENGINE_EXTRA_SLOTS; off does nothing): teleport to the next reference frame pose.
         _extra_slots_pre_physics(self)
         ret = super().step(action)
+        if getattr(self, "_sh_rem", None) is not None:
+            self._sh_expected_el_ver = self.episode_length_buf._version
         # TERMDIAG (bimanual train, print-only): accumulate this step's per-term dones
         # (TerminationManager.compute refreshed _term_dones inside super().step()).
         if getattr(self, "_termdiag_counts", None) is not None:
@@ -227,8 +309,6 @@ class ArmResidualTrainEnv(PerSideResetMixin, ObjectPinMixin, ArmTrainEnv):
         # ABSURD rule B: make the rewards, per-side rewards and observations finite only for the envs cut this step
         # by a non-finite or absurd state; the per-side rewards (extras) must be set by then. Without such envs it
         # writes nothing (owner guards).
-        from dexengine.rl.tasks.guards import sanitize_step as _abs_sanitize
-
         return _abs_sanitize(self, ret)
 
     def _snap_failed_sides(self):
@@ -238,19 +318,14 @@ class ArmResidualTrainEnv(PerSideResetMixin, ObjectPinMixin, ArmTrainEnv):
         if getattr(self, "_pss_on", False):
             self._pss_apply_pending()
         # DEXENGINE_OBJ_SPAWN_HOLD=N: for N physics steps after reset both objects are re-pinned every step to the
-        # reference pose (zero velocity), a kinematic approximation. They are released to physics once the finger PD
-        # has settled into the grasp (0.2 s at N=10), which removes the spawn depenetration pop (1-5 cm).
-        # Default (unset) = byte-identical. Owner of the window length and test = spawn_hold (the articulated-object
-        # sanity termination reads the same window).
-        from dexengine.rl.tasks.scene.spawn_hold import JOINTS_MARK as _hjm
-        from dexengine.rl.tasks.scene.spawn_hold import pinned_before_physics as _pbp
-        from dexengine.rl.tasks.scene.spawn_hold import spawn_hold_steps as _shs
-
-        _hold_n = _shs()
+        # reference pose (zero velocity), a kinematic approximation.
+        _hold_n = getattr(self, "_spawn_hold_n", None)
+        if _hold_n is None:
+            _hold_n = self._spawn_hold_n = _shs()
         if _hold_n > 0:
-            _mask = _pbp(self.episode_length_buf, _hold_n)
-            if _mask.any():
-                _wj = self.pin_objects_to_reference(_mask.nonzero(as_tuple=False).squeeze(-1), joints=True)
+            _hold_ids = self._spawn_hold_ids(_hold_n)
+            if _hold_ids is not None:
+                _wj = self.pin_objects_to_reference(_hold_ids, joints=True)
                 if not getattr(self, "_spawn_hold_logged", False):
                     self._spawn_hold_logged = True
                     print(

@@ -20,6 +20,7 @@ The rule tests swap in a synthetic `geom` and `recv_surface.near_placer` (removi
 from __future__ import annotations
 
 import os
+import threading
 
 import numpy as np
 
@@ -120,6 +121,7 @@ def within(Vm: np.ndarray, Vc: np.ndarray, lo: np.ndarray, hi: np.ndarray, d: fl
 #: Receiving results per tree and pose; several readers call clip_rows repeatedly (the key holds the pose bytes of the
 #: frames used).
 MEMO: dict = {}
+_MEMO_LOCK = threading.Lock()
 
 
 def receivers(tree_dir: str, ti: dict, q: np.ndarray, names: list, moved: list, still: list) -> dict:
@@ -144,8 +146,10 @@ def receivers(tree_dir: str, ti: dict, q: np.ndarray, names: list, moved: list, 
         tuple(used),
         hash(np.ascontiguousarray(q[used][:, [c + k for c in cols for k in range(7)]]).tobytes()),
     )
-    if key in MEMO:
-        return dict(MEMO[key])
+    with _MEMO_LOCK:
+        hit = MEMO.get(key)
+    if hit is not None:
+        return dict(hit)
     placed, stands = geom(tree_dir, ti, q)
     upper = [(n, placed(objs[n], f)) for n in movers for f in frames[n]] + [(n, placed(objs[n], 0)) for n in fixed]
     near = RS.near_placer(tree_dir, ti, q, placed)  # arriving = surface distance (vertices overstate it on broad faces)
@@ -165,9 +169,10 @@ def receivers(tree_dir: str, ti: dict, q: np.ndarray, names: list, moved: list, 
                 left.remove(n)
                 upper.append((n, V0[n]))
                 grew = True
-    if len(MEMO) >= 64:
-        MEMO.clear()
-    MEMO[key] = dict(out)
+    with _MEMO_LOCK:
+        if len(MEMO) >= 64:
+            MEMO.pop(next(iter(MEMO)))
+        MEMO[key] = dict(out)
     return out
 
 

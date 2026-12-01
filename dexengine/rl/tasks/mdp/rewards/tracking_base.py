@@ -57,8 +57,11 @@ class _BimanualRewardBase(ManagerTermBase):
         self._side = cfg.params.get("side", "both")
         self._traj_mgr = env.trajectory_manager
 
-        # Cache right hand body IDs (Isaac Lab indices in MuJoCo FK order)
-        self._rh_body_ids = torch.tensor(self._traj_mgr.right_body_ids_isaac, device=env.device)
+        # Cache right hand body IDs (Isaac Lab indices in MuJoCo FK order) — both GPU tensor and Python int list
+        # (single-body indexing with a Python int returns a zero-copy view instead of an advanced-indexing kernel).
+        self._rh_body_ids_list = [int(i) for i in self._traj_mgr.right_body_ids_isaac]
+        self._rh_body_ids = torch.tensor(self._rh_body_ids_list, device=env.device, dtype=torch.long)
+        self._group_ids_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         _fk = self._cache_left_hand_body_ids(env)
         if _fk is not None:
             self._fk_tip_idx = dict(_fk["tips"])
@@ -77,7 +80,8 @@ class _BimanualRewardBase(ManagerTermBase):
 
     def _cache_left_hand_body_ids(self, env):
         """Cache left hand body IDs."""
-        self._lh_body_ids = torch.tensor(self._traj_mgr.left_body_ids_isaac, device=env.device)
+        self._lh_body_ids_list = [int(i) for i in self._traj_mgr.left_body_ids_isaac]
+        self._lh_body_ids = torch.tensor(self._lh_body_ids_list, device=env.device, dtype=torch.long)
 
         # Cache palm body index (wrist_rot_z = end of wrist chain)
         # Uses fallback for placeholder left hand (right-hand USD with right_* names)
@@ -163,15 +167,18 @@ class _BimanualRewardBase(ManagerTermBase):
             return lh_reward
         return 0.5 * (rh_reward + lh_reward)
 
-    def _virtual_wrist_pose(self, asset, palm_body_id, is_link7, origins, t_offset=None, r_offset=None):
-        """Sim wrist pose in the mocap-reference frame: (env-local pos, world quat).
+    def _virtual_wrist_pose(
+        self, asset, palm_body_id, is_link7, origins, t_offset=None, r_offset=None, *, env=None, side: str | None = None
+    ):
+        """Sim wrist pose in the mocap-reference frame: (env-local pos, world quat)."""
+        if is_link7 and env is not None and side is not None:
+            from dexengine.rl.tasks.mdp.observations.v2 import get_virtual_wrist_cached  # noqa: PLC0415
 
-        Full robot: palm body is link7 -> apply the fixed link7->wrist transform so
-        the result is frame-consistent with the reference. Floating hand: palm body
-        already is the wrist (no transform). ``t_offset`` / ``r_offset`` select the
-        per-side translation / mounting rotation (both default to the right-hand
-        value for back-compat; the LEFT arm's rotation is the Rz(+90) mirror).
-        """
+            t_off = t_offset if t_offset is not None else (self._rh_wrist_t_offset if side == "right" else self._lh_wrist_t_offset)
+            r_off = r_offset if r_offset is not None else (self._rh_wrist_r_offset if side == "right" else self._lh_wrist_r_offset)
+            vw_pos, vw_quat, _, _, _, _ = get_virtual_wrist_cached(env, side, asset, palm_body_id, r_off, t_off)
+            return vw_pos - origins, vw_quat
+
         from isaaclab.utils.math import quat_apply, quat_mul
 
         pos = asset.data.body_link_pos_w[:, palm_body_id, :] - origins
@@ -184,6 +191,34 @@ class _BimanualRewardBase(ManagerTermBase):
             quat = quat_mul(quat, r_off.expand(n, -1))
         return pos, quat
 
+    def _side_tip_reward(
+        self,
+        env: ManagerBasedEnv,
+        side: str,
+        finger: str,
+        body_idx: int,
+        ref_body: dict,
+        origins: torch.Tensor,
+        k: float,
+        hinge_threshold_m: float,
+        contact_gated_hinge: bool,
+        hinge_threshold_in_contact: float,
+        contact_force_threshold: float,
+    ) -> torch.Tensor:
+        """Compute fingertip tracking reward for a single hand side."""
+        hand = env.scene[f"{side}_hand"]
+        body_ids = self._rh_body_ids_list if side == "right" else self._lh_body_ids_list
+        cur = hand.data.body_link_pos_w[:, body_ids[body_idx], :] - origins
+        ref = ref_body[f"{side}_body_pos"][:, body_idx, :]
+        dist = torch.norm(ref - cur, dim=-1)
+        if contact_gated_hinge and hinge_threshold_m > 0.0:
+            contact = self._fingertip_contact(env, side, finger, contact_force_threshold)
+            thresh = torch.where(contact, hinge_threshold_in_contact, hinge_threshold_m)
+            return torch.exp(-k * torch.clamp(dist - thresh, min=0.0))
+        if hinge_threshold_m > 0.0:
+            return torch.exp(-k * torch.clamp(dist - hinge_threshold_m, min=0.0))
+        return torch.exp(-k * dist)
+
     def _fingertip_reward(
         self,
         env: ManagerBasedEnv,
@@ -194,68 +229,38 @@ class _BimanualRewardBase(ManagerTermBase):
         hinge_threshold_in_contact: float = 0.04,
         contact_force_threshold: float = 5.0,
     ) -> torch.Tensor:
-        """Compute fingertip position tracking reward for one finger.
-
-        Args:
-            env: The environment instance.
-            finger: One of TIP_FINGERS (thumb .. pinky); its MuJoCo FK body index is ``self._fk_tip_idx[finger]``.
-            k: Exponential kernel sharpness.
-            hinge_threshold_m: Soft hinge threshold in metres (uniform mode).
-                When > 0 and contact_gated_hinge=False, errors within this
-                distance yield full reward.
-            contact_gated_hinge: If True (H10 reward-form variant), use
-                `hinge_threshold_in_contact` per-env when the fingertip is in
-                contact with the object (||F|| > contact_force_threshold N),
-                otherwise use `hinge_threshold_m` for that env. State-dependent
-                hinge.
-            hinge_threshold_in_contact: Threshold applied when in contact.
-            contact_force_threshold: Force magnitude threshold (N) to declare contact.
-
-        Returns:
-            Reward tensor of shape (num_envs,).
-        """
+        """Compute fingertip position tracking reward for one finger (skips unused side)."""
         body_idx = self._fk_tip_idx[finger]
         ref_body = self._traj_mgr.get_reference_body_pos(env.episode_length_buf)
         origins = env.scene.env_origins
-
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
-
-        # Right hand
-        rh_cur = rh.data.body_link_pos_w[:, self._rh_body_ids[body_idx], :] - origins
-        rh_ref = ref_body["right_body_pos"][:, body_idx, :]
-        rh_dist = torch.norm(rh_ref - rh_cur, dim=-1)
-
-        # Left hand
-        lh_cur = lh.data.body_link_pos_w[:, self._lh_body_ids[body_idx], :] - origins
-        lh_ref = ref_body["left_body_pos"][:, body_idx, :]
-        lh_dist = torch.norm(lh_ref - lh_cur, dim=-1)
-
-        if contact_gated_hinge and hinge_threshold_m > 0.0:
-            # H10 reward-form variant: per-env threshold depending on contact state.
-            # In-contact fingertips → wider hinge (license to deviate to grasp);
-            # free fingertips → tighter hinge (must follow mocap).
-            rh_contact = self._fingertip_contact(env, "right", finger, contact_force_threshold)
-            lh_contact = self._fingertip_contact(env, "left", finger, contact_force_threshold)
-            rh_thresh = torch.where(rh_contact, hinge_threshold_in_contact, hinge_threshold_m)
-            lh_thresh = torch.where(lh_contact, hinge_threshold_in_contact, hinge_threshold_m)
-            rh_excess = torch.clamp(rh_dist - rh_thresh, min=0.0)
-            lh_excess = torch.clamp(lh_dist - lh_thresh, min=0.0)
-            return self._combine(torch.exp(-k * rh_excess), torch.exp(-k * lh_excess))
-
-        if hinge_threshold_m > 0.0:
-            # Uniform hinge (H2)
-            rh_excess = torch.clamp(rh_dist - hinge_threshold_m, min=0.0)
-            lh_excess = torch.clamp(lh_dist - hinge_threshold_m, min=0.0)
-            return self._combine(torch.exp(-k * rh_excess), torch.exp(-k * lh_excess))
-
-        return self._combine(torch.exp(-k * rh_dist), torch.exp(-k * lh_dist))
+        args = (
+            finger,
+            body_idx,
+            ref_body,
+            origins,
+            k,
+            hinge_threshold_m,
+            contact_gated_hinge,
+            hinge_threshold_in_contact,
+            contact_force_threshold,
+        )
+        if self._side == "right":
+            return self._side_tip_reward(env, "right", *args)
+        if self._side == "left":
+            return self._side_tip_reward(env, "left", *args)
+        return 0.5 * (self._side_tip_reward(env, "right", *args) + self._side_tip_reward(env, "left", *args))
 
     def _fingertip_contact(self, env: ManagerBasedEnv, side: str, finger: str, force_threshold: float) -> torch.Tensor:
         """Per-env bool: the `finger` tip of the `side` hand has a net contact force above `force_threshold` N
-        (contact-gated hinge). The hand's contact sensor must exist and carry every fingertip body: the hinge was asked
-        for, so a missing sensor or tip dies instead of reading no contact."""
-        sensor = env.scene[f"{side}_hand_contact"]
+        (contact-gated hinge). Uses `{side}_hand_contact` when present, else the matching per-tip sensor."""
+        hc_key = f"{side}_hand_contact"
+        if hc_key not in env.scene.sensors:
+            from dexengine.rl.tasks.mdp.rewards.contact_base import OBJ_SENSOR_NAMES  # noqa: PLC0415
+
+            sensor = env.scene[OBJ_SENSOR_NAMES[side][TIP_FINGERS.index(finger)]]
+            force_xyz = sensor.data.net_forces_w[:, 0, :]
+            return torch.norm(force_xyz, dim=-1) > force_threshold
+        sensor = env.scene[hc_key]
         cache_key = f"_contact_tip_ids_{side}"
         if not hasattr(self, cache_key):
             from dexengine.rl.tasks.mdp.naming import resolve_tip_body_names  # noqa: PLC0415
@@ -270,32 +275,26 @@ class _BimanualRewardBase(ManagerTermBase):
         return torch.norm(force_xyz, dim=-1) > force_threshold
 
     def _body_group_reward(self, env: ManagerBasedEnv, body_indices: list[int], k: float) -> torch.Tensor:
-        """Compute mean position tracking reward over a group of bodies.
-
-        Args:
-            env: The environment instance.
-            body_indices: List of MuJoCo FK body indices.
-            k: Exponential kernel sharpness.
-
-        Returns:
-            Reward tensor of shape (num_envs,).
-        """
+        """Compute mean position tracking reward over a group of bodies (skips unused side)."""
         ref_body = self._traj_mgr.get_reference_body_pos(env.episode_length_buf)
-        origins = env.scene.env_origins
+        origins = env.scene.env_origins.unsqueeze(1)
+        gkey = tuple(body_indices)
+        cached = self._group_ids_cache.get(gkey)
+        if cached is None:
+            idx_t = torch.tensor(body_indices, device=env.device, dtype=torch.long)
+            cached = (self._rh_body_ids[idx_t], self._lh_body_ids[idx_t], idx_t)
+            self._group_ids_cache[gkey] = cached
+        rh_ids, lh_ids, idx_t = cached
 
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
+        def _side_group(side: str) -> torch.Tensor:
+            hand = env.scene[f"{side}_hand"]
+            ids = rh_ids if side == "right" else lh_ids
+            cur = hand.data.body_link_pos_w[:, ids, :] - origins
+            ref = ref_body[f"{side}_body_pos"][:, idx_t, :]
+            return torch.exp(-k * torch.norm(ref - cur, dim=-1).mean(dim=-1))
 
-        # Right hand: average L2 distance across body group
-        rh_isaac_ids = self._rh_body_ids[body_indices]
-        rh_cur = rh.data.body_link_pos_w[:, rh_isaac_ids, :] - origins.unsqueeze(1)
-        rh_ref = ref_body["right_body_pos"][:, body_indices, :]
-        rh_dist = torch.norm(rh_ref - rh_cur, dim=-1).mean(dim=-1)
-
-        # Left hand
-        lh_isaac_ids = self._lh_body_ids[body_indices]
-        lh_cur = lh.data.body_link_pos_w[:, lh_isaac_ids, :] - origins.unsqueeze(1)
-        lh_ref = ref_body["left_body_pos"][:, body_indices, :]
-        lh_dist = torch.norm(lh_ref - lh_cur, dim=-1).mean(dim=-1)
-
-        return self._combine(torch.exp(-k * rh_dist), torch.exp(-k * lh_dist))
+        if self._side == "right":
+            return _side_group("right")
+        if self._side == "left":
+            return _side_group("left")
+        return 0.5 * (_side_group("right") + _side_group("left"))

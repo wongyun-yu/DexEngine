@@ -75,6 +75,13 @@ class FingertipTrackingExceeded(ManagerTermBase):
         # 23 bodies) use the trajectory manager's name-resolved indices.
         _fk = getattr(self._traj_mgr, "fk_finger_indices", None)
         self._tip_indices = dict(_fk["tips"]) if _fk else dict(_FINGERTIP_INDICES)
+        self._finger_order = tuple(self._tip_indices.keys())
+        self._fk_tip_idx_t = torch.tensor(
+            [self._tip_indices[f] for f in self._finger_order], device=env.device, dtype=torch.long
+        )
+        self._rh_tip_ids_t = self._rh_body_ids[self._fk_tip_idx_t]
+        self._lh_tip_ids_t = self._lh_body_ids[self._fk_tip_idx_t]
+        self._thresh_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def __call__(
         self,
@@ -83,59 +90,39 @@ class FingertipTrackingExceeded(ManagerTermBase):
         thresholds_end: dict[str, float],
         side: str = "both",
     ) -> torch.Tensor:
-        """Check if any fingertip exceeds its distance threshold.
-
-        Args:
-            env: The environment instance.
-            thresholds_start: Per-finger start (loose) distance thresholds in
-                meters. Keys: "thumb", "index", "middle", "ring", "pinky".
-            thresholds_end: Per-finger end (final/tight) distance thresholds in
-                meters. Same keys as thresholds_start.
-            side: Which hand(s) to check ("right", "left", "both").
-
-        Effective threshold per finger = start + (end - start) * schedule_progress.
-
-        Returns:
-            Boolean tensor (num_envs,) — True if terminated.
-        """
-        # Grace period: don't terminate before 20 steps
+        """Vectorized squared-distance check across all 5 fingertips per active hand (0 loops, 0 sqrt)."""
         grace_mask = env.episode_length_buf >= _GRACE_PERIOD
-
         ref_body = self._traj_mgr.get_reference_body_pos(env.episode_length_buf)
-        origins = env.scene.env_origins
+        origins = env.scene.env_origins.unsqueeze(1)
         progress = self._traj_mgr.schedule_progress
 
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
+        tkey = (
+            tuple(thresholds_start[f] for f in self._finger_order),
+            tuple(thresholds_end[f] for f in self._finger_order),
+        )
+        pair = self._thresh_cache.get(tkey)
+        if pair is None:
+            t0 = torch.tensor(tkey[0], device=env.device, dtype=torch.float32).unsqueeze(0)
+            t1 = torch.tensor(tkey[1], device=env.device, dtype=torch.float32).unsqueeze(0)
+            pair = self._thresh_cache[tkey] = (t0, t1 - t0)
+        thresh = pair[0] + pair[1] * progress
+        thresh_sq = thresh * thresh
 
-        terminated = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        terminated = None
+        if side in ("right", "both"):
+            rh_cur = env.scene["right_hand"].data.body_link_pos_w[:, self._rh_tip_ids_t, :] - origins
+            rh_diff = ref_body["right_body_pos"][:, self._fk_tip_idx_t, :] - rh_cur
+            terminated = ((rh_diff * rh_diff).sum(dim=-1) > thresh_sq).any(dim=-1)
 
-        # Track per-finger distances for diagnostics
-        finger_dists: dict[str, torch.Tensor] = {}
-        finger_thresholds: dict[str, float] = {}
+        if side in ("left", "both"):
+            lh_cur = env.scene["left_hand"].data.body_link_pos_w[:, self._lh_tip_ids_t, :] - origins
+            lh_diff = ref_body["left_body_pos"][:, self._fk_tip_idx_t, :] - lh_cur
+            lh_bad = ((lh_diff * lh_diff).sum(dim=-1) > thresh_sq).any(dim=-1)
+            terminated = lh_bad if terminated is None else (terminated | lh_bad)
 
-        for finger, body_idx in self._tip_indices.items():
-            # Linear schedule: start (loose) -> end (tight) over training
-            threshold = thresholds_start[finger] + (thresholds_end[finger] - thresholds_start[finger]) * progress
-            finger_thresholds[finger] = threshold
-
-            if side in ("right", "both"):
-                rh_cur = rh.data.body_link_pos_w[:, self._rh_body_ids[body_idx], :] - origins
-                rh_ref = ref_body["right_body_pos"][:, body_idx, :]
-                rh_dist = torch.norm(rh_ref - rh_cur, dim=-1)
-                terminated = terminated | (rh_dist > threshold)
-                finger_dists[f"rh_{finger}"] = rh_dist
-
-            if side in ("left", "both"):
-                lh_cur = lh.data.body_link_pos_w[:, self._lh_body_ids[body_idx], :] - origins
-                lh_ref = ref_body["left_body_pos"][:, body_idx, :]
-                lh_dist = torch.norm(lh_ref - lh_cur, dim=-1)
-                terminated = terminated | (lh_dist > threshold)
-                finger_dists[f"lh_{finger}"] = lh_dist
-
-        result = terminated & grace_mask
-
-        return result
+        if terminated is None:
+            return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        return terminated & grace_mask
 
 
 class ArticulatedObjectSanity(ManagerTermBase):

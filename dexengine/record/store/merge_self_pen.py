@@ -31,16 +31,26 @@ def measure(pc: dict) -> dict:
     by: dict[str, list[int]] = {}
     for k, e in enumerate(pc["eps"]):
         by.setdefault(e["clip"], []).append(k)
-    seen, out = {}, {}
-    for clip, ks in by.items():
-        worst = None
+    ep_keys: dict[int, str] = {}
+    uniq: dict[str, object] = {}
+    for ks in by.values():
         for k in ks:
             Q = SP.read_joints(pc["files"][k][DATA])
             h = SP.table_key(Q)
-            if h not in seen:
-                seen[h] = SP.measure_joints(combo, names, Q)
-            if worst is None or seen[h].depth_m > worst.depth_m:
-                worst = seen[h]
+            ep_keys[k] = h
+            if h not in uniq:
+                uniq[h] = Q
+    if len(uniq) >= 2 and getattr(SP.measure_joints, "__module__", "") == SP.__name__:
+        seen = SP.measure_joints_batch(combo, names, list(uniq.items()))
+    else:
+        seen = {h: SP.measure_joints(combo, names, Q) for h, Q in uniq.items()}
+    out = {}
+    for clip, ks in by.items():
+        worst = None
+        for k in ks:
+            r = seen[ep_keys[k]]
+            if worst is None or r.depth_m > worst.depth_m:
+                worst = r
         out[clip] = (worst, ks)
     return out
 

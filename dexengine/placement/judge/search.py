@@ -190,14 +190,58 @@ class SearchMixin:
             return False
         return True
 
+    def _dz_side_gpu(self, S: dict, dzi: int, n_yaw: int, gis, ais, nz: int, nx: int, ny: int):
+        """GPU-vectorized per-(yaw, bx, by) coverage and margin accumulation for one (side, dz) layer."""
+        cache = S.setdefault("_dz_gpu", {})
+        entry = cache.get(dzi)
+        if entry is None:
+            Op, Ops, Mps = S["OKp"][dzi], S["OKsp"][dzi], S["MGsp"][dzi]
+            _, Ny, Nz, Aa = Op.shape
+            entry = (
+                torch.from_numpy(Op.reshape(-1)).to(DEV),
+                torch.from_numpy(Ops.reshape(-1)).to(DEV),
+                torch.from_numpy(Mps.reshape(-1)).to(DEV),
+                Ny,
+                Nz,
+                Aa,
+            )
+            cache[dzi] = entry
+        Op_f, Ops_f, Mps_f, Ny, Nz, Aa = entry
+        NBx, NBy = self.NBx, self.NBy
+        dx = torch.arange(NBx, device=DEV, dtype=torch.long) * (Ny * Nz * Aa)
+        dy = torch.arange(NBy, device=DEV, dtype=torch.long) * (Nz * Aa)
+        dxy = (dx[:, None] + dy[None, :]).reshape(1, NBx * NBy, 1)
+        cnt = torch.zeros((n_yaw, NBx * NBy), dtype=torch.int32, device=DEV)
+        cnts = torch.zeros_like(cnt)
+        # Sum float16 margins in float64 (exact for multiples of 2^-24) then cast once so GPU == CPU bit for bit.
+        mgs = torch.zeros((n_yaw, NBx * NBy), dtype=torch.float64, device=DEV)
+        for k in range(n_yaw):
+            gi, ai = gis[k], ais[k]
+            giz = np.round(gi[:, 2] - dzi).astype(np.int64)
+            inz = (giz >= 0) & (giz < nz)
+            if not inz.any():
+                continue
+            gx = np.clip(gi[inz, 0], 0, nx - 1).astype(np.int64)
+            gy = np.clip(gi[inz, 1], 0, ny - 1).astype(np.int64)
+            gz = giz[inz]
+            base_all = torch.from_numpy(((gx * Ny + gy) * Nz + gz) * Aa).to(DEV)
+            ia_all = torch.from_numpy(ai[inz].astype(np.int64)).to(DEV)
+            for c0 in range(0, base_all.shape[0], 256):
+                flat = base_all[c0 : c0 + 256, None, None] + dxy + ia_all[c0 : c0 + 256, None, :]
+                cnt[k] += Op_f[flat].any(-1).sum(0, dtype=torch.int32)
+                cnts[k] += Ops_f[flat].any(-1).sum(0, dtype=torch.int32)
+                mgs[k] += Mps_f[flat].amax(-1).double().sum(0)
+        return (
+            cnt.view(n_yaw, NBx, NBy).cpu().numpy(),
+            cnts.view(n_yaw, NBx, NBy).cpu().numpy(),
+            mgs.float().view(n_yaw, NBx, NBy).cpu().numpy(),
+        )
+
     def _dz_volumes(self, a, idx_cache, F, desk_m, n95):
-        """Per dz layer: the two-arm volume (both arms reach ≥ n95 frames), coverage, strict coverage, margin, and the
+        """Per dz layer: the two-arm volume (both arms reach >= n95 frames), coverage, strict coverage, margin, and the
         best coverage for the reject reason."""
-        V = {}
-        COV = {}
-        COVS = {}  # dz → minimum two-arm covered frame count (for ordering the exhaustive search)
-        MGV = {}  # dz → minimum two-arm capsule margin sum (2nd sort key)
-        _cov_by_dz = []  # largest coverage per dz layer, for the 'no_volume' reason
+        V, COV, COVS, MGV, _cov_by_dz = {}, {}, {}, {}, []
+        use_gpu = str(DEV) != "cpu"
         for dzi in self.DZ:
             cnt = {s: np.zeros((a.n_yaw, self.NBx, self.NBy), np.int32) for s in self.sides}
             cnts = {s2: np.zeros_like(cnt[s2]) for s2 in cnt}
@@ -205,9 +249,13 @@ class SearchMixin:
             for side, S in self.sides.items():
                 P0 = S["P"]
                 gis, ais = idx_cache[side]
-                Op = S["OKp"][dzi]
-                Ops = S["OKsp"][dzi]
-                Mps = S["MGsp"][dzi]
+                if use_gpu:
+                    cnt[side], cnts[side], mgs[side] = self._dz_side_gpu(
+                        S, dzi, a.n_yaw, gis, ais, P0["nz"], P0["nx"], P0["ny"]
+                    )
+                    continue
+                Op, Ops, Mps = S["OKp"][dzi], S["OKsp"][dzi], S["MGsp"][dzi]
+                ms64 = np.zeros((a.n_yaw, self.NBx, self.NBy), np.float64)
                 for k in range(a.n_yaw):
                     gi, ai = gis[k], ais[k]
                     giz = np.round(gi[:, 2] - dzi).astype(int)  # half-cell dz: nearest layer
@@ -215,9 +263,7 @@ class SearchMixin:
                     gx = np.clip(gi[:, 0], 0, P0["nx"] - 1)
                     gy = np.clip(gi[:, 1], 0, P0["ny"] - 1)
                     gz = np.clip(giz, 0, P0["nz"] - 1)
-                    c = cnt[side][k]
-                    cs = cnts[side][k]
-                    ms = mgs[side][k]
+                    c, cs, ms = cnt[side][k], cnts[side][k], ms64[k]
                     for f in range(F):
                         if inz[f]:
                             _sl = Op[gx[f] : gx[f] + self.NBx, gy[f] : gy[f] + self.NBy, gz[f]]
@@ -225,7 +271,8 @@ class SearchMixin:
                             _sls = Ops[gx[f] : gx[f] + self.NBx, gy[f] : gy[f] + self.NBy, gz[f]]
                             cs += _sls[:, :, ai[f]].any(-1)
                             _slm = Mps[gx[f] : gx[f] + self.NBx, gy[f] : gy[f] + self.NBy, gz[f]]
-                            ms += _slm[:, :, ai[f]].max(-1).astype(np.float32)
+                            ms += _slm[:, :, ai[f]].max(-1).astype(np.float64)
+                mgs[side] = ms64.astype(np.float32)
             if desk_m is not None:
                 for s in cnt:
                     cnt[s] = np.where(desk_m, cnt[s], 0)

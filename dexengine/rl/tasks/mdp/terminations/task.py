@@ -8,6 +8,7 @@ Extends the hand-tracking terminations with object tracking checks:
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -126,11 +127,18 @@ class ObjectTrackingExceeded(ManagerTermBase):
         """Current object state."""
         obj_pos = obj.data.root_pos_w - origins
         obj_quat = obj.data.root_quat_w
-
-        # Reference state
-        ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        ref_pos = ref_state[f"{self._side}_obj_pos"]
-        ref_quat = ref_state[f"{self._side}_obj_quat"]
+        _lag_w = int(lag_window)
+        need_inst = (
+            (_lag_w <= 0)
+            or bool(getattr(env, "_objtrack_eval_capture", False))
+            or (env_flags.get("DEXENGINE_OBJTRACK_DEBUG") == "1")
+        )
+        if need_inst:
+            ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
+            ref_pos = ref_state[f"{self._side}_obj_pos"]
+            ref_quat = ref_state[f"{self._side}_obj_quat"]
+        else:
+            ref_pos = ref_quat = None
 
         return self._linear_threshold_schedule_start(
             env,
@@ -164,40 +172,21 @@ class ObjectTrackingExceeded(ManagerTermBase):
     ):
         """Linear threshold schedule: start (loose) -> end (tight) over training."""
         progress = self._traj_mgr.schedule_progress
-
-        # Position check
-        pos_err = torch.norm(ref_pos - obj_pos, dim=-1)
         effective_pos_thresh = pos_start + (pos_end - pos_start) * progress
-        # Rotation check
-        from isaaclab.utils.math import quat_conjugate, quat_mul
-
-        quat_err = quat_mul(quat_conjugate(obj_quat), ref_quat)
-        angle_err = 2.0 * torch.acos(torch.clamp(torch.abs(quat_err[:, 0]), max=1.0))
         rot_start_rad = rot_start_deg * 3.14159265 / 180.0
         rot_end_rad = rot_end_deg * 3.14159265 / 180.0
         effective_rot_thresh = rot_start_rad + (rot_end_rad - rot_start_rad) * progress
 
-        pos_exceeded = pos_err > effective_pos_thresh
-        rot_exceeded = angle_err > effective_rot_thresh
-        # Stash the per-component fire masks (pos vs rot, after grace) so the training loop can log
-        # object_tracking termination cause SEPARATELY (Termination/object_tracking_pos_percent vs
-        # ..._rot_percent). The combined term itself is unchanged: done = pos_fired | rot_fired.
-        env._objtrack_pos_fired = pos_exceeded & grace_mask
-        env._objtrack_rot_fired = rot_exceeded & grace_mask
+        pos_err = angle_err = None
+        if ref_pos is not None:
+            pos_err = torch.norm(ref_pos - obj_pos, dim=-1)
+            dot_inst = torch.abs((obj_quat * ref_quat).sum(dim=-1))
+            angle_err = 2.0 * torch.acos(torch.clamp(dot_inst, max=1.0))
+            pos_exceeded = pos_err > effective_pos_thresh
+            rot_exceeded = angle_err > effective_rot_thresh
+            env._objtrack_pos_fired = pos_exceeded & grace_mask
+            env._objtrack_rot_fired = rot_exceeded & grace_mask
 
-        # LAG-WINDOW gate: survive if ANY reference frame in the
-        # trailing window [F-W, F] pose-matches the CURRENT object pose — pos AND rot at the
-        # SAME window frame (no mixing pos from one frame with rot from another). Tolerates up
-        # to W frames of following lag (W=25 = 0.5 s @ 50 Hz); the flip side is a never-moved
-        # object also survives ~W frames longer (window still contains not-yet-departed
-        # reference poses). lag_window=0 (default) -> byte-identical instantaneous gate.
-        # pos_err/angle_err above stay instantaneous (k=0) for the capture/debug paths; the
-        # fired masks become min-over-window exceedance (cause diagnostics — under the window
-        # they may not sum to the combined count, since done = "no window frame fully matched").
-        # lag_window_ahead: with the wrist-lookahead base (ref(t+k)) the
-        # object may ARRIVE EARLY by up to k frames when the phase-lead overcorrects
-        # (actual lag < k); the forward extension [F+1, F+ahead] keeps the gate from
-        # punishing early arrival. 0 (default) = byte-identical trailing-only window.
         _lag_w = int(lag_window)
         _lag_a = int(lag_window_ahead)
         _lag_matched = None
@@ -205,22 +194,34 @@ class ObjectTrackingExceeded(ManagerTermBase):
             win_pos, win_quat = self._traj_mgr.object_pose_window(
                 self._side, env.episode_length_buf, _lag_w, ahead=_lag_a
             )
-            _d_pos = torch.norm(win_pos - obj_pos.unsqueeze(1), dim=-1)  # (N, W+1)
-            _dot = torch.abs((win_quat * obj_quat.unsqueeze(1)).sum(dim=-1))
-            _d_ang = 2.0 * torch.acos(torch.clamp(_dot, max=1.0))  # (N, W+1)
-            _lag_matched = ((_d_pos <= effective_pos_thresh) & (_d_ang <= effective_rot_thresh)).any(dim=1)
-            pos_exceeded = _d_pos.min(dim=1).values > effective_pos_thresh
-            rot_exceeded = _d_ang.min(dim=1).values > effective_rot_thresh
+            diff = win_pos - obj_pos.unsqueeze(1)
+            d_pos_sq = (diff * diff).sum(dim=-1)  # (N, K)
+            pos_thr_sq = effective_pos_thresh * effective_pos_thresh
+            dot = torch.abs((win_quat * obj_quat.unsqueeze(1)).sum(dim=-1))  # (N, K)
+            if effective_rot_thresh >= math.pi:
+                cos_thr = -1.0
+            elif effective_rot_thresh < 0.0:
+                cos_thr = 2.0
+            else:
+                cos_thr = math.cos(0.5 * effective_rot_thresh)
+            pos_ok = (d_pos_sq <= pos_thr_sq) if effective_pos_thresh >= 0.0 else torch.zeros_like(d_pos_sq, dtype=torch.bool)
+            rot_ok = dot >= cos_thr
+            _lag_matched = (pos_ok & rot_ok).any(dim=1)
+            pos_exceeded = (
+                d_pos_sq.amin(dim=1) > pos_thr_sq
+                if effective_pos_thresh >= 0.0
+                else torch.isfinite(d_pos_sq.amin(dim=1))
+            )
+            rot_exceeded = dot.amax(dim=1) < cos_thr
             env._objtrack_pos_fired = pos_exceeded & grace_mask
             env._objtrack_rot_fired = rot_exceeded & grace_mask
 
-        self._capture_first_episode_peaks(env, angle_err, obj_pos, obj_quat, pos_err, ref_pos, ref_quat)
-        self._objtrack_debug_dump(env, angle_err, grace_mask, obj_pos, pos_err, pos_exceeded, ref_pos, rot_exceeded)
+        if ref_pos is not None:
+            self._capture_first_episode_peaks(env, angle_err, obj_pos, obj_quat, pos_err, ref_pos, ref_quat)
+            self._objtrack_debug_dump(env, angle_err, grace_mask, obj_pos, pos_err, pos_exceeded, ref_pos, rot_exceeded)
         if _lag_matched is not None:
-            done = (~_lag_matched) & grace_mask
-        else:
-            done = (pos_exceeded | rot_exceeded) & grace_mask
-        return done
+            return (~_lag_matched) & grace_mask
+        return (pos_exceeded | rot_exceeded) & grace_mask
 
     def _capture_first_episode_peaks(self, env, angle_err, obj_pos, obj_quat, pos_err, ref_pos, ref_quat):
         """Eval capture of the per-env tracking errors (statements unchanged)."""
@@ -370,8 +371,6 @@ class ObjectTrackingSplitDiag(ManagerTermBase):
         grace_period: int = _GRACE_PERIOD,
         object_key: str = "object_right",
     ) -> torch.Tensor:
-        from isaaclab.utils.math import quat_conjugate, quat_mul
-
         obj = env.scene[self._object_key]
         origins = env.scene.env_origins
         obj_pos = obj.data.root_pos_w - origins
@@ -382,8 +381,7 @@ class ObjectTrackingSplitDiag(ManagerTermBase):
         progress = self._traj_mgr.schedule_progress
 
         pos_err = torch.norm(ref_pos - obj_pos, dim=-1)  # (N,) m
-        quat_err = quat_mul(quat_conjugate(obj_quat), ref_quat)
-        angle_err = 2.0 * torch.acos(torch.clamp(torch.abs(quat_err[:, 0]), max=1.0))  # (N,) rad
+        angle_err = 2.0 * torch.acos(torch.clamp(torch.abs((obj_quat * ref_quat).sum(dim=-1)), max=1.0))  # (N,) rad
         eff_pos = pos_start + (pos_end - pos_start) * progress
         rot_start_rad = rot_start_deg * 3.14159265 / 180.0
         rot_end_rad = rot_end_deg * 3.14159265 / 180.0

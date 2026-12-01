@@ -50,11 +50,16 @@ def done_without_eval(log: Path, rc: int, mi: str) -> bool:
     )
 
 
-def train(plan: Plan, ref: Path, need: int) -> int:
+def is_trained(plan: Plan) -> bool:
+    """True when this training run's final completion marker already exists."""
+    return _done_marker(plan).is_file()
+
+
+def train(plan: Plan, ref: Path, need: int, *, waited: bool = False) -> int:
     done = _done_marker(plan)
     if plan.req.dry_run and done.is_file():
         return _dry_trained(plan.req.run, done)
-    return _train_bi(plan, ref, need) if plan.req.path == "bi" else _train_uni(plan, ref)
+    return _train_bi(plan, ref, need, waited=waited) if plan.req.path == "bi" else _train_uni(plan, ref)
 
 
 def _done_marker(plan: Plan) -> Path:
@@ -83,7 +88,7 @@ def _row(plan: Plan, status: str, secs: int, tail: str = "") -> None:
     records.append_summary(records.log_dir(False, req.run_tree), req.path, fields, tail)
 
 
-def _train_bi(plan: Plan, ref: Path, need: int) -> int:
+def _train_bi(plan: Plan, ref: Path, need: int, *, waited: bool = False) -> int:
     req, root, tree = plan.req, plan.req.root, plan.req.run_tree  # code tree (the trainer's cwd) · run tree
     ck = PL.final_ckpt(plan)
     t0, rc, ran, noeval = time.time(), 1, False, False
@@ -95,11 +100,13 @@ def _train_bi(plan: Plan, ref: Path, need: int) -> int:
         if not req.dry_run:
             records.write_coll_preset(tree, req.run, plan.preset, plan.env, PL.PRESET_TRAIN_FLAGS, root)
             records.write_switches_record(tree, req.run, launch)
-            if need:
+            if need and not waited:
                 process.wait_gpu(req.gpu, need)
+        mps_w = int(getattr(req, "mps_workers", 1) or 1)
+        mps_tag = f" mps{mps_w}" if mps_w > 1 else ""
         print(
             f"[launch {time.strftime('%T')}] TRAIN {req.run} NE{plan.values['NE']} MI{plan.values['MI']} "
-            f"mb{plan.values['MB']} GPU{req.gpu}",
+            f"mb{plan.values['MB']} GPU{req.gpu}{mps_tag}",
             flush=True,
         )
         rc = process.start(launch, root, req.dry_run)
@@ -141,6 +148,31 @@ def _dry_trained(run: str, done: Path) -> int:
     return 0
 
 
+def _find_memory_failure(ref: Path, run: str, log: Path) -> tuple[str, str] | None:
+    """Search rank-0 and MPS worker logs for MEMORY_FAILURE; returns (rank0_head_for_ckpt, matched_line) or None."""
+    text = log.read_text(errors="replace") if log.is_file() else ""
+    m = MEMORY_FAILURE.search(text)
+    if m:
+        return text[: m.start()], text[m.start() :].split("\n", 1)[0]
+    for wlog in sorted(ref.glob(f"{run}_train_rank*.log")):
+        if "_seg" in wlog.stem:
+            continue
+        wtext = wlog.read_text(errors="replace")
+        wm = MEMORY_FAILURE.search(wtext)
+        if wm:
+            return text, wm.group(0) + wtext[wm.end() :].split("\n", 1)[0]
+    return None
+
+
+def _archive_segment_logs(ref: Path, run: str, log: Path, seg_idx: int) -> None:
+    """Rename rank-0 and active worker logs to *_seg<seg_idx>.log so resumed launches never overwrite them."""
+    if log.is_file():
+        log.rename(log.with_name(f"{log.stem}_seg{seg_idx}.log"))
+    for wlog in sorted(ref.glob(f"{run}_train_rank*.log")):
+        if "_seg" not in wlog.stem and wlog.is_file():
+            wlog.rename(wlog.with_name(f"{wlog.stem}_seg{seg_idx}.log"))
+
+
 def _auto_resume(plan: Plan, ref: Path, ck: Path) -> None:
     req, root, tree, v = plan.req, plan.req.root, plan.req.run_tree, plan.values
     env = plan.env
@@ -151,13 +183,11 @@ def _auto_resume(plan: Plan, ref: Path, ck: Path) -> None:
     log = ref / f"{req.run}_train.log"
     ckdir = records.run_dir(req.run, tree) / "checkpoints"
     while not ck.is_file() and fails < max_fail and planned < max_planned:
-        text = log.read_text(errors="replace") if log.is_file() else ""
-        m = MEMORY_FAILURE.search(text)
-        if not m:
+        hit = _find_memory_failure(ref, req.run, log)
+        if not hit:
             print(f"[launch] {req.run} failed without a GPU memory signature — no automatic resume ({log})", flush=True)
             return
-        head = text[: m.start()]
-        line = text[m.start() :].split("\n", 1)[0]
+        head, line = hit
         saved = records.ckpt_saved(head)
         good_step = saved[-1][1] * roll if saved else 0
         cands = sorted(
@@ -188,7 +218,7 @@ def _auto_resume(plan: Plan, ref: Path, ck: Path) -> None:
                 f"[launch] GPU memory failure -> automatic resume {fails}/{max_fail}: iter {res_iter} -> {res_run}",
                 flush=True,
             )
-        log.rename(log.with_name(f"{log.stem}_seg{fails}.log"))
+        _archive_segment_logs(ref, req.run, log, fails)
         marker = records.coll_preset_marker(tree, req.run)
         res_dir = records.run_dir(res_run, tree)
         res_dir.mkdir(parents=True, exist_ok=True)
@@ -213,14 +243,16 @@ def _train_uni(plan: Plan, ref: Path) -> int:
     log = ref / f"{req.run}_train.log"
     if not sentinel.is_file():
         ran = True
-        print(
-            f"[launch {time.strftime('%T')}] TRAIN {req.run} SIDE={req.side} NE{plan.values['NE']} "
-            f"MI{plan.values['MI']} GPU{req.gpu}",
-            flush=True,
-        )
         launch = process.resolve_call(plan, modes.train_call(plan), ref)
         if not req.dry_run:
             records.write_switches_record(tree, req.run, launch)
+        mps_w = int(getattr(req, "mps_workers", 1) or 1)
+        mps_tag = f" mps{mps_w}" if mps_w > 1 else ""
+        print(
+            f"[launch {time.strftime('%T')}] TRAIN {req.run} SIDE={req.side} NE{plan.values['NE']} "
+            f"MI{plan.values['MI']} GPU{req.gpu}{mps_tag}",
+            flush=True,
+        )
         rc = process.start(launch, root, req.dry_run)
         if req.dry_run:
             return process.dry_done(rc, f"TRAIN {req.run}", req.preflight)

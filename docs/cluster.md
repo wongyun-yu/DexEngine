@@ -55,6 +55,14 @@ python -m dexengine.cluster run --jobs jobs.jsonl --gpus 0,1,2,3 --log-dir logs/
 - **Resume.** A rerun skips every job whose `.rc` already holds `0`.
 - **Stopping.** SIGTERM or SIGINT stops the running jobs, signalling each job's whole session.
 - **Exit code.** 0 when every job exited 0, else 1.
+- **Bundles per GPU (`--gpu-mode`, `--slots-per-gpu`).** They apply to every job that asks for one GPU.
+  - `--gpu-mode throughput` (default) with `--slots-per-gpu auto` (default): a GPU runs two bundles when 90 % of its
+    total memory holds two times 20,500 MiB and 85 % of the host memory per GPU holds two times 28 GiB, otherwise
+    one. Two bundles share one CUDA MPS daemon that the runner starts for the GPU, start `--slot-stagger-s` seconds
+    apart (default 45), and each has its own JIT cache and `TMPDIR`. `--slots-per-gpu N` states the count.
+  - `--gpu-mode single`: one bundle per GPU.
+  - The number of worker processes of each training (`W`, `--mps-workers`) is chosen by the training launch from
+    the GPU memory free for it, not by the runner: [`docs/pipeline.md`](pipeline.md), stage 3, *Workers*.
 
 ## Slurm: `slurm`
 

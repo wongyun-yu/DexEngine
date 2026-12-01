@@ -4,11 +4,12 @@ render.clip_session.render_clip) use the same path.
 
   EpisodeWriter(out, n, videos, fps, depth_file): one thread + a bounded queue (QUEUE_FRAMES frames; RGB is never
     held for the whole episode). add(cap) = put one frame into the queue (main thread; waits when full). Thread =
-    append_data to the imageio writers (args MP4_ARGS) and fill the depth uint16 conversion
-    (render.cameras.depth_to_png16) into an [n, H, W] array allocated at the first frame.
+    append_data to the imageio writers (args MP4_ARGS) and stream each uint16 depth frame
+    (render.cameras.depth_to_png16) directly into ``nice -n 10 zstd -12 --stream-size=<raw>`` (opened on the first
+    frame, producing the exact same .npy.zst bytes as write()).
   Frame guard: the constructor and add() call looks.look_guard.require (no frame without the canonical look).
-  seal(): end mark -> the thread closes the mp4s and compresses the depth (write, round trip checked) in the
-    background.
+  seal(): end mark -> the thread closes the mp4s, closes the zstd stream, and verifies frame integrity via ``zstd -t``
+    (xxHash content checksum + exact --stream-size length check) in the background.
   wait(): join the thread and return its result (depth info, seconds). A failed thread, or one not done within
     STALL_S, gives SystemExit (never passes silently). A frame count != n fails too.
 Overlap (depth 1; owner render.episode.render_episode): after its own frame loop an episode finishes the previous one
@@ -59,6 +60,7 @@ QUEUE_FRAMES = 4  # cap of queued frames (1280x720 x2 + 1920x1920 RGB ≈ 16.6 M
 # cap of a queue put or finish wait; beyond it the write counts as stalled (measured ≈ 8 s/episode)
 STALL_S = 600.0
 _END = object()
+_ABORT = object()
 
 
 def check_device(dev) -> None:
@@ -88,7 +90,7 @@ class EpisodeWriter:
             "zstd": 0.0,
         }  # thread-side seconds (main reads after wait only)
         self.wait_frames, self.wait_end, self.qmax, self.added = 0.0, 0.0, 0, 0
-        self.nice, self._depth, self._ended = None, None, False
+        self.nice, self._zs, self._ended, self.aborted = None, None, False, False
         self.th = threading.Thread(target=self._run, name=f"collect_writer:{self.out.name}", daemon=True)
         self.th.start()
 
@@ -105,6 +107,11 @@ class EpisodeWriter:
         self._raise_if_failed()
         self._put(_END)
 
+    def abort(self) -> None:
+        """Stop early (e.g. brightness-gate early abort), closing partial mp4s and skipping zstd compression."""
+        self._raise_if_failed()
+        self._put(_ABORT)
+
     def wait(self) -> dict:
         c = time.perf_counter()
         self.th.join(STALL_S)
@@ -116,6 +123,7 @@ class EpisodeWriter:
         return {
             "depth": self.depth_info,
             "frames": self.frames,
+            "aborted": self.aborted,
             "work": {k: round(v, 2) for k, v in self.work.items()},
             "busy_s": round(busy, 2),
             "wait_frames_s": round(self.wait_frames, 2),
@@ -147,21 +155,32 @@ class EpisodeWriter:
         try:
             self.nice = os.getpriority(os.PRIO_PROCESS, 0)
             self._stream(wr)
+            if self.aborted:
+                if self._zs is not None:
+                    self._zs.abort()
+                    self._zs = None
+                self.depth_info = {"frames": 0, "bytes": 0, "raw_bytes": 0}
+                return
             c = time.perf_counter()
-            self.depth_info = write(self.out / self.depth_file, self._depth)
-            self.work["zstd"] = time.perf_counter() - c
-            self._depth = None
+            if self._zs is None:
+                raise RuntimeError(f"depth stream never started ({self.frames}/{self.n} frames)")
+            self.depth_info = self._zs.finish()
+            self._zs = None
+            self.work["zstd"] += time.perf_counter() - c
         except BaseException as e:  # noqa: BLE001 — the main thread re-raises it as SystemExit in wait/add
             self.err = e
+            if self._zs is not None:
+                with contextlib.suppress(Exception):
+                    self._zs.abort()
+                self._zs = None
             for w in wr.values():  # clean up the failed writes; the original exception is reported
                 with contextlib.suppress(Exception):
                     w.close()
             while not self._ended:  # drain to the end mark so the main thread does not block on the queue
-                self._ended = self.q.get() is _END
+                self._ended = self.q.get() in (_END, _ABORT)
 
     def _stream(self, wr: dict) -> None:
-        """Take frames, stream them into the mp4s and fill the depth -> close the mp4s after the end mark. A frame count
-        != n dies."""
+        """Take frames, stream them into the mp4s and zstd depth pipe -> close mp4s after end mark."""
         import imageio
         import numpy as np
 
@@ -170,27 +189,43 @@ class EpisodeWriter:
         clk = time.perf_counter
         self.out.mkdir(parents=True, exist_ok=True)
         wr.update({v: imageio.get_writer(str(self.out / f"{v}.mp4"), fps=self.fps, **MP4_ARGS) for v in self.videos})
+        frame_shape: tuple[int, ...] | None = None
         while True:
             item = self.q.get()
             if item is _END:
                 self._ended = True
+                break
+            if item is _ABORT:
+                self._ended = True
+                self.aborted = True
                 break
             c = clk()
             for v in self.videos:
                 wr[v].append_data(item[v])
             c2 = clk()
             self.work["mp4"] += c2 - c
-            d = CC.depth_to_png16(item["depth_m"])
-            if self._depth is None:
-                self._depth = np.empty((self.n, *d.shape), np.uint16)
-            self._depth[self.frames] = d  # beyond n: IndexError · another shape: ValueError -> failure
+            d = np.ascontiguousarray(CC.depth_to_png16(item["depth_m"]), dtype=np.uint16)
+            if self.frames >= self.n:
+                raise IndexError(f"frame {self.frames} >= plan {self.n}")
+            if frame_shape is None:
+                frame_shape = d.shape
+                self._zs = _open_zstd_stream(self.out / self.depth_file, (self.n, *frame_shape))
+            elif d.shape != frame_shape:
+                raise ValueError(f"depth frame shape {d.shape} != expected {frame_shape}")
+            c3 = clk()
+            self.work["depth"] += c3 - c2
+            assert self._zs is not None
+            self._zs.write_frame(d)
+            self.work["zstd"] += clk() - c3
             self.frames += 1
-            self.work["depth"] += clk() - c2
         c = clk()
         for v in self.videos:
             wr.pop(v).close()
+        if self.aborted:
+            for v in self.videos:
+                (self.out / f"{v}.mp4").unlink(missing_ok=True)
         self.work["close"] = clk() - c
-        if self.frames != self.n:
+        if not self.aborted and self.frames != self.n:
             raise RuntimeError(f"frames {self.frames} != plan {self.n}")
 
 
@@ -262,6 +297,96 @@ def _npy_bytes(arr) -> bytes:
     return b.getvalue()
 
 
+def _npy_header(shape: tuple[int, ...], dtype) -> bytes:
+    """Exact .npy v1.0 header bytes matching np.save(..., allow_pickle=False) for streaming compression."""
+    import numpy as np
+    from numpy.lib import format as npy_fmt
+
+    b = io.BytesIO()
+    npy_fmt.write_array_header_1_0(b, {"descr": np.dtype(dtype).str, "fortran_order": False, "shape": shape})
+    return b.getvalue()
+
+
+class _StreamZstd:
+    """Stream uint16 depth frames directly into ``nice -n 10 zstd -12 --stream-size=<raw>`` while rendering.
+    finish() verifies the output via ``zstd -t`` (xxHash content checksum + exact --stream-size byte count),
+    replacing an in-memory round-trip decompress."""
+
+    path: Path
+    frames: int
+    raw_bytes: int
+    tmp: Path
+    proc: subprocess.Popen
+
+    def write_frame(self, frame_u16) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(memoryview(frame_u16).cast("B"))
+
+    def finish(self) -> dict:
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+        rc = self.proc.wait()
+        if rc != 0:
+            self.tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"[COLLECT_DEPTH] zstd stream failed rc={rc}: {self.path}")
+        chk = subprocess.run([_zstd_bin(), "-q", "-t", str(self.tmp)], capture_output=True)
+        if chk.returncode != 0:
+            self.tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"[COLLECT_DEPTH] zstd integrity check failed: {self.path}")
+        os.replace(self.tmp, self.path)
+        return {"bytes": self.path.stat().st_size, "raw_bytes": self.raw_bytes, "frames": self.frames}
+
+    def abort(self) -> None:
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            with contextlib.suppress(OSError):
+                self.proc.stdin.close()
+        if self.proc.poll() is None:
+            with contextlib.suppress(OSError):
+                self.proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.proc.wait(timeout=5)
+            if self.proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    self.proc.kill()
+                self.proc.wait()
+        self.tmp.unlink(missing_ok=True)
+
+
+def _open_zstd_stream(path: Path, shape: tuple[int, ...], level: int = ZSTD_LEVEL) -> _StreamZstd:
+    """Open a streaming ``nice -n 10 zstd`` process and write the exact .npy header."""
+    import numpy as np
+
+    p = Path(path)
+    if not str(p).endswith(EXT):
+        raise ValueError(f"[COLLECT_DEPTH] a depth file must end with {EXT}: {p}")
+    if len(shape) != 3:
+        raise ValueError(f"[COLLECT_DEPTH] depth must be uint16 [N, H, W]: {shape}")
+    hdr = _npy_header(shape, np.uint16)
+    raw_bytes = len(hdr) + int(shape[0]) * int(shape[1]) * int(shape[2]) * 2
+    tmp = p.with_name(f".{p.name}.tmp{os.getpid()}")
+    proc = subprocess.Popen(
+        [
+            _nice_bin(),
+            "-n",
+            str(ZSTD_NICE),
+            _zstd_bin(),
+            "-q",
+            "-f",
+            f"-{level}",
+            f"-T{zstd_threads()}",
+            f"--stream-size={raw_bytes}",
+            "-o",
+            str(tmp),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write(hdr)
+    zs = _StreamZstd()
+    zs.path, zs.frames, zs.raw_bytes, zs.tmp, zs.proc = p, int(shape[0]), raw_bytes, tmp, proc
+    return zs
+
+
 def _decompress(p: Path) -> bytes:
     try:
         import zstandard
@@ -275,7 +400,7 @@ def _decompress(p: Path) -> bytes:
 
 
 def write(path: Path, depth_mm, level: int = ZSTD_LEVEL) -> dict:
-    """uint16 [N, H, W] -> path (*.npy.zst). Returns {bytes, raw_bytes, frames} after the round trip check."""
+    """uint16 [N, H, W] -> path (*.npy.zst). Returns {bytes, raw_bytes, frames} after ``zstd -t`` checksum check."""
     import numpy as np
 
     path = Path(path)
@@ -303,9 +428,11 @@ def write(path: Path, depth_mm, level: int = ZSTD_LEVEL) -> dict:
         input=raw,
         check=True,
     )
-    if _decompress(tmp) != raw:
-        tmp.unlink()
-        raise RuntimeError(f"[COLLECT_DEPTH] round trip mismatch: {path}")
+    # Verify compressed frame integrity via zstd's xxHash content checksum without piping 212 MB back to Python.
+    chk = subprocess.run([_zstd_bin(), "-q", "-t", str(tmp)], capture_output=True)
+    if chk.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"[COLLECT_DEPTH] zstd integrity check failed: {path}")
     os.replace(tmp, path)
     return {"bytes": path.stat().st_size, "raw_bytes": len(raw), "frames": int(a.shape[0])}
 

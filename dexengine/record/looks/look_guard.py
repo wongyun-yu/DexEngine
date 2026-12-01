@@ -1,9 +1,11 @@
 """Frame guard: no rendered frame or image leaves a process unless the canonical look was applied to its stage.
 
-The one look function (looks.look_d.apply) calls mark(stage) as its last step; nothing else sets the token (a repository
-test checks the call sites). Every frame producer calls require(where) where Kit hands it a frame or where it opens a
-file for frames: the record rig's camera read (render.rig.Rig.rgb), the episode writer (render.writer), the random
-looks' reference stills (looks.augvis.render) and the pose still (rl.render.pose_check). A violation dies with MARK.
+The one look function (looks.look_d.apply, called only by the scene build rl.env_setup.scene_look before physics
+starts) calls mark(stage) as its last step for the full look; nothing else sets the token (a repository test checks the
+call sites); the train-lite look of a training or judge process sets none. Every frame producer calls require(where)
+where Kit hands it a frame or where it opens a file for frames: the record rig's camera read (render.rig.Rig.rgb), the
+episode writer (render.writer), the random looks' reference stills (looks.augvis.render) and the pose still
+(rl.render.pose_check). A violation dies with MARK.
 
 The token belongs to one USD stage of this process: clear() drops it when a Kit-reuse worker opens the next clip's
 stage (session.persist_kit), and require compares the token's stage with the current one whenever omni.usd is loaded.
@@ -53,8 +55,8 @@ def require(where: str) -> None:
     """Die unless the canonical look was applied to the current stage in this process."""
     if not _TOKEN:
         raise SystemExit(
-            f"{MARK} {where}: frame written without the canonical look — the look is applied only by "
-            f"dexengine.record.looks.look_d.apply; robot videos come only from {OWNER}"
+            f"{MARK} {where}: frame written without the canonical look — the full look is applied only by the "
+            f"scene build (dexengine.record.looks.look_d.apply); robot videos come only from {OWNER}"
         )
     if _TOKEN["pid"] != os.getpid():
         raise SystemExit(f"{MARK} {where}: look token of process {_TOKEN['pid']} read in {os.getpid()}")

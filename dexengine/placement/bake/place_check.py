@@ -123,13 +123,24 @@ def read_reselect(path) -> dict:
 
 def add_reselect(path, clip_name: str, lines: list, margin_mm: float) -> None:
     """Append one row to the re-selection record (header first when new) — a clip already in it dies."""
+    import fcntl  # noqa: PLC0415
+
     p = Path(path)
-    if p.is_file() and clip_name in read_reselect(p):
-        raise PR.PlaceRuleError(f"{p}: {clip_name} is already in the re-selection record")
+    p.parent.mkdir(parents=True, exist_ok=True)
     short = max(bake_check_short_mm(x) for x in lines)
     row = "\t".join((clip_name, f"{short:.2f}", f"{margin_mm:.2f}", bake_check_verdict(lines[-1])))
-    with open(p, "a", encoding="utf-8") as fh:
-        fh.write(("" if p.stat().st_size else "\t".join(RESELECT_COLS) + "\n") + row + "\n")
+    with open(p, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fh.seek(0, 2)
+            size = fh.tell()
+            if size > 0 and clip_name in read_reselect(p):
+                raise PR.PlaceRuleError(f"{p}: {clip_name} is already in the re-selection record")
+            fh.seek(0, 2)
+            fh.write(("" if size else "\t".join(RESELECT_COLS) + "\n") + row + "\n")
+            fh.flush()
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def _record_lines(path) -> dict:

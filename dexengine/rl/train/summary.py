@@ -2,12 +2,13 @@
 
 import os
 
+from dexengine.rl.train.async_ckpt import wait_pending_checkpoint
 from dexengine.rl.train.post_hook import _Exp1EarlyStop
 
 
 def run_and_report(*, _dist_rank, _fast_diag_flush, diag, exp_dir, frozen_eval_snapshot, runner, wrapped, args_cli):
     """Run training, then print the summary, write the held-out manifest and close W&B and the env."""
-    # Run training (Exp-1: catch early-stop so we still write the final summary)
+    # Run training (Exp-1: catch early-stop so we still write the final summary; always flush async checkpoints).
     try:
         runner.run()
     except _Exp1EarlyStop:
@@ -22,6 +23,8 @@ def run_and_report(*, _dist_rank, _fast_diag_flush, diag, exp_dir, frozen_eval_s
                 "  [EXP1] training stopped early on return collapse — "
                 "best_return_agent.pt holds the best pre-collapse weights."
             )
+    finally:
+        wait_pending_checkpoint(runner.agent, shutdown=True)
 
     # Final summary (dexengine.rl.launch.training parses "  Training Complete" and "  Checkpoints:")
     _fast_diag_flush()  # collect the step diagnostics left after the last eval
@@ -60,3 +63,6 @@ def run_and_report(*, _dist_rank, _fast_diag_flush, diag, exp_dir, frozen_eval_s
         wandb.finish()
 
     wrapped.close()
+    from dexengine.rl.train.dist_mps import destroy_if_initialized  # noqa: PLC0415
+
+    destroy_if_initialized()

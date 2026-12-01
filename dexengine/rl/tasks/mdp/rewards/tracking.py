@@ -53,29 +53,22 @@ class RewardEefPos(_BimanualRewardBase):
         ref_body = self._traj_mgr.get_reference_body_pos(env.episode_length_buf)
         origins = env.scene.env_origins
 
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
+        def _side_pos(s: str) -> torch.Tensor:
+            hand = env.scene[f"{s}_hand"]
+            pid = self._rh_palm_body_id if s == "right" else self._lh_palm_body_id
+            is_l7 = self._rh_is_link7 if s == "right" else self._lh_is_link7
+            toff = self._rh_wrist_t_offset if s == "right" else self._lh_wrist_t_offset
+            cur, _ = self._virtual_wrist_pose(hand, pid, is_l7, origins, t_offset=toff, env=env, side=s)
+            dist = torch.norm(ref_body[f"{s}_body_pos"][:, _PALM_IDX, :] - cur, dim=-1)
+            if hinge_threshold_m > 0.0:
+                dist = torch.clamp(dist - hinge_threshold_m, min=0.0)
+            return torch.exp(-k * dist)
 
-        # Right hand (frame-consistent: link7 -> virtual wrist for the full robot)
-        rh_cur, _ = self._virtual_wrist_pose(
-            rh, self._rh_palm_body_id, self._rh_is_link7, origins, t_offset=self._rh_wrist_t_offset
-        )
-        rh_ref = ref_body["right_body_pos"][:, _PALM_IDX, :]
-        rh_dist = torch.norm(rh_ref - rh_cur, dim=-1)
-
-        # Left hand
-        lh_cur, _ = self._virtual_wrist_pose(
-            lh, self._lh_palm_body_id, self._lh_is_link7, origins, t_offset=self._lh_wrist_t_offset
-        )
-        lh_ref = ref_body["left_body_pos"][:, _PALM_IDX, :]
-        lh_dist = torch.norm(lh_ref - lh_cur, dim=-1)
-
-        if hinge_threshold_m > 0.0:
-            rh_excess = torch.clamp(rh_dist - hinge_threshold_m, min=0.0)
-            lh_excess = torch.clamp(lh_dist - hinge_threshold_m, min=0.0)
-            return self._combine(torch.exp(-k * rh_excess), torch.exp(-k * lh_excess))
-
-        return self._combine(torch.exp(-k * rh_dist), torch.exp(-k * lh_dist))
+        if self._side == "right":
+            return _side_pos("right")
+        if self._side == "left":
+            return _side_pos("left")
+        return 0.5 * (_side_pos("right") + _side_pos("left"))
 
 
 # ---------------------------------------------------------------------------
@@ -120,44 +113,51 @@ class RewardEefRot(_BimanualRewardBase):
             origins = env.scene.env_origins
             ref_body = self._traj_mgr.get_reference_body_pos(env.episode_length_buf)
 
-            def _geodesic(asset, palm_id, is_link7, ref_key, r_offset):
+            def _geodesic(asset, palm_id, is_link7, ref_key, r_offset, s_name):
                 if not is_link7 or ref_key not in ref_body:
                     return torch.ones(N, device=env.device)
-                _, cur_q = self._virtual_wrist_pose(asset, palm_id, True, origins, r_offset=r_offset)
+                _, cur_q = self._virtual_wrist_pose(
+                    asset, palm_id, True, origins, r_offset=r_offset, env=env, side=s_name
+                )
                 ref_q = ref_body[ref_key][:, _PALM_IDX, :]
-                qe = quat_mul(quat_conjugate(ref_q), cur_q)
-                ang = 2.0 * torch.acos(torch.clamp(torch.abs(qe[:, 0]), max=1.0))
+                ang = 2.0 * torch.acos(torch.clamp(torch.abs((ref_q * cur_q).sum(dim=-1)), max=1.0))
                 if hinge_threshold_rad > 0.0:
                     ang = torch.clamp(ang - hinge_threshold_rad, min=0.0)
                 return torch.exp(-k * ang)
 
+            if self._side == "right":
+                return _geodesic(
+                    rh, self._rh_palm_body_id, self._rh_is_link7, "right_body_quat", self._rh_wrist_r_offset, "right"
+                )
+            if self._side == "left":
+                return _geodesic(
+                    lh, self._lh_palm_body_id, self._lh_is_link7, "left_body_quat", self._lh_wrist_r_offset, "left"
+                )
             rh_reward = _geodesic(
-                rh, self._rh_palm_body_id, self._rh_is_link7, "right_body_quat", self._rh_wrist_r_offset
+                rh, self._rh_palm_body_id, self._rh_is_link7, "right_body_quat", self._rh_wrist_r_offset, "right"
             )
             lh_reward = _geodesic(
-                lh, self._lh_palm_body_id, self._lh_is_link7, "left_body_quat", self._lh_wrist_r_offset
+                lh, self._lh_palm_body_id, self._lh_is_link7, "left_body_quat", self._lh_wrist_r_offset, "left"
             )
-            return self._combine(rh_reward, lh_reward)
+            return 0.5 * (rh_reward + lh_reward)
 
         # Floating-hand path: original virtual-wrist-joint angle error.
         ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        if self._rh_wrist_rot_ids is not None:
-            rh_ref_rot = ref_state["right_hand_qpos"][:, self._rh_wrist_rot_ids]
-            rh_cur_rot = rh.data.joint_pos[:, self._rh_wrist_rot_ids]
-            rh_err = torch.sum(torch.abs(rh_ref_rot - rh_cur_rot), dim=-1)
-            rh_reward = torch.exp(-k * rh_err)
-        else:
-            rh_reward = torch.ones(N, device=env.device)
 
-        if self._lh_wrist_rot_ids is not None:
-            lh_ref_rot = ref_state["left_hand_qpos"][:, self._lh_wrist_rot_ids]
-            lh_cur_rot = lh.data.joint_pos[:, self._lh_wrist_rot_ids]
-            lh_err = torch.sum(torch.abs(lh_ref_rot - lh_cur_rot), dim=-1)
-            lh_reward = torch.exp(-k * lh_err)
-        else:
-            lh_reward = torch.ones(N, device=env.device)
+        def _joint_rot(asset, ids, ref_key):
+            if ids is None:
+                return torch.ones(N, device=env.device)
+            err = torch.sum(torch.abs(ref_state[ref_key][:, ids] - asset.data.joint_pos[:, ids]), dim=-1)
+            return torch.exp(-k * err)
 
-        return self._combine(rh_reward, lh_reward)
+        if self._side == "right":
+            return _joint_rot(rh, self._rh_wrist_rot_ids, "right_hand_qpos")
+        if self._side == "left":
+            return _joint_rot(lh, self._lh_wrist_rot_ids, "left_hand_qpos")
+        return 0.5 * (
+            _joint_rot(rh, self._rh_wrist_rot_ids, "right_hand_qpos")
+            + _joint_rot(lh, self._lh_wrist_rot_ids, "left_hand_qpos")
+        )
 
 
 # ---------------------------------------------------------------------------

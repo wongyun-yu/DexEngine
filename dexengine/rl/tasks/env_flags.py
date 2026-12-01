@@ -35,3 +35,9 @@ def get(name: str, default=_UNSET, environ=None) -> str | None:
         )
     environ = os.environ if environ is None else environ
     return environ.get(name, "" if default is _UNSET else default)
+
+
+def distributed_world_size(environ=None) -> int:
+    """Process count (1 when single-process, else WORLD_SIZE) for static-clip sharding guards."""
+    env = os.environ if environ is None else environ
+    return int(env.get("WORLD_SIZE", "1") or 1)

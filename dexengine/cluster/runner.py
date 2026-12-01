@@ -5,12 +5,18 @@ runs in its own session (so a stop reaches its whole process tree). A job's prep
 (CUDA_VISIBLE_DEVICES empty) while other jobs hold the GPUs; at most one prepared or preparing job waits per GPU, and
 prepared jobs take the GPUs in list order. Output (prep and command) goes to `<log_dir>/<name>.log` and the exit
 code to `<log_dir>/<name>.rc`. A job whose `.rc` file already says 0 is skipped, so a rerun resumes.
+
+When ``slots_per_gpu`` is ``"auto"`` or an integer ``> 1``, single-GPU jobs can share a physical GPU (up to ``slots``
+concurrent bundles per GPU, sized from detected VRAM and host RAM via ``dexengine.rl.launch.mps.detect_gpu_concurrency``
+— e.g. 1 on 24–32 GiB GPUs, 2 on 48 GiB GPUs, 2–3 on 80–141 GiB GPUs) under a shared per-GPU CUDA MPS
+daemon with isolated JIT caches, ``DEXENGINE_GPU_SLOTS=<slots>`` and ``slot_stagger_s`` launch spacing.
 """
 
 from __future__ import annotations
 
 import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -18,9 +24,84 @@ from pathlib import Path
 
 from dexengine.cluster.jobs import Job, check_unique
 
+#: Default stagger [s] between launching concurrent bundle slots on the same physical GPU.
+SLOT_STAGGER_S = 45.0
 
-def _start(job: Job, gpus: list[str], log_dir: Path, argv: tuple[str, ...] | None = None):
-    env = {**os.environ, **job.env, "CUDA_VISIBLE_DEVICES": ",".join(gpus)}
+
+def _resolve_slots(gpus: list[str], slots_per_gpu: int | str, gpu_mode: str = "throughput") -> dict[str, int]:
+    """Resolve concurrent single-GPU slots per physical GPU id from an explicit int or ``"auto"`` + ``gpu_mode``."""
+    from dexengine.rl.launch import mps as MPS  # noqa: PLC0415
+
+    mode = str(gpu_mode).strip().lower()
+    if mode not in MPS.GPU_MODES:
+        raise ValueError(f"gpu_mode must be one of {MPS.GPU_MODES}, got {gpu_mode!r}")
+    if isinstance(slots_per_gpu, int) and not isinstance(slots_per_gpu, bool):
+        if slots_per_gpu < 1:
+            raise ValueError(f"slots_per_gpu must be >= 1 or 'auto', got {slots_per_gpu!r}")
+        if mode == "single" and slots_per_gpu > 1:
+            raise ValueError(f"gpu_mode='single' conflicts with slots_per_gpu={slots_per_gpu}")
+        return dict.fromkeys(gpus, slots_per_gpu)
+    raw = str(slots_per_gpu).strip().lower()
+    if raw.isdigit() and int(raw) >= 1:
+        n = int(raw)
+        if mode == "single" and n > 1:
+            raise ValueError(f"gpu_mode='single' conflicts with slots_per_gpu={n}")
+        return dict.fromkeys(gpus, n)
+    if raw != "auto":
+        raise ValueError(f"slots_per_gpu must be >= 1 or 'auto', got {slots_per_gpu!r}")
+    from dexengine.core import capacity as C  # noqa: PLC0415
+
+    per_gpu_ram = None
+    per_gpu_cpus = None
+    if gpus:
+        with contextlib.suppress(Exception):
+            per_gpu_ram = (C.mem_limit()[0] / 2**30) / len(gpus)
+        with contextlib.suppress(Exception):
+            per_gpu_cpus = max(1, int(C.cpu_limit()[0]) // len(gpus))
+    out = {}
+    for g in gpus:
+        plan = MPS.detect_gpu_concurrency(g, mode=mode, host_ram_gib=per_gpu_ram, usable_cpus=per_gpu_cpus)
+        out[g] = plan.slots if plan else 1
+        if plan:
+            print(
+                f"[cluster] GPU{g} auto concurrency (mode={plan.mode}): {plan.slots} bundle(s)/GPU x W={plan.workers} "
+                f"(VRAM {plan.free_mib}/{plan.total_mib} MiB, {plan.per_slot_mib} MiB/slot)",
+                flush=True,
+            )
+    return out
+
+
+def _start_gpu_mps(gpus: list[str], slot_counts: dict[str, int]) -> dict[str, tuple[str, str, bool]]:
+    """Start one shared CUDA MPS daemon per GPU that runs >= 2 concurrent slots (reuses existing pipe if set)."""
+    from dexengine.rl.launch import mps as MPS  # noqa: PLC0415
+
+    daemons: dict[str, tuple[str, str, bool]] = {}
+    for g in gpus:
+        if slot_counts.get(g, 1) < 2:
+            continue
+        if not os.environ.get("CUDA_MPS_PIPE_DIRECTORY") and not shutil.which("nvidia-cuda-mps-control"):
+            slot_counts[g] = 1
+            print(f"[cluster] GPU{g} nvidia-cuda-mps-control missing -> falling back to 1 slot/GPU", flush=True)
+            continue
+        daemons[g] = MPS._start_private_mps(g)
+    return daemons
+
+
+def _stop_gpu_mps(daemons: dict[str, tuple[str, str, bool]]) -> None:
+    from dexengine.rl.launch import mps as MPS  # noqa: PLC0415
+
+    for pipe, log_d, owned in daemons.values():
+        MPS._stop_private_mps(pipe, log_d, owned)
+
+
+def _start(
+    job: Job,
+    gpus: list[str],
+    log_dir: Path,
+    argv: tuple[str, ...] | None = None,
+    extra_env: dict[str, str] | None = None,
+):
+    env = {**os.environ, **job.env, **(extra_env or {}), "CUDA_VISIBLE_DEVICES": ",".join(gpus)}
     log = open(log_dir / f"{job.name}.log", "ab")  # noqa: SIM115 — closed when the process ends (run_local)
     proc = subprocess.Popen(
         list(argv or job.cmd),
@@ -38,7 +119,123 @@ def _done(log_dir: Path, name: str) -> bool:
     return f.is_file() and f.read_text().strip() == "0"
 
 
-def run_local(jobs: list[Job], gpus: list[str], log_dir: str | os.PathLike, poll_s: float = 2.0) -> dict[str, int]:
+def _slot_env(
+    gpu: str,
+    slot_idx: int,
+    slots: int,
+    log_dir: Path,
+    daemon: tuple[str, str, bool] | None,
+    *,
+    gpu_mode: str = "throughput",
+) -> dict[str, str]:
+    """Per-slot isolation env for concurrent jobs sharing one physical GPU (and explicit single-mode marker)."""
+    if slots <= 1:
+        return {"DEXENGINE_GPU_MODE": "single", "DEXENGINE_GPU_SLOTS": "1"} if gpu_mode == "single" else {}
+    sdir = log_dir / "_slots" / f"gpu{gpu}_s{slot_idx}"
+    (sdir / "tmp").mkdir(parents=True, exist_ok=True)
+    (sdir / "jit").mkdir(parents=True, exist_ok=True)
+    env = {
+        "DEXENGINE_GPU_MODE": gpu_mode,
+        "DEXENGINE_GPU_SLOTS": str(slots),
+        "BI_NEED_MIB": "0",
+        "TMPDIR": str(sdir / "tmp"),
+        "DEXENGINE_JIT_CACHE_DIR": str(sdir / "jit"),
+        "TORCHINDUCTOR_COMPILE_THREADS": "1",
+    }
+    if daemon:
+        env["CUDA_MPS_PIPE_DIRECTORY"], env["CUDA_MPS_LOG_DIRECTORY"] = daemon[0], daemon[1]
+        if daemon[2]:
+            # the daemon this runner started is pinned to `gpu` and shows it as device 0; the job keeps the physical
+            # id in CUDA_VISIBLE_DEVICES (VRAM queries, GPU bind) and its launcher remaps its MPS clients
+            from dexengine.rl.launch import mps as MPS  # noqa: PLC0415
+
+            env[MPS.PINNED_GPU_ENV] = gpu
+    return env
+
+
+def _pick_gpu_tokens(
+    job: Job,
+    free_tokens: list[tuple[str, int]],
+    slot_counts: dict[str, int],
+    last_start: dict[str, float],
+    stagger: float,
+) -> list[tuple[str, int]] | None:
+    """Allocate GPU slot tokens for `job` (respecting per-GPU stagger for multi-slot GPUs and full GPUs for gpus>1)."""
+    if job.gpus == 0:
+        return []
+    now = time.monotonic()
+    if job.gpus == 1:
+        for tok in free_tokens:
+            g = tok[0]
+            if slot_counts.get(g, 1) > 1 and (now - last_start.get(g, -1e9)) < stagger:
+                continue
+            return [tok]
+        return None
+    full_gpus = [
+        g
+        for g in dict.fromkeys(t[0] for t in free_tokens)
+        if sum(1 for t in free_tokens if t[0] == g) == slot_counts.get(g, 1)
+    ]
+    if len(full_gpus) < job.gpus:
+        return None
+    chosen = set(full_gpus[: job.gpus])
+    return [t for t in free_tokens if t[0] in chosen]
+
+
+def _launch_ready(
+    ready, free, slot_counts, last_start, slot_stagger_s, log, daemons, running, gpu_mode="throughput"
+) -> None:
+    while ready and (mine := _pick_gpu_tokens(ready[0], free, slot_counts, last_start, slot_stagger_s)) is not None:
+        job = ready.pop(0)
+        for tok in mine:
+            free.remove(tok)
+        my_gpus = list(dict.fromkeys(g for g, _ in mine))
+        extra = (
+            _slot_env(
+                my_gpus[0], mine[0][1], slot_counts[my_gpus[0]], log, daemons.get(my_gpus[0]), gpu_mode=gpu_mode
+            )
+            if len(my_gpus) == 1
+            else {}
+        )
+        for g in my_gpus:
+            last_start[g] = time.monotonic()
+        running[job.name] = (*_start(job, my_gpus, log, extra_env=extra), mine)
+
+
+def _poll_step(jobs, todo, prepping, ready, running, free, ahead, log, end) -> None:
+    while todo and (not todo[0].prep or len(prepping) + sum(bool(j.prep) for j in ready) < ahead):
+        job = todo.pop(0)
+        if job.prep:
+            prepping[job.name] = (*_start(job, [], log, job.prep), job)
+        else:
+            ready.append(job)
+    for name, (proc, fh, job) in list(prepping.items()):
+        if (rc := proc.poll()) is not None:
+            fh.close()
+            del prepping[name]
+            if rc:
+                end(name, rc)
+            else:
+                ready.append(job)
+                ready.sort(key=jobs.index)
+    for name, (proc, fh, mine) in list(running.items()):
+        if (rc := proc.poll()) is not None:
+            fh.close()
+            end(name, rc)
+            free += mine
+            del running[name]
+
+
+def run_local(
+    jobs: list[Job],
+    gpus: list[str],
+    log_dir: str | os.PathLike,
+    poll_s: float = 2.0,
+    *,
+    slots_per_gpu: int | str = 1,
+    slot_stagger_s: float = SLOT_STAGGER_S,
+    gpu_mode: str = "throughput",
+) -> dict[str, int]:
     """Run `jobs` on the GPU ids `gpus` (CPU-only jobs need no GPU) → {job name: exit code}.
 
     A job asking for more GPUs than `gpus` holds raises before anything starts. SIGTERM/SIGINT stop the running jobs
@@ -50,12 +247,13 @@ def run_local(jobs: list[Job], gpus: list[str], log_dir: str | os.PathLike, poll
     log.mkdir(parents=True, exist_ok=True)
     todo = [j for j in jobs if not _done(log, j.name)]
     rcs = {j.name: 0 for j in jobs if j not in todo}
-    free = list(gpus)
-    ahead = max(1, len(gpus))  # prepared + preparing jobs that wait for GPUs
-    prepping: dict[str, tuple] = {}
-    ready: list[Job] = []  # prep done (or none): waits for GPUs in list order
-    running: dict[str, tuple] = {}
-    stop = []
+    slot_counts = _resolve_slots(gpus, slots_per_gpu, gpu_mode=gpu_mode)
+    daemons = _start_gpu_mps(gpus, slot_counts)
+    free: list[tuple[str, int]] = [
+        (g, s) for s in range(max(slot_counts.values(), default=0)) for g in gpus if s < slot_counts[g]
+    ]
+    ahead = max(1, len(free))
+    prepping, ready, running, last_start, stop = {}, [], {}, {}, []
     old = {s: signal.signal(s, lambda *_: stop.append(1)) for s in (signal.SIGTERM, signal.SIGINT)}
 
     def end(name: str, rc: int) -> None:
@@ -64,39 +262,15 @@ def run_local(jobs: list[Job], gpus: list[str], log_dir: str | os.PathLike, poll
 
     try:
         while (todo or prepping or ready or running) and not stop:
-            while todo and (not todo[0].prep or len(prepping) + sum(bool(j.prep) for j in ready) < ahead):
-                job = todo.pop(0)
-                if job.prep:
-                    prepping[job.name] = (*_start(job, [], log, job.prep), job)
-                else:
-                    ready.append(job)
-            for name, (proc, fh, job) in list(prepping.items()):
-                rc = proc.poll()
-                if rc is not None:
-                    fh.close()
-                    del prepping[name]
-                    if rc:
-                        end(name, rc)  # a failing prep is the job's code; cmd does not run
-                    else:
-                        ready.append(job)
-                        ready.sort(key=jobs.index)  # list order among the prepared jobs
-            while ready and ready[0].gpus <= len(free):
-                job = ready.pop(0)
-                mine, free = free[: job.gpus], free[job.gpus :]
-                running[job.name] = (*_start(job, mine, log), mine)
-            for name, (proc, fh, mine) in list(running.items()):
-                rc = proc.poll()
-                if rc is not None:
-                    fh.close()
-                    end(name, rc)
-                    free += mine
-                    del running[name]
-            time.sleep(poll_s if running or prepping else 0)
+            _poll_step(jobs, todo, prepping, ready, running, free, ahead, log, end)
+            _launch_ready(ready, free, slot_counts, last_start, slot_stagger_s, log, daemons, running, gpu_mode)
+            time.sleep(poll_s if running or prepping or ready else 0)
     finally:
         for proc, fh, _ in (*running.values(), *prepping.values()):
             fh.close()
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGTERM)
+        _stop_gpu_mps(daemons)
         for s, h in old.items():
             signal.signal(s, h)
     return rcs

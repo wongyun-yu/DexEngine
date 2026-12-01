@@ -1,26 +1,32 @@
-"""Look D: the one canonical look of every robot frame (record stage-2 render, camera reference render, the E5
-closed-loop sessions that reuse the record render session, and the pose still of rl.render.pose_check). Training and
-judging draw nothing (dexengine.rl.app) and never apply it.
+"""Look D: the one canonical look of every scene and every robot frame. It is part of the scene definition: the
+scene build applies it to every env — training, judging, the stage-1 trajectory record, the record render and its
+reference render, the E5 closed-loop sessions and the pose still of rl.render.pose_check — once the scene is built and
+before physics starts (dexengine.rl.env_setup.scene_look, called by dexengine.rl.tasks.env_base.EvalEnv). A drawing
+process never applies a look itself: it reads what the build applied (applied()).
 
-apply(stage) is the one function that dresses a built stage, before the first frame:
+apply(stage, lite) is the one function that dresses a built stage; build(stage, lite) is its USD layer (pure pxr):
   1. room: four single-sided wall quads with UVs around the robot (ROOM: 6 x 6 m, 2.6 m high, centre (-0.7, 0)) and a
      visual-only ceiling; the ego camera pitch is measured and logged;
   2. camera: Iray tonemapper (op 7) with a fixed physical exposure (ISO 1600, TONEMAP exposureTime, f/2.8) and white
-     balance = blackbody colour of the panel temperature;
+     balance = blackbody colour of the panel temperature (RTX settings, not stage content);
   3. closed room: the env cfg's dome and distant key light (CANON_LIGHTS, when present) at intensity 0, no ambient
      light;
   4. nine ceiling LED panels (RectLight, 40 W/pi, normalised, 1.2 x 0.6 m, 4000 K, 1.5 m grid);
   5. RTX settings QUALITY (reflections, indirect diffuse and AO off);
   6. materials (floor, walls, ceiling, desk-top MDLs), baseboard and visual-only background props (collision and
      rigid-body APIs removed);
-  7. visible support discs with pillars to the floor (scene.supports, material SUPPORT_MDL);
-and ends by setting the frame-guard token (looks.look_guard.mark): no frame writer runs without it.
+and, for the full look, ends by setting the frame-guard token (looks.look_guard.mark): no frame writer runs without it.
+Every part is visual only: the layer adds no physics API, physics prim or physics material
+(tests/record/test_scene_look.py walks what build() authors). The support discs' visibility and pillars are a record
+render step (scene.supports.show: they need the placed disc poses after the first reset).
+Train-lite (lite=True, training and judge processes only, switch DEXENGINE_LOOK_TRAIN_LITE): the parts of
+TRAIN_LITE_DROP are not built, the mirror is not read and no token is set.
 Assets (S3 NVIDIA Isaac 4.5 MDLs and props) are read only from the local mirror MIRROR_REL under the main data root;
 a missing file is an error (no S3 fallback). Build / check the mirror:
 ``python -m dexengine.record.looks.look_d --mirror | --verify`` (Isaac python: pxr follows USD dependencies).
 Markers: ``[COLLECT_LOOK] D applied`` and ``[COLLECT_LOOK] settle drift`` (log_problems checks render and reference
-session logs; a run without them is invalid). render_meta.json ``render_look`` = meta() plus the applied readback;
-``look_settle`` = looks.look_settle.settle() (the lighting settle before the first frame).
+session logs; a run without them is invalid). render_meta.json ``render_look`` = applied(); ``look_settle`` =
+looks.look_settle.settle() (the lighting settle before the first frame).
 """
 
 from __future__ import annotations
@@ -84,6 +90,13 @@ ROOM = {"half": 3.0, "h": 2.6, "cx": -0.7, "cy": 0.0}
 ROOM_ROOT, WALL_TILE_M = "/World/AugRoom", 1.5
 WALLS = ("wall_nx", "wall_px", "wall_ny", "wall_py")
 SUPPORT_MDL = "desk"  # support disc and pillar material (MDL key): wood
+#: The parts of the look, in build order (build()). Every part is visual only.
+PARTS = ("room", "lights", "ceiling", "materials", "panels", "baseboards", "props")
+#: The visual-only parts a training or judge process leaves out when DEXENGINE_LOOK_TRAIN_LITE is on (the mode is
+#: decided by dexengine.rl.env_setup.scene_look) — the one list. Replay, record and render always build every part.
+TRAIN_LITE_DROP = ("ceiling", "materials", "panels", "baseboards", "props")
+LOOK_ROOT = "/World/CollectLook"
+_APPLIED: dict = {}  # the look the scene build applied to the current stage: {"stage", "lite", "meta"} (applied())
 
 
 def rev():
@@ -225,17 +238,29 @@ def _place_prop(stage, path: str, src: str, room: dict, wall: str, along, yaw: f
     return {"asset": Path(src).name, "size_m": [round(hi[i] - lo[i], 3) for i in range(3)]}
 
 
-def _strip_physics(root_prim) -> tuple[int, int]:
-    from pxr import Usd, UsdPhysics
+#: Applied schemas and prim types with these name prefixes are physics (UsdPhysics, PhysxSchema): a rule, not a list.
+PHYSICS_PREFIXES = ("Physics", "Physx")
 
-    apis = (UsdPhysics.CollisionAPI, UsdPhysics.MeshCollisionAPI, UsdPhysics.RigidBodyAPI)
+
+def _physics_schemas(prim) -> list[str]:
+    """Physics applied schemas of a prim — from its type info, which also lists schemas this process has no plugin for
+    (GetAppliedSchemas leaves those out: PhysxSchema outside Kit)."""
+    return [n for n in prim.GetPrimTypeInfo().GetAppliedAPISchemas() if n.startswith(PHYSICS_PREFIXES)]
+
+
+def _strip_physics(root_prim) -> tuple[int, int]:
+    """Remove every physics applied schema (PHYSICS_PREFIXES) under root_prim; a physics prim type (joint, scene,
+    collision group …) there dies. -> (removed, left)."""
+    from pxr import Usd
+
     removed = 0
-    for sub in Usd.PrimRange(root_prim):
-        for api in apis:
-            if sub.HasAPI(api):
-                sub.RemoveAPI(api)
-                removed += 1
-    left = sum(1 for sub in Usd.PrimRange(root_prim) for api in apis if sub.HasAPI(api))
+    for sub in Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies()):
+        if sub.GetTypeName().startswith(PHYSICS_PREFIXES):
+            raise SystemExit(f"{MARK} physics prim {sub.GetPath()} ({sub.GetTypeName()}) in a look prop")
+        for name in _physics_schemas(sub):
+            sub.RemoveAppliedSchema(name)
+            removed += 1
+    left = sum(len(_physics_schemas(sub)) for sub in Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies()))
     return removed, left
 
 
@@ -244,7 +269,7 @@ def _ceiling_panels(stage, h):
     from pxr import Gf, UsdGeom, UsdLux
 
     for i, (x, y) in enumerate(PANEL_XY):
-        lt = UsdLux.RectLight.Define(stage, f"/World/CollectLook/panel_{i}")
+        lt = UsdLux.RectLight.Define(stage, f"{LOOK_ROOT}/panel_{i}")
         lt.CreateWidthAttr(PANEL_SIZE[0])
         lt.CreateHeightAttr(PANEL_SIZE[1])
         lt.CreateIntensityAttr(PANEL_W / math.pi)
@@ -261,7 +286,7 @@ def _baseboards(stage, x0, y0, y1, x1):
     from dexengine.record.looks import usd_bind as UB
 
     bh, bt = 0.10, 0.015
-    UsdGeom.Xform.Define(stage, "/World/CollectLook/baseboard")
+    UsdGeom.Xform.Define(stage, f"{LOOK_ROOT}/baseboard")
     boards = {
         "nx": ((x0 + bt / 2, (y0 + y1) / 2), (bt, y1 - y0)),
         "px": ((x1 - bt / 2, (y0 + y1) / 2), (bt, y1 - y0)),
@@ -269,12 +294,12 @@ def _baseboards(stage, x0, y0, y1, x1):
         "py": (((x0 + x1) / 2, y1 - bt / 2), (x1 - x0, bt)),
     }
     for nm, ((cx, cy), (sx, sy)) in boards.items():
-        c = UsdGeom.Cube.Define(stage, f"/World/CollectLook/baseboard/{nm}")
+        c = UsdGeom.Cube.Define(stage, f"{LOOK_ROOT}/baseboard/{nm}")
         c.CreateSizeAttr(1.0)
         xf = UsdGeom.Xformable(c)
         xf.AddTranslateOp().Set(Gf.Vec3d(cx, cy, bh / 2))
         xf.AddScaleOp().Set(Gf.Vec3f(sx, sy, bh))
-    UB.bind_solid(stage, "/World/CollectLook/baseboard", "look_baseboard", *BASEBOARD)
+    UB.bind_solid(stage, f"{LOOK_ROOT}/baseboard", "look_baseboard", *BASEBOARD)
 
 
 def _log_ego_pitch(stage) -> None:
@@ -286,7 +311,9 @@ def _log_ego_pitch(stage) -> None:
     """
     from pxr import Gf, Usd, UsdGeom
 
-    cam = next((p for p in Usd.PrimRange(stage.GetPseudoRoot()) if p.GetName() == "HeadCamera"), None)
+    env0 = stage.GetPrimAtPath("/World/envs/env_0")  # the camera rides env 0's robot (a 4096-env stage: one env)
+    root = env0 if env0.IsValid() else stage.GetPseudoRoot()
+    cam = next((p for p in Usd.PrimRange(root) if p.GetName() == "HeadCamera"), None)
     if cam is None:
         print(f"{MARK} ego pitch: no HeadCamera prim — not measured", flush=True)
         return
@@ -321,49 +348,72 @@ def _zero_lights(stage) -> dict:
     return prev
 
 
-def apply(stage) -> dict:
-    """The one function that applies the canonical look to a built stage (before the first frame): room, lights,
-    camera exposure, materials, props, then the frame-guard token. Returns render_meta's render_look."""
+def build(stage, lite: bool = False) -> dict:
+    """The look's USD layer on a built stage (pure pxr, no Kit): PARTS, minus TRAIN_LITE_DROP when lite. Returns the
+    applied values of render_meta's render_look.applied (without the RTX readback)."""
     from pxr import UsdGeom
 
-    from dexengine.record.looks import look_guard as LG
     from dexengine.record.looks import materials as DM
     from dexengine.record.looks import usd_bind as UB
 
-    n_mirror = verify_mirror(check_sha=False)
-    try:
-        _log_ego_pitch(stage)
-    except Exception as e:  # noqa: BLE001 — a failed measurement (a log line) must not stop the look
-        print(f"{MARK} ego pitch measurement failed: {e}", flush=True)
+    parts = [p for p in PARTS if not (lite and p in TRAIN_LITE_DROP)]
+    n_mirror = verify_mirror(check_sha=False) if {"materials", "props"} & set(parts) else 0
     _spawn_room(stage)
     room = _room(stage)
     prev = _zero_lights(stage)
-    _set_many({**TONEMAP, **QUALITY, WHITE_K: blackbody_rgb(PANEL_K)})
+    out = {"canon_lights_prev": prev, "room": room, "mirror_files": n_mirror}
+    if lite:
+        return out
     x0, x1, y0, y1, h = room["x0"], room["x1"], room["y0"], room["y1"], room["h"]
-    UsdGeom.Xform.Define(stage, "/World/CollectLook")
-    UB.uv_quad(stage, "/World/CollectLook/ceiling", [(x0, y0, h), (x0, y1, h), (x1, y1, h), (x1, y0, h)], tile=1.2)
+    UsdGeom.Xform.Define(stage, LOOK_ROOT)
+    UB.uv_quad(stage, f"{LOOK_ROOT}/ceiling", [(x0, y0, h), (x0, y1, h), (x1, y1, h), (x1, y0, h)], tile=1.2)
     binds = [
-        UB.bind_mdl(stage, "/World/CollectLook/ceiling", "look_ceiling", local(MDL["ceiling"]), project=True),
+        UB.bind_mdl(stage, f"{LOOK_ROOT}/ceiling", "look_ceiling", local(MDL["ceiling"]), project=True),
         UB.bind_mdl(stage, "/World/Floor", "look_floor", local(MDL["floor"]), project=True),
     ]
     binds.extend(
         UB.bind_mdl(stage, f"{ROOM_ROOT}/{nm}", f"look_{nm}", local(MDL["wall"]), project=True) for nm in WALLS
     )
-    tiles = [DM.bind_desk(stage, w, f"look_desk_{i}", local(MDL["desk"])) for i, w in enumerate(DM.desk_woods(stage))]
-    n_desk = len(tiles)  # desk top: world-metre projection (materials.bind_desk)
-    if not all(binds) or n_desk == 0:
-        raise SystemExit(f"{MARK} material binding failed (ceiling, floor, walls {binds} · desk tops {n_desk})")
+    woods = DM.desk_woods(stage)
+    if not all(binds) or not woods:
+        raise SystemExit(f"{MARK} material binding failed (ceiling, floor, walls {binds} · desk tops {len(woods)})")
+    tile = DM.bind_desks(stage, woods, "look_desk", local(MDL["desk"]))  # one material, world-metre projection
     _ceiling_panels(stage, h)
     _baseboards(stage, x0, y0, y1, x1)
-    UsdGeom.Xform.Define(stage, "/World/CollectLook/props")
+    UsdGeom.Xform.Define(stage, f"{LOOK_ROOT}/props")
     placed = [
-        _place_prop(stage, f"/World/CollectLook/props/p{i}", local(src), room, wall, along, yaw)
+        _place_prop(stage, f"{LOOK_ROOT}/props/p{i}", local(src), room, wall, along, yaw)
         for i, (src, wall, along, yaw) in enumerate(PROPS)
     ]
     rev().metal0_apply(stage, PROPS)
-    removed, left = _strip_physics(stage.GetPrimAtPath("/World/CollectLook/props"))
+    removed, left = _strip_physics(stage.GetPrimAtPath(f"{LOOK_ROOT}/props"))
     if left:
         raise SystemExit(f"{MARK} {left} physics APIs left on props")
+    return dict(out, props=placed, physics_api_removed=removed, desk_tile_m=[tile], desks=len(woods))
+
+
+def apply(stage, lite: bool = False) -> dict:
+    """The one function that applies the look to a built stage, before physics starts — called only by the scene
+    build (dexengine.rl.env_setup.scene_look.apply). Full: every part, the RTX camera settings, then the frame-guard
+    token; returns render_meta's render_look. lite (training and judge processes only): TRAIN_LITE_DROP left out, no
+    token; returns {}."""
+    from dexengine.record.looks import look_guard as LG
+
+    try:
+        _log_ego_pitch(stage)
+    except Exception as e:  # noqa: BLE001 — a failed measurement (a log line) must not stop the look
+        print(f"{MARK} ego pitch measurement failed: {e}", flush=True)
+    done = build(stage, lite)
+    _set_many({**TONEMAP, **QUALITY, WHITE_K: blackbody_rgb(PANEL_K)})
+    _APPLIED.clear()
+    _APPLIED.update(stage=LG.stage_key(stage), lite=lite, meta=None)
+    if lite:
+        print(
+            f"{MARK} {LOOK} train-lite applied · dropped {', '.join(TRAIN_LITE_DROP)} · room, lights "
+            f"{done['canon_lights_prev']} -> 0 · no frame-guard token (this process draws nothing)",
+            flush=True,
+        )
+        return {}
     import carb
 
     s = carb.settings.get_settings()
@@ -373,24 +423,30 @@ def apply(stage) -> dict:
         f"{MARK} {LOOK} applied · exposure ISO {rb['/rtx/post/tonemap/filmIso']:.0f} · "
         f"{rb['/rtx/post/tonemap/exposureTime']} s · "
         f"f/{rb['/rtx/post/tonemap/fNumber']} · op {rb['/rtx/post/tonemap/op']} · WB {rb[WHITE_K]} · "
-        f"panels {len(PANEL_XY)} × {PANEL_W:.0f} W {PANEL_K:.0f} K · dome/key {prev} -> 0 · GI/reflections/AO off · "
-        f"materials 4 · desks {n_desk} · props {len(placed)} · physics APIs removed {removed}, left 0 · "
-        f"mirror {n_mirror} files",
+        f"panels {len(PANEL_XY)} × {PANEL_W:.0f} W {PANEL_K:.0f} K · dome/key {done['canon_lights_prev']} -> 0 · "
+        f"GI/reflections/AO off · materials 4 · desks {done['desks']} · props {len(done['props'])} · physics APIs "
+        f"removed {done['physics_api_removed']}, left 0 · mirror {done['mirror_files']} files",
         flush=True,
     )
+    applied_ = {k: done[k] for k in ("canon_lights_prev", "room", "props", "physics_api_removed", "mirror_files")}
+    _APPLIED["meta"] = dict(meta(), applied={"rtx_readback": rb, **applied_, "desk_tile_m": done["desk_tile_m"]})
     print(LG.mark(stage, LOOK), flush=True)  # the only setter of the frame-guard token (look_guard)
-    return dict(
-        meta(),
-        applied={
-            "rtx_readback": rb,
-            "canon_lights_prev": prev,
-            "room": room,
-            "props": placed,
-            "physics_api_removed": removed,
-            "mirror_files": n_mirror,
-            "desk_tile_m": tiles,
-        },
-    )
+    return _APPLIED["meta"]
+
+
+def applied(stage) -> dict:
+    """render_meta's render_look of the full look the scene build applied to `stage`. Dies when the stage was built
+    without it (or with the train-lite look): a drawing process never applies a look itself."""
+    from dexengine.record.looks import look_guard as LG
+
+    key = LG.stage_key(stage)
+    if _APPLIED.get("stage") != key or _APPLIED.get("lite", True) or not _APPLIED.get("meta"):
+        raise SystemExit(
+            f"{MARK} stage {key} carries no full look {LOOK} (last applied: stage {_APPLIED.get('stage')}, "
+            f"lite={_APPLIED.get('lite')}) — the scene build applies it before physics starts "
+            "(dexengine.rl.env_setup.scene_look, from dexengine.rl.tasks.env_base.EvalEnv)"
+        )
+    return _APPLIED["meta"]
 
 
 def main() -> None:

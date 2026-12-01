@@ -58,56 +58,85 @@ class ArmKinematicsMixin:
         smoothed = (self._action_history * masked_weights).sum(dim=0) / weight_sums  # (N, A)
         return smoothed
 
-    def apply_actions(self) -> None:
+    def apply_actions(self, lead_dq: torch.Tensor | None = None) -> None:
         """Compute arm IK joint targets and write arm + finger targets."""
-        arm_joint_targets = self._apply_arm()
+        arm_joint_targets = self._apply_arm(lead_dq=lead_dq) if lead_dq is not None else self._apply_arm()
         self._apply_fingers(arm_joint_targets)
 
-    def _apply_arm(self) -> torch.Tensor:
-        """Arm part of ``apply_actions`` — IK → arm joint position targets (returned for the recorder).
-        The floating-hand subclass overrides this with the wrist wrench (no arm joints)."""
-        # -- Arm: DifferentialIK --
+    def _apply_arm(self, lead_dq: torch.Tensor | None = None) -> torch.Tensor:
+        """Arm part of ``apply_actions`` — fused Warp 6x6 Cholesky DLS IK -> arm joint position targets."""
+        if self._park:
+            arm_joint_targets = self._asset.data.default_joint_pos[:, self._arm_joint_ids]
+            self._asset.set_joint_position_target(arm_joint_targets, joint_ids=self._arm_joint_ids)
+            return arm_joint_targets
+
+        ik = self._ik_controller
+        if (
+            self._num_arm_joints == 7
+            and ik.cfg.ik_method == "dls"
+            and ik.cfg.command_type == "pose"
+            and not ik.cfg.use_relative_mode
+        ):
+            from dexengine.rl.tasks.mdp.actions.ik_warp import solve_dls_ik_7dof_indexed  # noqa: PLC0415
+
+            arm_jids_i32 = getattr(self, "_arm_jids_i32", None)
+            if arm_jids_i32 is None:
+                arm_jids_i32 = self._arm_jids_i32 = torch.tensor(
+                    self._arm_joint_ids, dtype=torch.int32, device=self.device
+                )
+            out_buf = getattr(self, "_ik_out_buf", None)
+            if out_buf is None or out_buf.shape[0] != self.num_envs:
+                out_buf = self._ik_out_buf = torch.empty((self.num_envs, 7), dtype=torch.float32, device=self.device)
+            arm_joint_targets = solve_dls_ik_7dof_indexed(
+                self._asset.data.body_pos_w,
+                self._asset.data.body_quat_w,
+                self._ee_body_idx,
+                self._asset.data.root_pos_w,
+                self._asset.data.root_quat_w,
+                ik.ee_pos_des,
+                ik.ee_quat_des,
+                self._asset.root_physx_view.get_jacobians(),
+                self._jacobi_body_idx,
+                self._asset.data.joint_pos,
+                arm_jids_i32,
+                float(ik.cfg.ik_params["lambda_val"]),
+                lead_dq=lead_dq,
+                out=out_buf,
+            )
+            self._asset.set_joint_position_target(arm_joint_targets, joint_ids=self._arm_joint_ids)
+            return arm_joint_targets
+
         ee_pos_b, ee_quat_b = self._compute_ee_pose_in_root()
         arm_joint_pos = self._asset.data.joint_pos[:, self._arm_joint_ids]
         jacobian = self._compute_arm_jacobian()
-        arm_joint_targets = self._ik_controller.compute(ee_pos_b, ee_quat_b, jacobian, arm_joint_pos)
-        # RIGHT-PARK: discard policy/IK arm targets, hold the default pose.
-        if self._park:
-            # PARK POSE: hold default_joint_pos, matching mdp/events reset
-            # park and the left arm's park in right-only training. The scene cfg default
-            # is now symmetric (both arms 0 -> straight-down hang) after removing the
-            # right-only elbow-up j4=90 override (was cosmetic desk-touch in L renders).
-            arm_joint_targets = self._asset.data.default_joint_pos[:, self._arm_joint_ids]
+        arm_joint_targets = ik.compute(ee_pos_b, ee_quat_b, jacobian, arm_joint_pos)
+        if lead_dq is not None:
+            arm_joint_targets = arm_joint_targets + lead_dq
         self._asset.set_joint_position_target(arm_joint_targets, joint_ids=self._arm_joint_ids)
         return arm_joint_targets
 
     def _apply_fingers(self, arm_joint_targets: torch.Tensor) -> None:
-        """Finger part of ``apply_actions`` (+ head hold + target recorder)."""
-        # -- Fingers: ManipTrans-style absolute scaling --
-        # scale(a, lo, hi) = 0.5 * (a + 1) * (hi - lo) + lo
-        finger_actions = self._processed_actions[:, 6:]  # finger portion of the action
-        # ⚠ Reader's note: from this absolute mapping ([-1,1] -> the joint's full range) alone, do not conclude that
-        # "the fingers have absolute targets with no reference". On the campaign (residual) path ResidualArmIKAction,
-        # in REFERENCE-BASE mode, computes **base = the reference finger qpos normalised to [-1,1], plus
-        # residual × FINGER_RESIDUAL_SCALE (default 0.3)** and overwrites `inner._processed_actions[:, 6:]` with it
-        # (residual_ik_process.compute_reference_base_action / process_actions). So this formula is the decoder that
-        # maps that sum back to joint space; the "reference-centred delta" already lives in the outer term. Only on
-        # its own (the non-residual floating-hand path) is this a true absolute mapping.
-        finger_targets = 0.5 * (finger_actions + 1.0) * self._finger_range + self._finger_lower
-        # RIGHT-PARK: hold default finger pose (coupled joints below follow automatically).
-        if self._park:
-            finger_targets = self._asset.data.default_joint_pos[:, self._finger_joint_ids]
+        """Finger part of ``apply_actions`` (+ head hold). Skips redundant substep recompute when targets unchanged."""
+        step_key = (
+            int(getattr(getattr(self, "_env", None), "common_step_counter", -1)),
+            id(self._processed_actions),
+            self._processed_actions._version,
+            self._park,
+        )
+        if getattr(self, "_finger_apply_key", None) == step_key:
+            return
+        finger_actions = self._processed_actions[:, 6:]
+        finger_targets = (
+            self._asset.data.default_joint_pos[:, self._finger_joint_ids]
+            if self._park
+            else 0.5 * (finger_actions + 1.0) * self._finger_range + self._finger_lower
+        )
         self._asset.set_joint_position_target(finger_targets, joint_ids=self._finger_joint_ids)
 
-        # -- Coupled joints: explicit coupling (full robot may lack PhysxMimicJointAPI) --
         if self._has_coupling and len(self._coupled_joint_ids) == self._num_coupled_joints:
-            src = finger_targets[:, self._coupling_source_idx]  # (N, 6) source joint positions
-            coupled_targets = src * self._coupling_ratios  # (N, 6) coupled positions
-            self._asset.set_joint_position_target(coupled_targets, joint_ids=self._coupled_joint_ids)
+            src = finger_targets[:, self._coupling_source_idx]
+            self._asset.set_joint_position_target(src * self._coupling_ratios, joint_ids=self._coupled_joint_ids)
 
-        # -- Head pitch: maintain look-down target (prevents PD drift to 0) --
-        # The joint id and the constant target are fixed for the run, so they are built on the first call; the write
-        # copies the target into the joint target buffer (same values every call).
         if not hasattr(self, "_head_hold"):
             head_joint_names = [n for n in self._asset.joint_names if "head_pitch" in n]
             self._head_hold = (
@@ -120,6 +149,7 @@ class ArmKinematicsMixin:
             )
         if self._head_hold is not None:
             self._asset.set_joint_position_target(self._head_hold[1], joint_ids=self._head_hold[0])
+        self._finger_apply_key = step_key
 
     def _euler_xyz_to_quat(self, euler: torch.Tensor) -> torch.Tensor:
         """Convert intrinsic XYZ euler angles (N, 3) to quaternion (N, 4) wxyz."""
@@ -176,14 +206,12 @@ class ArmKinematicsMixin:
         """
         N = wrist_pos_w.shape[0]
 
-        # link7_quat = wrist_quat * R_OFFSET_inv  (quaternion multiply, wxyz convention)
-        r_offset_inv_batch = self._r_offset_inv_wxyz.unsqueeze(0).expand(N, -1)
-        link7_quat_w = math_utils.quat_mul(wrist_quat_w, r_offset_inv_batch)
+        # link7_quat = wrist_quat * R_OFFSET_inv  (fused TorchScript quaternion multiply, wxyz convention)
+        link7_quat_w = math_utils.quat_mul(wrist_quat_w, self._r_offset_inv_wxyz.unsqueeze(0).expand(N, -1))
 
         # link7_pos = wrist_pos - R(link7_quat) @ T_OFFSET
         link7_rot_mat = math_utils.matrix_from_quat(link7_quat_w)  # (N, 3, 3)
-        t_offset_col = self._t_offset.view(1, 3, 1).expand(N, -1, -1)  # (N, 3, 1)
-        offset_world = torch.bmm(link7_rot_mat, t_offset_col).squeeze(-1)  # (N, 3)
+        offset_world = torch.matmul(link7_rot_mat, self._t_offset)  # (N, 3)
         link7_pos_w = wrist_pos_w - offset_world
 
         return link7_pos_w, link7_quat_w

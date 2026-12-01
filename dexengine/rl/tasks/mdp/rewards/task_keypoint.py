@@ -63,6 +63,112 @@ def _kp_for_envs(multi, traj_mgr, kp_index: int, kp_farthest: int):
     return multi["table"][clip, idx], multi["valid"][clip]
 
 
+def _precomputed_p_ref(traj_mgr, side: str, kps_multi, kps: torch.Tensor | None):
+    """Precompute ``(C, T, K, 3)`` reference world keypoints once when ``_ref_table`` exists and slowdown==1."""
+    if getattr(traj_mgr, "_slowdown_factor", 1.0) != 1.0:
+        return None
+    tbl = getattr(traj_mgr, "_ref_table", None)
+    if tbl is None:
+        return None
+    st = tbl.get("state")
+    pos_key, quat_key = f"{side}_obj_pos", f"{side}_obj_quat"
+    if not isinstance(st, dict) or pos_key not in st or quat_key not in st or "T" not in tbl:
+        return None
+    cache = tbl.setdefault("_kp_p_ref_cache", {})
+    ckey = (side, id(kps_multi) if kps_multi is not None else id(kps))
+    hit = cache.get(ckey)
+    if hit is not None:
+        return hit
+    from isaaclab.utils.math import quat_apply  # noqa: PLC0415
+
+    t_len = int(tbl["T"])
+    rpos = st[pos_key].view(-1, t_len, 3)  # (C, T, 3)
+    rquat = st[quat_key].view(-1, t_len, 4)  # (C, T, 4)
+    c_cnt = rpos.shape[0]
+    if kps_multi is not None:
+        kp_loc = kps_multi["table"]  # (C, 2, 3)
+        k_cnt = kp_loc.shape[1]
+        kp_exp = kp_loc.unsqueeze(1).expand(c_cnt, t_len, k_cnt, 3)
+    else:
+        k_cnt = kps.shape[0]
+        kp_exp = kps.view(1, 1, k_cnt, 3).expand(c_cnt, t_len, k_cnt, 3)
+    rq_exp = rquat.unsqueeze(2).expand(c_cnt, t_len, k_cnt, 4)
+    p_ref_tbl = rpos.unsqueeze(2) + quat_apply(
+        rq_exp.contiguous().view(-1, 4), kp_exp.contiguous().view(-1, 3)
+    ).view(c_cnt, t_len, k_cnt, 3)
+    cache[ckey] = p_ref_tbl
+    return p_ref_tbl
+
+
+def _kp_world_poses(
+    env: ManagerBasedEnv,
+    object_key: str,
+    side: str,
+    traj_mgr,
+    kp_index: int,
+    kp_farthest: int,
+    kps_multi,
+    kps: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Per-step cached (p_sim, p_ref, kp_valid) world keypoint poses shared by RewardObjKeypoint and its diags."""
+    from isaaclab.utils.math import quat_apply
+
+    obj = env.scene[object_key]
+    root_state = obj.data.root_state_w
+    elen = env.episode_length_buf
+    cids = traj_mgr.clip_ids
+    step = int(getattr(env, "common_step_counter", 0))
+    cache_key = (
+        object_key,
+        side,
+        int(kp_index),
+        int(kp_farthest),
+        step,
+        id(root_state),
+        root_state._version,
+        id(elen),
+        elen._version,
+        id(cids),
+        cids._version,
+    )
+    cache = getattr(env, "_obj_kp_pose_cache", None)
+    if cache is None or cache[0] != step:
+        cache = (step, {})
+        env._obj_kp_pose_cache = cache
+    hit = cache[1].get(cache_key)
+    if hit is not None:
+        return hit[0]
+    obj_pos = root_state[:, :3] - env.scene.env_origins
+    obj_quat = root_state[:, 3:7]
+    if kps_multi is not None:
+        kp_exp, kp_valid = _kp_for_envs(kps_multi, traj_mgr, kp_index, kp_farthest)
+    else:
+        kp_valid = None
+        kp_exp = kps[kp_index].unsqueeze(0).expand(obj_pos.shape[0], 3)
+    p_sim = obj_pos + quat_apply(obj_quat, kp_exp)
+
+    p_ref_tbl = _precomputed_p_ref(traj_mgr, side, kps_multi, kps)
+    if p_ref_tbl is not None:
+        af = (
+            traj_mgr.side_abs_frames(side, elen, clamp=True)
+            if getattr(traj_mgr, "per_side_clock", False) and hasattr(traj_mgr, "side_abs_frames")
+            else traj_mgr._abs_frames(elen)
+        )
+        if kps_multi is not None and kp_farthest:
+            k_sel = kps_multi["far"][cids]
+            p_ref = p_ref_tbl[cids, af, k_sel]
+        else:
+            p_ref = p_ref_tbl[cids, af, int(kp_index)]
+    else:
+        ref_state = traj_mgr.get_reference_state(elen)
+        ref_pos = ref_state[f"{side}_obj_pos"]
+        ref_quat = ref_state[f"{side}_obj_quat"]
+        p_ref = ref_pos + quat_apply(ref_quat, kp_exp)
+    out = (p_sim, p_ref, kp_valid)
+    cache[1][cache_key] = (out, root_state, elen, cids)
+    return out
+
+
 class RewardObjKeypoint(_TaskRewardBase):
     """Object keypoint position tracking: exp(-k * ||ref_kp_world - sim_kp_world||).
 
@@ -109,42 +215,21 @@ class RewardObjKeypoint(_TaskRewardBase):
         # consumed via self._object_key (set in _TaskRewardBase); declared so IsaacLab param-validation passes
         object_key: str = "object_right",
     ) -> torch.Tensor:
-        from isaaclab.utils.math import quat_apply
-
         if not self._kps_loaded:
             self._kps_multi = _load_kp_multi(mesh_dir, env.device)
             if self._kps_multi is None:
                 self._kps = self._load_kps(mesh_dir, env.device)
             self._kps_loaded = True
 
-        N = env.num_envs
         if self._kps_multi is None and kp_index >= self._kps.shape[0]:
             raise IndexError(
                 f"[RewardObjKeypoint:{self._side}] kp_index {kp_index} but {mesh_dir}/keypoints_fps2.npy "
                 f"holds {self._kps.shape[0]} keypoints"
             )
 
-        # SIDE-AWARE: read THIS hand's object (object_key='object_left' for the left term),
-        # not the hardcoded right object. self._object_key from _TaskRewardBase.
-        obj = env.scene[self._object_key]
-        origins = env.scene.env_origins
-        obj_pos = obj.data.root_pos_w - origins  # (N, 3) env-origin-subtracted
-        obj_quat = obj.data.root_quat_w  # (N, 4) wxyz
-
-        ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        ref_pos = ref_state[f"{self._side}_obj_pos"]  # (N, 3)
-        ref_quat = ref_state[f"{self._side}_obj_quat"]  # (N, 4) wxyz
-
-        if self._kps_multi is not None:  # --multi_object: per-clip keypoint (+farthest)
-            kp_exp, _kp_valid = _kp_for_envs(self._kps_multi, self._traj_mgr, kp_index, kp_farthest)
-        else:
-            _kp_valid = None
-            kp = self._kps[kp_index]  # (3,)
-            kp_exp = kp.unsqueeze(0).expand(N, 3)  # (N, 3)
-
-        p_sim = obj_pos + quat_apply(obj_quat, kp_exp)
-        p_ref = ref_pos + quat_apply(ref_quat, kp_exp)
-
+        p_sim, p_ref, _kp_valid = _kp_world_poses(
+            env, self._object_key, self._side, self._traj_mgr, kp_index, kp_farthest, self._kps_multi, self._kps
+        )
         err = torch.norm(p_ref - p_sim, dim=-1)  # (N,)
 
         # Stash for diagnostics / W&B custom logging — keyed by (side, kp_index) so the LEFT
@@ -212,55 +297,27 @@ class RewardObjKeypointDiag(_TaskRewardBase):
             return kp_exp
         return self._kps[kp_index].unsqueeze(0).expand(N, 3)
 
-    def _compute_err(
-        self,
-        env: ManagerBasedEnv,
-        kp_index: int,
-        mesh_dir: str,
-    ) -> torch.Tensor:
-        from isaaclab.utils.math import quat_apply
+    def _ensure_kps(self, env: ManagerBasedEnv, mesh_dir: str) -> None:
+        if not self._kps_loaded:
+            self._kps_multi = _load_kp_multi(mesh_dir, env.device)
+            if self._kps_multi is None:
+                self._kps = self._load_kps(mesh_dir, env.device)
+            self._kps_loaded = True
 
-        # SIDE-AWARE: left diag reads object_left (was hardcoded scene['object'] = right object).
-        obj = env.scene[self._object_key]
-        origins = env.scene.env_origins
-        obj_pos = obj.data.root_pos_w - origins
-        obj_quat = obj.data.root_quat_w
-
-        ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        ref_pos = ref_state[f"{self._side}_obj_pos"]
-        ref_quat = ref_state[f"{self._side}_obj_quat"]
-
-        N = obj_pos.shape[0]
-        kp_exp = self._kp_exp(env, kp_index, mesh_dir, N)
-
-        p_sim = obj_pos + quat_apply(obj_quat, kp_exp)
-        p_ref = ref_pos + quat_apply(ref_quat, kp_exp)
-
+    def _compute_err(self, env: ManagerBasedEnv, kp_index: int, mesh_dir: str) -> torch.Tensor:
+        self._ensure_kps(env, mesh_dir)
+        p_sim, p_ref, _ = _kp_world_poses(
+            env, self._object_key, self._side, self._traj_mgr, kp_index, self._kp_farthest, self._kps_multi, self._kps
+        )
         return torch.norm(p_ref - p_sim, dim=-1)  # (N,) in metres
 
-    def _tip_z(
-        self,
-        env: ManagerBasedEnv,
-        kp_index: int,
-        mesh_dir: str,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _tip_z(self, env: ManagerBasedEnv, kp_index: int, mesh_dir: str) -> tuple[torch.Tensor, torch.Tensor]:
         """(z_sim, z_ref) of keypoint *kp_index* in world z (== env-local z; env origins have z=0)."""
-        from isaaclab.utils.math import quat_apply
-
-        obj = env.scene[self._object_key]
-        origins = env.scene.env_origins
-        obj_pos = obj.data.root_pos_w - origins
-        obj_quat = obj.data.root_quat_w
-
-        ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        ref_pos = ref_state[f"{self._side}_obj_pos"]
-        ref_quat = ref_state[f"{self._side}_obj_quat"]
-
-        N = obj_pos.shape[0]
-        kp_exp = self._kp_exp(env, kp_index, mesh_dir, N)
-        z_sim = (obj_pos + quat_apply(obj_quat, kp_exp))[:, 2]
-        z_ref = (ref_pos + quat_apply(ref_quat, kp_exp))[:, 2]
-        return z_sim, z_ref
+        self._ensure_kps(env, mesh_dir)
+        p_sim, p_ref, _ = _kp_world_poses(
+            env, self._object_key, self._side, self._traj_mgr, kp_index, self._kp_farthest, self._kps_multi, self._kps
+        )
+        return p_sim[:, 2], p_ref[:, 2]
 
     def __call__(
         self,

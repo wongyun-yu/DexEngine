@@ -224,9 +224,22 @@ def _print_run_markers(a, clips, dst_tree, root, sp, stage_src, wrist_dirs):
     return scene
 
 
+def _sync_active_hand(hand: str) -> None:
+    """Propagate CLI --hand to DEXENGINE_HAND and the f0 module global HC before key/geometry calls."""
+    os.environ["DEXENGINE_HAND"] = hand
+    from dexengine.retarget.f0 import repair as _R  # noqa: PLC0415
+    from dexengine.retarget.f0.repair_cfg import HandCfg, share_hand_cfg  # noqa: PLC0415
+
+    if _R.HC.name != hand:
+        hc = HandCfg(hand, _R.HC.arm)
+        _R.HC = hc
+        share_hand_cfg(hc)
+
+
 def main() -> int:
     ap = build_parser()
     a = ap.parse_args()
+    _sync_active_hand(a.hand)
     # Name of this run. The ledger file name and the marker use the same value, so consumers can pick their own run's
     # ledger among other runs' ledgers in the same directory.
     run_id, run_started = f0_summary.new_run_id(), time.time()

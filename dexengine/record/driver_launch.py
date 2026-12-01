@@ -27,7 +27,7 @@ def pid_alive_as_driver(pid: int) -> bool:
         cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
     except OSError:
         return False
-    return "collect_pilot.py" in cmd
+    return "dexengine.record.driver" in cmd or "stage4_record.py" in cmd
 
 
 def check_env(a) -> None:

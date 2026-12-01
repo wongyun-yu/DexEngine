@@ -128,6 +128,7 @@ def measure(tree: Path, ik_right: Path, ik_left: Path, assets_root: str, a) -> t
         idx = trk[np.unique(np.linspace(0, len(trk) - 1, min(a.frames, len(trk))).astype(int))]
         names = [str(x) for x in bp[f"{side}_hand_body_names"]]
         P = np.asarray(bp[f"{side}_hand_body_pos"], float)
+        tip_info = []
         for tip in L.tips:
             link = tip.replace("right_", f"{side}_", 1)
             fid = model.model.getFrameId(link)
@@ -135,16 +136,18 @@ def measure(tree: Path, ik_right: Path, ik_left: Path, assets_root: str, a) -> t
                 raise InputMissingError(
                     f"[palm_oracle] ✗ {tree.name}: {side} {link} is not in body_positions / the merged URDF"
                 )
-            bi = names.index(link)
-            dw, dl = [], []
-            for t in idx:
-                fq, _ = L.hand_blocks(q[t])
-                qq = model.build_q({s: (ik[s][0], ik[s][1][t]) for s in ("right", "left")}, fq)
-                model.pin.framesForwardKinematics(model.model, model.data, qq)
+            tip_info.append((link, fid, names.index(link), [], []))
+        desk_z = np.array([0.0, 0.0, model.desk_h])
+        for t in idx:
+            fq, _ = L.hand_blocks(q[t])
+            qq = model.build_q({s: (ik[s][0], ik[s][1][t]) for s in ("right", "left")}, fq)
+            model.pin.framesForwardKinematics(model.model, model.data, qq)
+            for _link, fid, bi, dw, dl in tip_info:
                 M = model.data.oMf[fid]
-                d = (np.asarray(M.translation) + base) - (CC.RZ_NEG90 @ P[t, bi] + np.array([0.0, 0.0, model.desk_h]))
+                d = (np.asarray(M.translation) + base) - (CC.RZ_NEG90 @ P[t, bi] + desk_z)
                 dw.append(d)
                 dl.append(np.asarray(M.rotation).T @ d)
+        for link, _fid, _bi, dw, dl in tip_info:
             e = np.linalg.norm(np.array(dw), axis=1) * 1000
             ok = float(np.median(e)) <= a.tol_mm
             bad += 0 if ok else 1

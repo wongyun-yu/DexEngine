@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,7 @@ WHY_UNWRITTEN = "wrist rotation of the repair not in the qpos (written before th
 #: The compiled scene of the trees this process wrote last (root_axes and turn_rows read the same scene for each
 #: written side): keyed on the scene path and its bytes. Neither reader changes the model (each makes its own MjData).
 _SCENE: dict = {}
+_SCENE_LOCK = threading.Lock()
 _SCENE_MAX = 4
 
 
@@ -71,11 +73,15 @@ def scene_model(tree: Path):
 
     p = Path(tree) / "scene.xml"
     key = (str(p), hashlib.sha256(p.read_bytes()).hexdigest())
-    if key not in _SCENE:
-        if len(_SCENE) >= _SCENE_MAX:
-            _SCENE.clear()
-        _SCENE[key] = mujoco.MjModel.from_xml_path(str(p))
-    return _SCENE[key]
+    with _SCENE_LOCK:
+        hit = _SCENE.get(key)
+    if hit is None:
+        hit = mujoco.MjModel.from_xml_path(str(p))
+        with _SCENE_LOCK:
+            if len(_SCENE) >= _SCENE_MAX:
+                _SCENE.pop(next(iter(_SCENE)))
+            _SCENE[key] = hit
+    return hit
 
 
 def root_axes(tree: Path, off: int) -> np.ndarray:

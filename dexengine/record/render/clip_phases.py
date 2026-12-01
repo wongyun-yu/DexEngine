@@ -76,6 +76,11 @@ def _draw_episodes(todo, skip, T, summ, raw_env, S, loaded, traj_of, LR, out, pl
                 spec=spec,
                 seed_key=plan.get("look_key"),
                 apply=info,
+                **(
+                    {"allow_early_abort": True}
+                    if plan.get("per_look") == "fixed" and not plan.get("brightness_force_full")
+                    else {}
+                ),
                 **({"redraw": plan["redraw"]} if plan.get("redraw") else {}),
             ),
             "episode_index": ep.get("index", i),
@@ -286,7 +291,9 @@ def orig_camera(S, plan: dict, loaded: list[str], summ: dict, raw_env, measure: 
 
     orig = plan["trajs"][0]
     tm = dict.fromkeys(CR.TM_KEYS, 0.0)
-    T = CR.load_traj(S, loaded.index(orig["name"]), orig["name"], orig["traj"], tm, camera_only=True)  # discarded
+    T = CR.load_traj(
+        S, loaded.index(orig["name"]), orig["name"], orig["traj"], tm, camera_only=True, scene=measure
+    )  # discarded
     # same measuring path as candidates and render
     ev = CR.ego_view_meta(S.cal, check_view(S.rig, T["groups"]), T["grasp"])
     LR = None

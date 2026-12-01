@@ -36,8 +36,18 @@ from dexengine.rl.tasks.scene import float_lower as FL
 
 MARK = "[PIN_FEASIBLE]"
 # env chunk of the lift computation: only a (chunk, V, 3) vertex tensor at a time (V in the thousands; same values,
-# split work only)
+# split work only). `pin_chunk_size` scales this down dynamically by vertex & disc count so peak scratch stays <64 MiB
+# instead of spiking PyTorch's caching allocator by 1.9–3.7 GiB per worker on high-vertex meshes.
 PIN_CHUNK = 512
+PIN_ELEM_BUDGET = 2_000_000
+
+
+def pin_chunk_size(n_verts: int, n_discs: int = 0) -> int:
+    """Adaptive row chunk capping peak temp VRAM (<64 MiB) while staying bit-identical to fixed PIN_CHUNK."""
+    width = max(1, int(n_verts)) * max(3, int(n_discs))
+    return max(1, min(PIN_CHUNK, PIN_ELEM_BUDGET // width))
+
+
 DESK_PRIM = "DeskCollisionTop"
 ARTIC_ROOT_LINK = (
     "base_link"  # env_setup.objects.ARTIC_LINK_NAMES[0]: the root link of the bake (bake_object_usd --articulated)
@@ -81,31 +91,25 @@ def support_footprints(pts: torch.Tensor, valid: torch.Tensor, desk=None, discs=
     return fd, fk
 
 
-def support_lift_parts(pts: torch.Tensor, valid: torch.Tensor, desk=None, discs=None) -> dict:
-    """Reference pose vertices pts (n,V,3) (env-local) · valid (n,V) -> per source (`LIFT_SOURCES`), the minimal lift
-    (n,)
-    ≥ 0 that removes the support penetration.
+def support_lift_and_clearance(
+    pts: torch.Tensor, valid: torch.Tensor, desk=None, discs=None
+) -> tuple[dict, torch.Tensor]:
+    """Single-pass computation of support lift parts (`support_lift_parts`) and raw support gap (`support_clearance`).
 
-    For one support (footprint F · slab [bottom, top]): when the z range of the vertices inside F overlaps the slab
-    (lowest < top and highest > bottom), penetration = top − (lowest z inside F), otherwise 0 (floating above the slab
-    or entirely below it). Objects buried deeper than the slab thickness are caught too.
-    desk  = (x0, x1, y0, y1, top, bottom): the desk collision box · None = no desk
-    discs = {x, y, r, top, on · own: (n,K) · h}: discs standing in the physics (on) (slab [top − h, top] · footprint =
-            inside the radius). own = whether the owner statement is this object's side (required); penetration of
-            on & ~own slots is counted separately as FOREIGN.
-    Limit (approximation): the footprint test uses vertices, so a floor wider than the disc with its corners outside the
-    disc reads as 0 penetration for that disc.
+    Reuses footprints and per-support min/max z so `pin_pose` never rotates the collision hull twice.
     """
     z = pts[..., 2]
     inf = torch.full_like(z, float("inf"))
     zero = torch.zeros(pts.shape[0], device=pts.device, dtype=pts.dtype)
     out = {k: zero.clone() for k in LIFT_SOURCES + (FOREIGN,)}
+    gap = torch.full((pts.shape[0],), float("inf"), device=pts.device, dtype=pts.dtype)
     f, fk = support_footprints(pts, valid, desk, discs)
     if f is not None:
         top, bot = float(desk[4]), float(desk[5])
         lo = torch.where(f, z, inf).amin(dim=1)
         hi = torch.where(f, z, -inf).amax(dim=1)
         out["desk"] = torch.where((lo < top) & (hi > bot), top - lo, torch.zeros_like(lo))
+        gap = torch.minimum(gap, lo - top)
     if fk is not None:
         top = discs["top"]  # (n,K)
         zz = z[..., None].expand_as(fk)
@@ -114,7 +118,14 @@ def support_lift_parts(pts: torch.Tensor, valid: torch.Tensor, desk=None, discs=
         pen = torch.where((lo < top) & (hi > top - discs["h"]), top - lo, torch.zeros_like(lo))
         out["disc"] = pen.amax(dim=1)
         out[FOREIGN] = torch.where(discs["own"], torch.zeros_like(pen), pen).amax(dim=1)
-    return out
+        gap = torch.minimum(gap, (lo - top).amin(dim=1))
+    return out, gap
+
+
+def support_lift_parts(pts: torch.Tensor, valid: torch.Tensor, desk=None, discs=None) -> dict:
+    """Reference pose vertices pts (n,V,3) (env-local) · valid (n,V) -> per source (`LIFT_SOURCES`), the minimal lift
+    (n,) ≥ 0 that removes the support penetration."""
+    return support_lift_and_clearance(pts, valid, desk, discs)[0]
 
 
 # ── Scene geometry (live stage, read once and cached on the env) ──
@@ -401,6 +412,112 @@ def write_slots(env, env_ids: torch.Tensor, names: list, pose: torch.Tensor) -> 
 # ── Owner ──
 
 
+def _pin_pose_chunks(P, valid, a, p, q, desk, discs, need_gap: bool) -> tuple[dict, torch.Tensor | None]:
+    """Chunked single-pass hull rotation returning (parts, raw_gap | None)."""
+    n = len(a)
+    n_discs = 0 if discs is None else int(discs["x"].shape[1])
+    chunk = pin_chunk_size(int(P.shape[1]), n_discs)
+    parts = {k: torch.zeros(n, device=p.device, dtype=p.dtype) for k in LIFT_SOURCES + (FOREIGN,)}
+    raw_gap = torch.full((n,), float("inf"), device=p.device, dtype=p.dtype) if need_gap else None
+    for s0 in range(0, n, chunk):
+        sl = slice(s0, s0 + chunk)
+        pts = quat_apply_wxyz(q[sl, None, :], P[a[sl]]) + p[sl, None, :]
+        dk = None if discs is None else {k: v[sl] for k, v in discs.items()}
+        if need_gap:
+            cp, cg = support_lift_and_clearance(pts, valid[a[sl]], desk, dk)
+            raw_gap[sl] = cg
+        else:
+            cp = support_lift_parts(pts, valid[a[sl]], desk, dk)
+        for k, v in cp.items():
+            parts[k][sl] = v
+    return parts, raw_gap
+
+
+def _build_pin_table(env, side: str, obj) -> dict | None:
+    """Precompute static (C, T) lift/lower tables once when the scene has static per-env clips and a ref table."""
+    tm = getattr(env, "trajectory_manager", None)
+    tbl_ref = getattr(tm, "_ref_table", None) if tm is not None else None
+    if not hasattr(env, "scene") or tbl_ref is None or not getattr(tm, "_static_clips", False):
+        return None
+    P, valid, A = object_geometry(env, obj)
+    n_clips, T = int(tm.num_clips), int(tbl_ref["T"])
+    all_envs = torch.arange(int(env.num_envs), device=tm.clip_ids.device, dtype=torch.long)
+    env_clips = tm.clip_ids
+    env_assets = all_envs % A
+    # Verify every clip maps to a single unique collision asset index across all envs.
+    clip_asset = torch.full((n_clips,), -1, device=env_clips.device, dtype=torch.long)
+    clip_asset.scatter_(0, env_clips, env_assets)
+    if bool((clip_asset[env_clips] != env_assets).any()) or bool((clip_asset < 0).any()):
+        return None
+    desk = desk_box(env)
+    st = support_disc_state(env)
+    discs = None
+    if st is not None:
+        if f"own_{side}" not in st:
+            st[f"own_{side}"] = torch.tensor([[o in (side, "both") for o in r] for r in st["owner"]]).to(
+                st["table"].device
+            )
+        w = st["table"]  # (C, K, 4)
+        own = st[f"own_{side}"]
+        discs = {
+            "x": w[..., 0].repeat_interleave(T, dim=0),
+            "y": w[..., 1].repeat_interleave(T, dim=0),
+            "top": w[..., 2].repeat_interleave(T, dim=0),
+            "r": w[..., 3].repeat_interleave(T, dim=0),
+            "on": ((w[..., 2] > -5.0) & own).repeat_interleave(T, dim=0),
+            "own": own.repeat_interleave(T, dim=0),
+            "h": st["h"].repeat_interleave(T, dim=0),
+        }
+    p_all = tbl_ref["state"][f"{side}_obj_pos"]  # (C*T, 3)
+    q_all = tbl_ref["state"][f"{side}_obj_quat"]  # (C*T, 4)
+    a_all = clip_asset.repeat_interleave(T)
+    said = getattr(getattr(env, "cfg", None), FL.CFG_KEY, None)
+    has_ft = bool(said and side in said)
+    parts, raw_gap = _pin_pose_chunks(P, valid, a_all, p_all, q_all, desk, discs, need_gap=has_ft)
+    foreign = parts.pop(FOREIGN) * 1000.0
+    if discs is not None and bool((foreign > 0).any()):
+        raise RuntimeError(
+            f"{MARK} {side}: foreign slot lift >0 {int((foreign > 0).sum())} max "
+            f"{float(foreign.max()):.2f} mm — a foreign disc the physics never touches was used as support"
+        )
+    lift = torch.stack([parts[k] for k in LIFT_SOURCES]).amax(dim=0)
+    if has_ft:
+        ft_clip = torch.tensor(said[side], dtype=torch.long, device=p_all.device)
+        ft_all = ft_clip.repeat_interleave(T)
+        fr_all = torch.arange(T, device=p_all.device, dtype=torch.long).repeat(n_clips)
+        low = FL.lower_amount(raw_gap + lift, fr_all, ft_all)
+    else:
+        low = torch.zeros_like(lift)
+    out = {
+        "T": T,
+        "lift": lift.view(n_clips, T),
+        "low": low.view(n_clips, T),
+        "parts": {k: parts[k].view(n_clips, T) for k in LIFT_SOURCES},
+    }
+    if p_all.is_cuda:
+        torch.cuda.empty_cache()
+    return out
+
+
+def _log_first_pin(env, ids, side, obj, lift, parts, low, discs, raw_on, foreign) -> None:
+    said = env.__dict__.setdefault("_pin_said", set())
+    tag = (obj.cfg.prim_path, side)
+    if tag not in said and ids.numel() > 0:
+        said.add(tag)
+        mm, j = lift * 1000.0, int(torch.argmax(lift))
+        top = f" · max {float(mm[j]):.1f} mm (env {int(ids[j])} clip {int(env.trajectory_manager.clip_ids[ids[j]])})"
+        n_excl = 0 if discs is None else int((raw_on & ~discs["own"]).sum())
+        n_for = 0 if foreign is None else int((foreign > 0).sum())
+        max_for = 0.0 if foreign is None or not foreign.numel() else float(foreign.max())
+        print(
+            f"{MARK} first pin {side}: env {ids.numel()} · support penetration lift >0 {int((mm > 0).sum())} · "
+            f">5 mm {int((mm > 5.0).sum())}{top if bool((mm > 0).any()) else ''} · sources {lift_sources_text(parts)} "
+            f"· foreign discs excluded (env,slot) {n_excl} · "
+            f"foreign slot lift >0 {n_for} max {max_for:.2f} · {FL.lowered_text(low)}",
+            flush=True,
+        )
+
+
 def pin_pose(env, ids: torch.Tensor, frames: torch.Tensor, side: str, obj, ref: dict | None = None) -> tuple:
     """Pin pose of the `side` object for ids: (pos (n,3) env-local · quat (n,4) wxyz · lift (n,) m · parts {source: (n,)
     m}).
@@ -410,22 +527,34 @@ def pin_pose(env, ids: torch.Tensor, frames: torch.Tensor, side: str, obj, ref: 
     if ref is None:
         ref = env.trajectory_manager.get_reference_state_for_envs(ids, frames)
     p, q = ref[f"{side}_obj_pos"], ref[f"{side}_obj_quat"]
+    tables = env.__dict__.setdefault("_pin_tables", {})
+    tag = (obj.cfg.prim_path, side)
+    if tag not in tables:
+        tables[tag] = _build_pin_table(env, side, obj)
+    tbl = tables[tag]
+    if tbl is not None:
+        ci = env.trajectory_manager.clip_ids[ids].clamp(max=tbl["lift"].shape[0] - 1)
+        fr = frames.clamp(min=0, max=tbl["T"] - 1)
+        lift, low = tbl["lift"][ci, fr], tbl["low"][ci, fr]
+        parts = {k: v[ci, fr] for k, v in tbl["parts"].items()}
+        pos = p.clone()
+        pos[:, 2] = pos[:, 2] + lift - low
+        if tag not in env.__dict__.setdefault("_pin_said", set()) and ids.numel() > 0:
+            discs = support_disc_rows(env, ids, side)
+            raw_on = None if discs is None else discs["on"]
+            _log_first_pin(env, ids, side, obj, lift, parts, low, discs, raw_on, None)
+        return pos, q, lift, parts
+
     P, valid, A = object_geometry(env, obj)
-    a = ids.long() % A  # with A > num_envs only num_envs assets are read; ids < num_envs keeps it in range
+    a = ids.long() % A
     desk, discs = desk_box(env), support_disc_rows(env, ids, side)
-    if (
-        discs is not None
-    ):  # a disc owned by the other side never touches this object in the physics: drop it from the supports
+    raw_on = None
+    if discs is not None:
         raw_on, discs["on"] = discs["on"], discs["on"] & discs["own"]
-    parts = {k: torch.zeros(len(ids), device=p.device, dtype=p.dtype) for k in LIFT_SOURCES + (FOREIGN,)}
-    for s0 in range(0, len(ids), PIN_CHUNK):  # transient memory cap for a 4096-env reset (PIN_CHUNK)
-        sl = slice(s0, s0 + PIN_CHUNK)
-        pts = quat_apply_wxyz(q[sl, None, :], P[a[sl]]) + p[sl, None, :]
-        dk = None if discs is None else {k: v[sl] for k, v in discs.items()}
-        for k, v in support_lift_parts(pts, valid[a[sl]], desk, dk).items():
-            parts[k][sl] = v
+    ft = FL.first_touch(env, ids, side)
+    parts, raw_gap = _pin_pose_chunks(P, valid, a, p, q, desk, discs, need_gap=ft is not None)
     foreign = parts.pop(FOREIGN) * 1000.0
-    if bool((foreign > 0).any()):
+    if discs is not None and bool((foreign > 0).any()):
         raise RuntimeError(
             f"{MARK} {side}: foreign slot lift >0 {int((foreign > 0).sum())} max "
             f"{float(foreign.max()):.2f} mm — a foreign disc the physics never touches was used as support"
@@ -433,22 +562,9 @@ def pin_pose(env, ids: torch.Tensor, frames: torch.Tensor, side: str, obj, ref: 
     lift = torch.stack([parts[k] for k in LIFT_SOURCES]).amax(dim=0)
     pos = p.clone()
     pos[:, 2] = pos[:, 2] + lift
-    low = FL.lower(env, ids, frames, side, obj, pos, q)  # S-float-settle: onto the desk or disc before the touch
+    low = FL.lower_amount(raw_gap + lift, frames, ft) if ft is not None else torch.zeros_like(lift)
     pos[:, 2] = pos[:, 2] - low
-    said = env.__dict__.setdefault("_pin_said", set())
-    tag = (obj.cfg.prim_path, side)
-    if tag not in said and ids.numel() > 0:
-        said.add(tag)
-        mm, j = lift * 1000.0, int(torch.argmax(lift))
-        top = f" · max {float(mm[j]):.1f} mm (env {int(ids[j])} clip {int(env.trajectory_manager.clip_ids[ids[j]])})"
-        print(
-            f"{MARK} first pin {side}: env {ids.numel()} · support penetration lift >0 {int((mm > 0).sum())} · "
-            f">5 mm {int((mm > 5.0).sum())}{top if bool((mm > 0).any()) else ''} · sources {lift_sources_text(parts)} "
-            f"· "
-            f"foreign discs excluded (env,slot) {0 if discs is None else int((raw_on & ~discs['own']).sum())} · "
-            f"foreign slot lift >0 {int((foreign > 0).sum())} max {float(foreign.max()):.2f} · {FL.lowered_text(low)}",
-            flush=True,
-        )
+    _log_first_pin(env, ids, side, obj, lift, parts, low, discs, raw_on, foreign)
     return pos, q, lift, parts
 
 

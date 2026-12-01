@@ -72,8 +72,8 @@ def assert_checkpoint_finite(ck: dict, where: str, path: str) -> None:
     print(f"  [CKPT_FINITE] {where}: {n} float tensors finite ✓", flush=True)
 
 
-def _agent_tensors(agent):
-    """(name, tensor) of the policy/value parameters and the preprocessors' running statistics."""
+def _policy_value_params(agent):
+    """(name, parameter) of the policy/value modules (mutated in-place, safe to cache)."""
     seen = set()
     for role in ("policy", "value"):
         mod = getattr(agent, role, None)
@@ -82,6 +82,10 @@ def _agent_tensors(agent):
         seen.add(id(mod))
         for k, p in mod.named_parameters():
             yield f"{role}.{k}", p
+
+
+def _live_preprocessor_stats(agent):
+    """Live (name, tensor) of running_mean/running_variance (rebound on every train=True update)."""
     for role in ("_state_preprocessor", "_value_preprocessor"):
         pre = getattr(agent, role, None)
         for attr in ("running_mean", "running_variance"):
@@ -91,16 +95,38 @@ def _agent_tensors(agent):
 
 
 def agent_nonfinite(agent) -> list[tuple[str, int, int]]:
-    """[] when every policy/value parameter and preprocessor running stat is finite (one reduction, one sync)."""
-    ts = list(_agent_tensors(agent))
-    if not ts:
-        raise RuntimeError("[NONFINITE_GUARD] the agent has no policy/value parameters — nothing to check")
-    dev = ts[0][1].device  # one stack needs one device — .to() is a no-op when the tensors already share it
-    if bool(torch.stack([torch.isfinite(t.detach()).all().to(dev) for _, t in ts]).all()):
+    """[] when every policy/value parameter and live preprocessor stat is finite (fused foreach inf-norm, 1 sync)."""
+    cached = getattr(agent, "_nonfinite_param_cache", None)
+    if cached is None:
+        pts = list(_policy_value_params(agent))
+        if not pts:
+            raise RuntimeError("[NONFINITE_GUARD] the agent has no policy/value parameters — nothing to check")
+        groups: dict[tuple, list[torch.Tensor]] = {}
+        for _, p in pts:
+            dp = p.detach()
+            groups.setdefault((dp.device, dp.dtype), []).append(dp)
+        cached = (pts, groups, pts[0][1].device)
+        agent._nonfinite_param_cache = cached
+    pts, param_groups, dev = cached
+    pre_ts = list(_live_preprocessor_stats(agent))
+    norms = [
+        torch.isfinite(torch.stack(torch._foreach_norm(grp, ord=float("inf")))).all().to(dev)
+        for grp in param_groups.values()
+    ]
+    if pre_ts:
+        pre_groups: dict[tuple, list[torch.Tensor]] = {}
+        for _, t in pre_ts:
+            dt = t.detach()
+            pre_groups.setdefault((dt.device, dt.dtype), []).append(dt)
+        norms.extend(
+            torch.isfinite(torch.stack(torch._foreach_norm(grp, ord=float("inf")))).all().to(dev)
+            for grp in pre_groups.values()
+        )
+    if bool(torch.stack(norms).all()):
         return []
     return [
         (k, int((~torch.isfinite(t.detach())).sum()), t.numel())
-        for k, t in ts
+        for k, t in (*pts, *pre_ts)
         if not bool(torch.isfinite(t.detach()).all())
     ]
 
@@ -133,6 +159,11 @@ def check_after_update(agent, timestep: int, rollouts: int, ckpt_path_at) -> Non
     call, or None) is asked only when something is non-finite."""
     if (timestep + 1) % rollouts:
         return
+    # Under intra-GPU MPS Rank-0 bridge, rank 0 runs the sole PPO update and checks finiteness on the exact weights
+    # broadcast to peer ranks; skip redundant per-worker checks on rank > 0.
+    bridge = getattr(agent, "_mps_bridge", None)
+    if bridge is not None and not bridge.is_rank0:
+        return
     iteration = (timestep + 1) // rollouts
     if not getattr(check_after_update, "_armed", False):
         check_after_update._armed = True
@@ -144,6 +175,9 @@ def check_after_update(agent, timestep: int, rollouts: int, ckpt_path_at) -> Non
     bad = agent_nonfinite(agent)
     if not bad:
         return
+    from dexengine.rl.train.async_ckpt import discard_pending_checkpoint
+
+    discard_pending_checkpoint(agent)
     print(
         f"\n[NONFINITE_UPDATE] iter={iteration}: non-finite tensors after the update {len(bad)} — first {bad[:4]}",
         flush=True,

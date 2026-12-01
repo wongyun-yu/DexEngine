@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import numpy as np
 
@@ -73,6 +74,26 @@ class TrajFile:
         return self.states[o : o + n]
 
 
+_LOAD_CACHE: dict = {}
+_LOAD_LOCK = threading.Lock()
+_LOAD_MAX = 8
+
+
 def load(path: str) -> TrajFile:
-    """Load a trajectory file."""
-    return TrajFile(path)
+    """Load a trajectory file (cached by realpath + mtime_ns + size to avoid repeated npz decompress)."""
+    real = os.path.realpath(path)
+    try:
+        st = os.stat(real)
+        key = (real, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return TrajFile(path)
+    with _LOAD_LOCK:
+        hit = _LOAD_CACHE.get(key)
+    if hit is not None:
+        return hit
+    tf = TrajFile(path)
+    with _LOAD_LOCK:
+        if len(_LOAD_CACHE) >= _LOAD_MAX:
+            _LOAD_CACHE.pop(next(iter(_LOAD_CACHE)))
+        _LOAD_CACHE[key] = tf
+    return tf

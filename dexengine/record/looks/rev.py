@@ -21,6 +21,7 @@ Strings in measured / exposure / rerender land in episode lines and keep their e
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from dexengine.core.errors import InputMissingError
@@ -268,12 +269,20 @@ def settle_gate(rig, T: dict, extra: dict | None, gate, fps: float, tm: dict) ->
             f"{LOOK.MARK} brightness gate d_gate {LOOK_REV['d_gate']!r} · gate {gate!r} — post and None|random only"
         )
     rq = g.get("redraw") or {}  # re-render (looks.redraw): next look-D exposure
+    allow_abort = (
+        bool(g.pop("allow_early_abort", False)) and os.environ.get("DEXENGINE_BRIGHTNESS_EARLY_ABORT", "1") != "0"
+    )
     ev = float(rq["d_ev"]) if gate is None and rq.get("kind") == "d_ev" else LOOK_REV["d_ev"]
     set_exposure(ev if gate is None else 0.0)
 
-    def tap(i: int, cap: dict) -> None:
-        if i == fr:
-            g.update(d_post(cap["egoL"], how, ev) if gate is None else r_post(cap["egoL"], how), gate_s=0.0)
+    def tap(i: int, cap: dict) -> bool:
+        if i != fr:
+            return False
+        res = d_post(cap["egoL"], how, ev) if gate is None else r_post(cap["egoL"], how)
+        g.update(res, gate_s=0.0)
+        rr = (res.get("exposure") or {}).get("rerender") if gate is None else res.get("rerender")
+        listed = bool(rr and rr.get("next_ev") is not None) if gate is None else bool(rr)
+        return bool(allow_abort and listed)
 
     return look_settle, extra, tap
 
@@ -347,6 +356,33 @@ def _park(out: Path, ep: dict, rnd: Path, j: int) -> Path:
     return dst
 
 
+def _redraw_full_best(run, out: Path, pp: dict, tag: str, ep: dict, rnd: Path, tries: list, sums: list, best: int):
+    """When all attempts were out of range and the closest winner aborted early, re-render that winner in full."""
+    last = len(tries) - 1
+    _park(out, ep, rnd, last)
+    j_full = last + 1
+    t_full = f"{tag}.r{j_full}"
+    full_pp = dict(pp, per_look="fixed", brightness_force_full=True)
+    if tries[best]["req"] is not None:
+        full_pp["redraw"] = dict(tries[best]["req"], attempt=j_full)
+    else:
+        full_pp.pop("redraw", None)
+    g_full = run(t_full, full_pp)
+    meta = json.loads((out / ep["traj"] / ep["look"] / "render_meta.json").read_text())
+    tries.append(
+        {
+            "j": j_full,
+            "req": tries[best]["req"],
+            "luma": _look(meta)["measured"]["luma_mean"],
+            "dist": dist(meta),
+            "tag": t_full,
+            "aborted": False,
+        }
+    )
+    sums.append(g_full)
+    return j_full
+
+
 def redraw_after(run, out: Path, pp: dict, tag: str, g: dict) -> dict:
     """After one drawn session (pp = one-episode plan, tag, its summary g): re-render while the episode is listed.
     run(tag, plan) runs one session and returns its summary. Returns the kept attempt's summary plus the redraw record
@@ -360,7 +396,16 @@ def redraw_after(run, out: Path, pp: dict, tag: str, g: dict) -> dict:
     rq = ask(meta)
     if rq is None:
         return g
-    tries = [{"j": 0, "req": None, "luma": _look(meta)["measured"]["luma_mean"], "dist": dist(meta), "tag": tag}]
+    tries = [
+        {
+            "j": 0,
+            "req": None,
+            "luma": _look(meta)["measured"]["luma_mean"],
+            "dist": dist(meta),
+            "tag": tag,
+            "aborted": bool(meta.get("probe_aborted")),
+        }
+    ]
     par = out / REDRAW_DIR / ep["traj"] / ep["look"]
     rnd = par / f"round{len(list(par.glob('round*')))}"
     sums = [g]
@@ -370,7 +415,16 @@ def redraw_after(run, out: Path, pp: dict, tag: str, g: dict) -> dict:
         t = f"{tag}.r{j}"
         sums.append(run(t, dict(pp, per_look="fixed", redraw=dict(rq, attempt=j))))
         meta = json.loads((d / "render_meta.json").read_text())
-        tries.append({"j": j, "req": rq, "luma": _look(meta)["measured"]["luma_mean"], "dist": dist(meta), "tag": t})
+        tries.append(
+            {
+                "j": j,
+                "req": rq,
+                "luma": _look(meta)["measured"]["luma_mean"],
+                "dist": dist(meta),
+                "tag": t,
+                "aborted": bool(meta.get("probe_aborted")),
+            }
+        )
         print(
             f"{REDRAW_MARK} try {j} {ep['traj']}/{ep['look']} · {rq['kind']} {rq.get('k', rq.get('d_ev'))} · "
             f"luma {tries[-1]['luma']} · {'in range' if tries[-1]['dist'] == 0 else 'out of range'}",
@@ -382,7 +436,10 @@ def redraw_after(run, out: Path, pp: dict, tag: str, g: dict) -> dict:
             rq = ask(meta)
     best = min(range(len(tries)), key=lambda k: (tries[k]["dist"], k))
     last = len(tries) - 1
-    if best != last:
+    if tries[best]["aborted"]:
+        best = _redraw_full_best(run, out, pp, tag, ep, rnd, tries, sums, best)
+        last = len(tries) - 1
+    elif best != last:
         _park(out, ep, rnd, last)
         (rnd / f"try{best}").rename(d)
     # why lands in the redraw record
@@ -400,7 +457,7 @@ def redraw_after(run, out: Path, pp: dict, tag: str, g: dict) -> dict:
         "why": why,
         "rule": LOOK_REV["name"],
         "at": str(rnd),
-        "exhausted": tries[-1]["dist"] > 0,
+        "exhausted": tries[best]["dist"] > 0,
     }
     return dict(sums[best], redraw=[rec], redraw_sessions=last)
 

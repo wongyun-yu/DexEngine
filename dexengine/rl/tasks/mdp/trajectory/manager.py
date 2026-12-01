@@ -197,6 +197,14 @@ class TrajectoryManager(WristPoseMixin, BodyPositionMixin, BodyLoadMixin, ClipCl
         self.clip_lengths = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self._static_clips = bool(getattr(cfg, "static_clip_assignment", False))
         if self._static_clips:
+            from dexengine.rl.tasks import env_flags  # noqa: PLC0415
+
+            ws = env_flags.distributed_world_size()
+            if ws > 1 and self._loader.num_clips > num_envs:
+                raise ValueError(
+                    f"[TrajectoryManager] static clip assignment has {self._loader.num_clips} clips > per-rank "
+                    f"num_envs={num_envs} (WORLD_SIZE={ws}); lower MPS_WORKERS or increase NE so every clip is bound"
+                )
             self.clip_ids = torch.arange(num_envs, device=self.device) % self._loader.num_clips
             self.clip_lengths = self._loader.get_clip_lengths(self.clip_ids)
             print(

@@ -143,7 +143,7 @@ def list_sequence_dirs(data_dir: str, sequence_filter: str | None) -> list[str]:
         full = os.path.join(data_dir, entry)
         if not os.path.isdir(full):
             continue
-        if sequence_filter is not None and sequence_filter not in entry:
+        if sequence_filter is not None and entry != sequence_filter:
             continue
         if find_body_positions_file(full) is not None or (
             sequence_filter is None and os.path.isfile(os.path.join(full, "task_info.json"))
@@ -293,7 +293,7 @@ def _parse_args():
         required=True,
         help="Output directory for per-clip .npz files (required — no default).",
     )
-    parser.add_argument("--sequence", type=str, default=None, help="Optional substring filter on sequence name.")
+    parser.add_argument("--sequence", type=str, default=None, help="Only the sequence with exactly this name.")
     parser.add_argument(
         "--side", type=str, default="right", choices=["right", "left"], help="Which hand palm to export. Default: right"
     )
@@ -366,7 +366,13 @@ def main() -> None:
             if args.skip_fresh and why is None:
                 fresh += 1
                 continue
-            np.savez(out_path, positions=positions, quaternions=quaternions)
+            tmp_path = f"{out_path}.tmp.{os.getpid()}.npz"
+            try:
+                np.savez(tmp_path, positions=positions, quaternions=quaternions)
+                os.replace(tmp_path, out_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
         except Exception as e:  # noqa: BLE001 — one sequence's failure is recorded; the batch goes on
             failed.append((seq_name, str(e)))
             print(f"  [{i + 1}/{len(seq_names)}] {seq_name}: FAILED ({e})")

@@ -93,8 +93,8 @@ class TacoEvalSceneCfg(InteractiveSceneCfg):
     physical interaction.
     """
 
-    # Visual floor -- 20x20m, no material of its own: training and judging draw nothing, and the one canonical look
-    # (record.looks.look_d.apply) binds its floor material before any frame is drawn.
+    # Visual floor -- 20x20m, no material of its own: look D (record.looks.look_d, applied to every env by the scene
+    # build before physics starts — rl.env_setup.scene_look) binds its floor material.
     # The walnut cloud MDL it carried was never seen.
     floor = AssetBaseCfg(
         prim_path="/World/Floor",
@@ -207,8 +207,8 @@ class TacoEvalSceneCfg(InteractiveSceneCfg):
         ),
     )
 
-    # Lights — a grey dome without texture (colour and intensity: cfg/constants.py); the canonical look
-    # (record.looks.look_d.apply) turns it off and lights the room with its ceiling panels.
+    # Lights — a grey dome without texture (colour and intensity: cfg/constants.py); look D (record.looks.look_d,
+    # every env's scene build) turns it off and lights the room with its ceiling panels.
     light = AssetBaseCfg(
         prim_path="/World/light",
         spawn=sim_utils.DomeLightCfg(

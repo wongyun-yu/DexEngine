@@ -19,7 +19,7 @@ from dexengine.rl.tasks.mdp.rewards.contact_base import (
     load_object_surface_points,
     resolve_tip_body_ids,
     resolve_tip_offsets_tensor,
-    surf_pts_for,
+    surf_pts_and_clips_for,
     tip_sites_w,
     tip_to_surface_dist,
 )
@@ -50,6 +50,7 @@ class ContactMatchBase(ManagerTermBase):
         self._hand_key = f"{self._side}_hand" if f"{self._side}_hand" in env.scene.keys() else "robot"  # noqa: SIM118  — InteractiveScene has no __contains__
         hand = env.scene[self._hand_key]
         self._tip_body_ids = resolve_tip_body_ids(hand, self._side)
+        self._tip_body_ids_t = torch.tensor(self._tip_body_ids, device=env.device, dtype=torch.long)
         # Tip-site offsets (SharpA: ~2.6 cm DP-origin -> physical tip; None = origins,
         # byte-identical RH56F1 path). Resolved ONCE here; consumed by _tip_positions_w.
         self._tip_offsets = resolve_tip_offsets_tensor(hand, self._side, env.device)
@@ -136,7 +137,7 @@ class ContactMatchBase(ManagerTermBase):
         """(N,5,3) WORLD fingertip SITE positions — THE single source for every
         object-distance quantity in this class. SharpA: DP origin + R·offset
         (physical pad tip); RH56F1/zero offsets: exactly the body origins."""
-        return tip_sites_w(env.scene[self._hand_key], self._tip_body_ids, self._tip_offsets)
+        return tip_sites_w(env.scene[self._hand_key], self._tip_body_ids_t, self._tip_offsets)
 
     def _robot_tip_dist(self, env: ManagerBasedRLEnv, tips_w: torch.Tensor | None = None) -> torch.Tensor:
         """Live (N,5) robot fingertip-SITE -> object surface distance (meters).
@@ -148,7 +149,8 @@ class ContactMatchBase(ManagerTermBase):
         obj = env.scene[self._object_key]
         if tips_w is None:
             tips_w = self._tip_positions_w(env)  # (N,5,3) WORLD
-        return tip_to_surface_dist(tips_w, obj, surf_pts_for(self, env))  # (N,5) meters
+        surf, cids = surf_pts_and_clips_for(self, env)
+        return tip_to_surface_dist(tips_w, obj, surf, clip_ids=cids)  # (N,5) meters
 
     # ------------------------------------------------------------------
     # witness_obj GT-target machinery (RewardGraspTargetSoft / RewardApproachSoft).
@@ -193,25 +195,48 @@ class ContactMatchBase(ManagerTermBase):
         hi = self._ref_end[cid] - margins.unsqueeze(0)  # (N,5)
         return af, will, gfirst, rstart, hi
 
-    def _robot_hand_force_vec(self, env: ManagerBasedRLEnv) -> torch.Tensor:
-        """(N,3) HAND-applied force ON the object, WORLD frame.
-
-        ``force_matrix_w`` reports the contact force ON the fingertip FROM the
-        object (object-on-finger). By Newton's 3rd law the hand-on-object force
-        is the NEGATIVE of the per-finger sum. (Sign asserted/logged once.)
-        Reuses the 5 per-fingertip object-filtered sensors (table excluded).
-        """
+    def _ensure_obj_sensors(self, env: ManagerBasedRLEnv):
         if self._obj_sensors is None:
-            _ = self._robot_obj_force_mag(env)  # resolves + caches self._obj_sensors (raises if absent)
+            names = OBJ_SENSOR_NAMES[self._side]
+            missing = [nm for nm in names if nm not in env.scene.keys()]  # noqa: SIM118  — InteractiveScene has no __contains__
+            if missing:
+                raise RuntimeError(
+                    f"Object-filtered contact gate needs per-fingertip ContactSensors "
+                    f"{names} but the scene is missing {missing}. Add 5 single-body "
+                    f"ContactSensorCfgs (one per fingertip body, filter "
+                    f"'{{ENV_REGEX_NS}}/Object/base_link') to this scene cfg — a "
+                    f"single multi-body hand sensor cannot populate force_matrix_w in "
+                    f"multi-env (PhysX filter cardinality)."
+                )
+            self._obj_sensors = [env.scene[nm] for nm in names]
+        return self._obj_sensors
+
+    def _robot_obj_force_bundle(self, env: ManagerBasedRLEnv) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-step cached (vecs_per_tip (N,5,3), mag (N,5), hand_on_obj_vec (N,3)) shared across contact terms."""
+        sensors = self._ensure_obj_sensors(env)
+        step = int(getattr(env, "common_step_counter", 0))
+        vers = tuple(
+            (id(fm), fm._version) if (fm := s.data.force_matrix_w) is not None else None for s in sensors
+        )
+        key = (step, vers)
+        attr = f"_obj_force_bundle_{self._side}"
+        cached = getattr(env, attr, None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         vecs = []
-        for sensor in self._obj_sensors:
-            fmat = sensor.data.force_matrix_w  # (N,1,F,3) object-on-finger | None
-            if fmat is None:
-                vecs.append(torch.zeros((env.num_envs, 3), device=env.device))
-            else:
-                vecs.append(fmat.sum(dim=(1, 2)))  # (N,3)
-        obj_on_finger = torch.stack(vecs, dim=1).sum(dim=1)  # (N,3) sum over fingers
-        F_hand_on_obj = -obj_on_finger  # Newton's 3rd law
+        for s in sensors:
+            fm = s.data.force_matrix_w
+            vecs.append(torch.zeros((env.num_envs, 3), device=env.device) if fm is None else fm.sum(dim=(1, 2)))
+        per_tip = torch.stack(vecs, dim=1)  # (N, 5, 3) object-on-finger
+        mag = per_tip.norm(dim=-1)  # (N, 5)
+        hand_on_obj = -per_tip.sum(dim=1)  # (N, 3) Newton's 3rd law
+        bundle = (per_tip, mag, hand_on_obj)
+        setattr(env, attr, (key, bundle))
+        return bundle
+
+    def _robot_hand_force_vec(self, env: ManagerBasedRLEnv) -> torch.Tensor:
+        """(N,3) HAND-applied force ON the object, WORLD frame (reuses shared per-step force bundle)."""
+        _, _, F_hand_on_obj = self._robot_obj_force_bundle(env)
         if not self._force_sign_logged:
             f0 = F_hand_on_obj[0].detach().cpu().numpy()
             print(
@@ -255,8 +280,8 @@ class ContactMatchBase(ManagerTermBase):
         F = self._robot_hand_force_vec(env)  # (N,3) hand->object, world
         ref_now = tm.get_reference_state(elen)[f"{self._side}_obj_pos"]
         ks = max(1, int(round(self._force_k * self._slowdown)))  # advance ~k effective frames
-        ref_fut = tm.get_reference_state(elen + ks)[f"{self._side}_obj_pos"]
-        ref_prv = tm.get_reference_state((elen - ks).clamp(min=0))[f"{self._side}_obj_pos"]
+        ref_fut = tm.get_reference_state(elen, frame_offset=ks)[f"{self._side}_obj_pos"]
+        ref_prv = tm.get_reference_state(elen, frame_offset=-ks)[f"{self._side}_obj_pos"]
         # The gate is as before: only **frames where the reference moves** (static stretches excluded). Only the
         # direction changes below.
         d_travel = ref_fut - ref_now
@@ -325,36 +350,9 @@ class ContactMatchBase(ManagerTermBase):
         return self._will_contact[self._traj_mgr.clip_ids]  # (N,5) bool
 
     def _robot_obj_force_mag(self, env: ManagerBasedRLEnv) -> torch.Tensor:
-        """(N,5) per-fingertip OBJECT-filtered contact force magnitude (Newtons).
-
-        Reads the 5 single-body per-fingertip contact sensors (``OBJ_SENSOR_NAMES``),
-        each filtering ``/Object/base_link`` → ``force_matrix_w`` shape (N,1,n_filters,3).
-        A single multi-body hand sensor cannot populate force_matrix_w in multi-env
-        (PhysX filter-cardinality mismatch), so object-filtered force MUST come from
-        these per-fingertip sensors. Order: thumb, index, middle, ring, little.
-        """
-        if self._obj_sensors is None:
-            names = OBJ_SENSOR_NAMES[self._side]
-            missing = [nm for nm in names if nm not in env.scene.keys()]  # noqa: SIM118  — InteractiveScene has no __contains__
-            if missing:
-                raise RuntimeError(
-                    f"Object-filtered contact gate needs per-fingertip ContactSensors "
-                    f"{names} but the scene is missing {missing}. Add 5 single-body "
-                    f"ContactSensorCfgs (one per fingertip body, filter "
-                    f"'{{ENV_REGEX_NS}}/Object/base_link') to this scene cfg — a "
-                    f"single multi-body hand sensor cannot populate force_matrix_w in "
-                    f"multi-env (PhysX filter cardinality)."
-                )
-            self._obj_sensors = [env.scene[nm] for nm in names]
-        forces = []
-        for sensor in self._obj_sensors:
-            fmat = sensor.data.force_matrix_w  # (N,1,F,3) | None
-            if fmat is None:
-                forces.append(torch.zeros(env.num_envs, device=env.device))
-            else:
-                # sum contact-force vectors over body(1) + filter dims, then magnitude
-                forces.append(fmat.sum(dim=(1, 2)).norm(dim=-1))  # (N,)
-        return torch.stack(forces, dim=1)  # (N,5)
+        """(N,5) per-fingertip OBJECT-filtered contact force magnitude (Newtons), memoized per step."""
+        _, mag, _ = self._robot_obj_force_bundle(env)
+        return mag
 
     def _robot_force_contact(self, env: ManagerBasedRLEnv, f_min: float) -> torch.Tensor:
         """Per-fingertip OBJECT-filtered contact gate: force_matrix_w > f_min. (N,5) bool."""

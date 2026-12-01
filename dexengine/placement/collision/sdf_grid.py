@@ -90,23 +90,47 @@ def interp(g: dict, pw: np.ndarray) -> np.ndarray:
 
 
 def to_torch(g: dict, dev) -> dict:
-    """The grid as torch float64 tensors on dev (the input of interp_t)."""
+    """The grid as torch tensors on dev (FP64 reference + FP32 5D view for CUDA hardware grid_sample)."""
     import torch
 
     f64 = {"dtype": torch.float64, "device": dev}
-    return {
-        "lo": torch.tensor(g["lo"], **f64),
+    lo = torch.tensor(g["lo"], **f64)
+    dims = torch.tensor(g["dims"], dtype=torch.long, device=dev)
+    val = torch.tensor(g["val"], **f64)
+    out = {
+        "lo": lo,
         "h": float(g["h"]),
-        "dims": torch.tensor(g["dims"], dtype=torch.long, device=dev),
-        "val": torch.tensor(g["val"], **f64),
+        "dims": dims,
+        "val": val,
         "margin": float(g["margin"]),
     }
+    if val.is_cuda:
+        out["val_5d"] = val.float().permute(2, 1, 0)[None, None].contiguous()
+        out["lo_f32"] = lo.float()
+        out["hi_f32"] = (lo + float(g["h"]) * (dims - 1)).float()
+        out["dm1_f32"] = (dims - 1).float()
+    return out
 
 
 def interp_t(g: dict, pw):
-    """torch twin of interp (g from to_torch)."""
-    import torch
+    """torch twin of interp (g from to_torch); uses FP32 hardware grid_sample on CUDA."""
+    import os  # noqa: PLC0415
 
+    import torch
+    import torch.nn.functional as F
+
+    if pw.is_cuda and "val_5d" in g and os.environ.get("DEXENGINE_SDF_FP64", "0") != "1":
+        lead = pw.shape[:-1]
+        pw32 = pw.float().reshape(-1, 3)
+        u = (pw32 - g["lo_f32"]) / g["h"]
+        dm1 = g["dm1_f32"]
+        ok = ((u >= 0.0) & (u <= dm1)).all(-1)
+        gn = ((u / dm1) * 2.0 - 1.0).reshape(1, 1, 1, pw32.shape[0], 3)
+        out = F.grid_sample(g["val_5d"], gn, mode="bilinear", padding_mode="border", align_corners=True).reshape(-1)
+        far = g["margin"] + torch.linalg.norm(
+            torch.clamp(torch.maximum(g["lo_f32"] - pw32, pw32 - g["hi_f32"]), min=0.0), dim=-1
+        )
+        return torch.where(ok, out, far).to(pw.dtype).reshape(lead)
     u = (pw - g["lo"]) / g["h"]
     i0 = torch.floor(u).long()
     ok = ((i0 >= 0) & (i0 <= g["dims"] - 2)).all(-1)

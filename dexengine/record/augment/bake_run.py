@@ -6,6 +6,7 @@ fingerprint (AUG_CODE_FILES)."""
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,13 +15,17 @@ from pathlib import Path
 import numpy as np
 
 from dexengine.record.augment.bake import (
+    ENV_POOL_DIR,
+    ENV_POOL_KEY,
     MARK,
+    ExternalPool,
     Pool,
     alias_base,
     bake_env,
     base_kin,
     clip_ctx,
     die,
+    pool_env_key,
     seeds,
     step_specs,
     values,
@@ -121,7 +126,12 @@ def bake_all(src, shadow: Path, recs: list[dict], bundle: Path, jobs: int | None
     from dexengine.core import capacity  # noqa: PLC0415
 
     with capacity.sized("dexengine.record.augment.bake_run", len(todo), jobs) as cap:
-        pool = Pool(cap.workers, log_dir, capacity.child_env(cap.threads, env))
+        cenv = capacity.child_env(cap.threads, env)
+        ext_dir, ext_key = os.environ.get(ENV_POOL_DIR, ""), os.environ.get(ENV_POOL_KEY, "")
+        if ext_dir and ext_key == pool_env_key(cenv) and Path(ext_dir).is_dir() and any(Path(ext_dir).glob("*.sock")):
+            pool = ExternalPool(Path(ext_dir), cenv)
+        else:
+            pool = Pool(cap.workers, log_dir, cenv)
         t0 = time.time()
         try:
             with ThreadPoolExecutor(cap.workers) as ex:

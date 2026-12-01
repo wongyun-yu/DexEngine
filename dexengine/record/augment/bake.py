@@ -36,12 +36,14 @@ Markers: [AUG_BAKE] … · server pool [AUG_BAKE] pool …
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -65,6 +67,28 @@ VARIANT_S = 900
 #: env of the chain's final_guard ledger and the cross repair ledger: the augment does not write canonical ledgers
 #: (removed from the server and client env).
 NO_LEDGER_ENV = ("DEXENGINE_FINAL_GUARD_LEDGER", "DEXENGINE_XR_LEDGER")
+ENV_POOL_DIR = "DEXENGINE_AUG_BAKE_POOL"
+ENV_POOL_KEY = "DEXENGINE_AUG_BAKE_ENV_KEY"
+#: env keys stripped from bake_env() so parent pool pointers and canonical ledgers never diverge worker vs client env.
+NO_INHERIT_ENV = (*NO_LEDGER_ENV, ENV_POOL_DIR, ENV_POOL_KEY)
+_POOL_KEY_AXES = (
+    "DEXENGINE_DATASET",
+    "DEXENGINE_EMBODIMENT",
+    "DEXENGINE_SRC_LAYER",
+    "DEXENGINE_ACTIVE_SIDES",
+    "DEXENGINE_HAND",
+    "DEXENGINE_ARM",
+    "DEXENGINE_SCENE",
+    "DEXENGINE_MAIN_ROOT",
+    "CUDA_VISIBLE_DEVICES",
+    "DEXENGINE_BAKE_CPU",
+)
+
+
+def pool_env_key(env: dict) -> str:
+    """Stable hash of the bake env axes so a shared bundle Pool is reused only for exact-matching clips."""
+    parts = [f"{k}={env.get(k, '')}" for k in _POOL_KEY_AXES]
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
 
 
 def die(msg: str):
@@ -274,24 +298,26 @@ def alias_base(src, shadow: Path, name: str) -> list[str]:
     return made
 
 
-def bake_env(src, active: str, shadow: Path) -> dict:
+def bake_env(src, active: str, shadow: Path, base_env: dict | None = None) -> dict:
     """The same env the bake chain runs in: the canonical shell setup (env after sourcing canon_env.sh, thread counts,
     removed experiment variables) + the axes stage2 passes to the bake (dataset, emb, source layer, judge active side
-    mode, hand, arm). Canonical ledger env is removed."""
-    if os.environ.get("DEXENGINE_POOL_ROOT"):
+    mode, hand, arm). Canonical ledger and shared-pool pointer env vars are removed."""
+    src_env = os.environ if base_env is None else base_env
+    if src_env.get("DEXENGINE_POOL_ROOT"):
         die(
-            f"DEXENGINE_POOL_ROOT={os.environ['DEXENGINE_POOL_ROOT']}: the canonical bake clears this value "
+            f"DEXENGINE_POOL_ROOT={src_env['DEXENGINE_POOL_ROOT']}: the canonical bake clears this value "
             f"(canon_env) · no other pool"
         )
     r = subprocess.run(
         ["bash", "-c", '. "$0" >/dev/null && env -0', str(ROOT / "configs/placement/canon_env.sh")],
         capture_output=True,
         cwd=ROOT,
+        env=base_env,
     )
     if r.returncode:
         die(f"canon_env.sh rc={r.returncode} — {r.stderr.decode(errors='replace')[-200:]}")
     env = dict(x.split("=", 1) for x in r.stdout.decode().split("\0") if "=" in x)
-    for k in NO_LEDGER_ENV:
+    for k in NO_INHERIT_ENV:
         env.pop(k, None)
     env.update(
         DEXENGINE_DATASET=src.ds,
@@ -383,3 +409,65 @@ class Pool:
                     p.kill()
                     p.wait()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class ExternalPool:
+    """Proxy to an already-booted bundle-level Pool socket directory (0.0 s boot; parent owns stop())."""
+
+    def __init__(self, pool_dir: Path, env: dict):
+        self.dir = Path(pool_dir)
+        cpu = env.get("DEXENGINE_BAKE_CPU") == "1"
+        self.env = dict(env, CUDA_VISIBLE_DEVICES="") if cpu else env
+        self.boot_s = 0.0
+
+    def run(self, specs: list[str], log: Path) -> int:
+        r = subprocess.run(
+            [
+                sys.executable,
+                "dexengine/placement/bake/server.py",
+                "send",
+                "--pool",
+                str(self.dir),
+                "--log",
+                str(log),
+                "--wait",
+                str(VARIANT_S),
+                "--",
+                *specs,
+            ],
+            cwd=ROOT,
+            env=self.env,
+            timeout=VARIANT_S * 2,
+        )
+        return r.returncode
+
+    def stop(self) -> None:
+        return None
+
+
+class SharedPoolGroup:
+    """Thread-safe registry of bundle-scoped resident Bake Pools keyed by `pool_env_key`."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pools: dict[str, Pool] = {}
+
+    def ensure(self, n: int, log_dir: Path, env: dict) -> tuple[Path, str]:
+        key = pool_env_key(env)
+        with self._lock:
+            pool = self._pools.get(key)
+            if pool is None or not pool.dir.is_dir() or any(p.poll() is not None for _, p in pool.procs):
+                if pool is not None:
+                    pool.stop()
+                ld = Path(log_dir) / f"pool_{key}"
+                ld.mkdir(parents=True, exist_ok=True)
+                pool = Pool(n, ld, env)
+                self._pools[key] = pool
+            return pool.dir, key
+
+    def stop_all(self) -> None:
+        with self._lock:
+            pools = list(self._pools.values())
+            self._pools.clear()
+        for pool in pools:
+            pool.stop()

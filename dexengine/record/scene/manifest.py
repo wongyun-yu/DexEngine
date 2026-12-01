@@ -355,8 +355,11 @@ def _self_pen_problems(stated, t) -> list:
         bad.append(f"self_penetration verdict {stated['verdict']} != the verdict of {mm} mm at the {line} mm line")
     if stated["verdict"] != "keep":
         bad.append(f"self_penetration {mm} mm ({stated['pair']} frame {stated['frame']}) over the line: delivered")
-    if t is not None and (got := self_penetration(t)) != stated:
-        bad.append(f"self_penetration {stated} != measured again {got}")
+    if t is not None:
+        with SP.no_cache():
+            got = self_penetration(t)
+        if got != stated:
+            bad.append(f"self_penetration {stated} != measured again {got}")
     return bad
 
 

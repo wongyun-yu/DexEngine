@@ -42,6 +42,7 @@ PYS=${PYS:-$(python3 -m dexengine.core.paths --what retarget-py)} || exit 2
 export PYS
 . "$WT/scripts/_isaac_py.sh" || { echo "[bake_drive] cannot read scripts/_isaac_py.sh" >&2; exit 2; }
 _PYDP=${PYDP:-$(isaac_py)} || exit 2
+export PYDP="$_PYDP"
 # Failure reasons go to the combo meta folder (paths.meta_dir — /tmp logs vanish on reboot).
 _META_DIR=$(python3 -m dexengine.core.paths --what meta-dir --combo "$COMBO" "${DS_ARGS[@]}") || exit 2
 FAILTSV=$_META_DIR/bake_fail_reasons.tsv

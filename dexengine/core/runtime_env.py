@@ -35,6 +35,8 @@ NVRTC_TMPDIR_MAX = 125
 TMP_ROOT = "/tmp"  # root of the short directory (present on every machine and pod)
 TMP_PREFIX = "xr."
 _TMP_DIR: list[str] = []
+_WARP_MOD: list = []
+_WARM_MODULES: set = set()
 
 
 def short_tmp_dir() -> str:
@@ -74,17 +76,27 @@ def nvrtc_scope():
 
 
 def launch(*args, **kwargs):
-    """``wp.launch`` inside nvrtc_scope() — the only launch of a Warp kernel in dexengine (a launch compiles its module
-    the first time, and again when the module changed)."""
-    with nvrtc_scope():
+    """``wp.launch`` inside nvrtc_scope() on cold compile, direct on warm modules (avoids per-launch TMPDIR
+    mutation and thread races once a module's exec is loaded for the target device)."""
+    kernel = args[0] if args else kwargs.get("kernel")
+    mod = getattr(kernel, "module", None)
+    key = (id(mod), str(kwargs.get("device")), kwargs.get("block_dim")) if mod is not None else None
+    if key is not None and key in _WARM_MODULES and getattr(mod, "execs", None):
         return warp().launch(*args, **kwargs)
+    with nvrtc_scope():
+        out = warp().launch(*args, **kwargs)
+    if key is not None and getattr(mod, "execs", None):
+        _WARM_MODULES.add(key)
+    return out
 
 
 def warp():
     """The warp module (the only import of warp in dexengine)."""
-    import warp as wp  # noqa: PLC0415 — the one import of warp
+    if not _WARP_MOD:
+        import warp as wp  # noqa: PLC0415 — the one import of warp
 
-    return wp
+        _WARP_MOD.append(wp)
+    return _WARP_MOD[0]
 
 
 def check() -> str:

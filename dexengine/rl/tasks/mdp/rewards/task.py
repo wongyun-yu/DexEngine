@@ -106,11 +106,17 @@ def residual_action_rate(env, side: str = "right", dims: tuple = (0, 6)):
     ):  # DEXENGINE_ACTION_ABS: rate of the implied residual
         d = t_side.implied_cur[:, dims[0] : dims[1]] - t_side.implied_prev[:, dims[0] : dims[1]]
         return -(d * d).sum(dim=-1)
-    off = 0
-    for name, term in am._terms.items():
-        if name == f"{side}_hand_joint_pos":
-            break
-        off += term.action_dim
+    offs = getattr(am, "_side_action_offsets", None)
+    if offs is None:
+        offs = am._side_action_offsets = {}
+    off = offs.get(side)
+    if off is None:
+        off = 0
+        for name, term in am._terms.items():
+            if name == f"{side}_hand_joint_pos":
+                break
+            off += term.action_dim
+        offs[side] = off
     a = am.action[:, off + dims[0] : off + dims[1]]
     p = am.prev_action[:, off + dims[0] : off + dims[1]]
     d = a - p
@@ -147,18 +153,14 @@ class RewardObjRot(_TaskRewardBase):
     def __call__(
         self, env: ManagerBasedEnv, k: float = 3.0, side: str = "right", object_key: str = "object_right"
     ) -> torch.Tensor:
-        from isaaclab.utils.math import quat_conjugate, quat_mul
-
         obj = env.scene[self._object_key]
         obj_quat = obj.data.root_quat_w  # (N, 4) wxyz
 
         ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
         ref_quat = ref_state[f"{self._side}_obj_quat"]  # (N, 4) wxyz
 
-        # Quaternion error -> angle
-        quat_err = quat_mul(quat_conjugate(obj_quat), ref_quat)
-        # Angle from quaternion: 2 * acos(|w|)
-        angle = 2.0 * torch.acos(torch.clamp(torch.abs(quat_err[:, 0]), max=1.0))
+        # Angle from quaternion dot product: 2 * acos(|q1 . q2|)
+        angle = 2.0 * torch.acos(torch.clamp(torch.abs((obj_quat * ref_quat).sum(dim=-1)), max=1.0))
 
         return torch.exp(-k * angle)
 
@@ -172,10 +174,13 @@ class RewardObjVel(_TaskRewardBase):
         obj = env.scene[self._object_key]
         obj_vel = obj.data.root_lin_vel_w
 
-        # Reference velocity via finite differences
-        ref_state_t = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        ref_state_t1 = self._traj_mgr.get_reference_state(env.episode_length_buf + 1)
-        ref_vel = (ref_state_t1[f"{self._side}_obj_pos"] - ref_state_t[f"{self._side}_obj_pos"]) * 50.0
+        pre = self._traj_mgr.get_reference_obj_derivs(env.episode_length_buf, self._side)
+        if pre is not None:
+            ref_vel = pre[0]
+        else:
+            ref_state_t = self._traj_mgr.get_reference_state(env.episode_length_buf)
+            ref_state_t1 = self._traj_mgr.get_reference_state(env.episode_length_buf, frame_offset=1)
+            ref_vel = (ref_state_t1[f"{self._side}_obj_pos"] - ref_state_t[f"{self._side}_obj_pos"]) * 50.0
 
         err = torch.abs(ref_vel - obj_vel).mean(dim=-1)
         return torch.exp(-k * err)
@@ -192,27 +197,26 @@ class RewardObjAngVel(_TaskRewardBase):
     def __call__(
         self, env: ManagerBasedEnv, k: float = 1.0, side: str = "right", object_key: str = "object_right"
     ) -> torch.Tensor:
-        from isaaclab.utils.math import quat_conjugate, quat_mul
-
         obj = env.scene[self._object_key]
         obj_ang_vel = obj.data.root_ang_vel_w  # (N, 3)
 
-        # Compute reference angular velocity from object quaternion trajectory
         frame_ids = env.episode_length_buf
-        ref_t = self._traj_mgr.get_reference_state(frame_ids)
-        ref_t1 = self._traj_mgr.get_reference_state(frame_ids + 1)
-        q_t = ref_t[f"{self._side}_obj_quat"]  # (N, 4) wxyz
-        q_t1 = ref_t1[f"{self._side}_obj_quat"]  # (N, 4) wxyz
         fps = getattr(self._traj_mgr, "_fps", 50.0)
+        pre = self._traj_mgr.get_reference_obj_derivs(frame_ids, self._side) if fps == 50.0 else None
+        if pre is not None:
+            ref_ang_vel = pre[2]
+        else:
+            from isaaclab.utils.math import quat_conjugate, quat_mul
 
-        # Angular velocity from quaternion finite difference:
-        # dq = q_t1 * conj(q_t), ang_vel ≈ 2 * dq.xyz * fps (small angle approx)
-        dq = quat_mul(q_t1, quat_conjugate(q_t))  # (N, 4) wxyz
-        # Ensure shortest path (w >= 0)
-        sign = torch.sign(dq[:, 0:1])
-        sign[sign == 0] = 1.0
-        dq = dq * sign
-        ref_ang_vel = 2.0 * dq[:, 1:4] * fps  # (N, 3)
+            ref_t = self._traj_mgr.get_reference_state(frame_ids)
+            ref_t1 = self._traj_mgr.get_reference_state(frame_ids, frame_offset=1)
+            q_t = ref_t[f"{self._side}_obj_quat"]  # (N, 4) wxyz
+            q_t1 = ref_t1[f"{self._side}_obj_quat"]  # (N, 4) wxyz
+            dq = quat_mul(q_t1, quat_conjugate(q_t))  # (N, 4) wxyz
+            sign = torch.sign(dq[:, 0:1])
+            sign[sign == 0] = 1.0
+            dq = dq * sign
+            ref_ang_vel = 2.0 * dq[:, 1:4] * fps  # (N, 3)
 
         err = torch.abs(ref_ang_vel - obj_ang_vel).mean(dim=-1)
         return torch.exp(-k * err)

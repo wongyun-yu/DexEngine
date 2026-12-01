@@ -31,7 +31,15 @@ Marker: `[SELF_PEN] <trajectory> max <mm> pair <a>|<b> frame <f> -> keep|drop`, 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
+import hashlib
 import json
+import os
+import sqlite3
+import sys
+import xml.etree.ElementTree as ET
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -185,9 +193,187 @@ def body_joints(model, layout) -> list:
     return [n for n in model.jq if n not in fing]
 
 
-def measure_joints(combo: str, names: list, Q) -> Result:
-    """A recorded robot joint table Q (T, len(names)) of the robot `combo` (`<arm>_<hand>`, the dataset's robot_type)
-    on the ruler, every movable joint set from its column (module doc: no neutral fill)."""
+_MEAS_MEMO: dict = {}
+_ROBOT_FP_CACHE: dict[tuple, str] = {}
+_CACHE_CONN: dict[str, sqlite3.Connection] = {}
+_CACHE_CTX: contextvars.ContextVar[tuple[bool, dict | None]] = contextvars.ContextVar(
+    "self_pen_cache_ctx", default=(True, None)
+)
+CACHE_MARK = "[SELF_PEN_CACHE]"
+
+
+@contextlib.contextmanager
+def no_cache(fresh: dict | None = None):
+    """Disable RAM/SQLite self_pen caching inside the block (oracle checks re-measure instead of reading cache)."""
+    cur_on, cur_fresh = _CACHE_CTX.get()
+    # Preserve an outer fresh map if an inner no_cache() is entered without overriding it.
+    tok = _CACHE_CTX.set((False, fresh if fresh is not None else cur_fresh))
+    try:
+        yield
+    finally:
+        _CACHE_CTX.reset(tok)
+
+
+def _disk_cache_path() -> Path | None:
+    if os.environ.get("DEXENGINE_SELF_PEN_NO_CACHE", "0") == "1":
+        return None
+    raw = os.environ.get("DEXENGINE_SELF_PEN_CACHE", "").strip()
+    if raw:
+        return Path(raw)
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / "dexengine" / "self_pen_v2.sqlite"
+
+
+def _disk_conn() -> sqlite3.Connection | None:
+    p = _disk_cache_path()
+    if p is None:
+        return None
+    key = str(p)
+    conn = _CACHE_CONN.get(key)
+    if conn is not None:
+        return conn
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(key, timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS self_pen ("
+            "k TEXT PRIMARY KEY, depth_m REAL, cls TEXT, a TEXT, b TEXT, frame INTEGER, frames INTEGER)"
+        )
+        _CACHE_CONN[key] = conn
+    except (OSError, sqlite3.Error):
+        return None
+    return conn
+
+
+def _hash_file(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()[:16] if p.is_file() else ""
+
+
+def _ruler_code_fp() -> list[tuple[str, str]]:
+    """Source digests of the collision ruler modules so any code edit invalidates cached measurements."""
+    root = Path(__file__).resolve().parents[2]
+    rels = (
+        "placement/collision/self_pen.py",
+        "placement/collision/cross_sets.py",
+        "placement/collision/cross_sets_build.py",
+        "placement/collision/link_shapes.py",
+        "placement/collision/sim_collider.py",
+        "placement/collision/torso_split.py",
+        "placement/collision/det_fk.py",
+        "placement/collision/det_math.py",
+        "core/arms.py",
+        "robots/wrist_hull.py",
+    )
+    return [(r, _hash_file(root / r)) for r in rels]
+
+
+def _urdf_mesh_fps(urdf: Path) -> list[tuple[str, str]]:
+    """Digests of all mesh files referenced by ``urdf`` (both hand <collision> and arm/torso <visual> meshes)."""
+    from dexengine.core import paths as P  # noqa: PLC0415
+
+    seen: dict[str, str] = {}
+    root = ET.fromstring(urdf.read_bytes())
+    for el in root.iter("mesh"):
+        fn = el.attrib.get("filename", "")
+        if not fn or fn in seen:
+            continue
+        mp = P.urdf_mesh(urdf, fn)
+        seen[fn] = _hash_file(mp) if mp is not None else ""
+    return sorted(seen.items())
+
+
+def _robot_fp(combo: str, urdf: Path) -> str | None:
+    """Full robot + ruler fingerprint (URDF + meshes + torso/arm/hand specs + ruler constants/code).
+
+    Returns None when ``urdf`` does not exist on disk or ruler helpers are monkeypatched (disables caching in tests).
+    """
+    if not urdf.is_file():
+        return None
+    if getattr(RobotLayout, "__module__", "") != __name__ or getattr(model_for, "__module__", "") != __name__:
+        return None
+    st = urdf.stat()
+    ckey = (combo, str(urdf), st.st_ino, st.st_mtime_ns, st.st_size)
+    hit = _ROBOT_FP_CACHE.get(ckey)
+    if hit is not None:
+        return hit
+    import mujoco  # noqa: PLC0415
+
+    from dexengine.core import arms as CA  # noqa: PLC0415
+    from dexengine.core import paths as P  # noqa: PLC0415
+    from dexengine.placement.collision import sim_collider as SC  # noqa: PLC0415
+    from dexengine.placement.collision import torso_split as TS  # noqa: PLC0415
+
+    arm, hand, _variant = P.split_combo(combo, P.ARM_IDS, P.HAND_IDS)
+    layout = RobotLayout(arm, hand)
+    arm_spec = CA.ARM_REGISTRY.get(arm)
+    payload = json.dumps(
+        {
+            "combo": combo,
+            "urdf": _hash_file(urdf),
+            "meshes": _urdf_mesh_fps(urdf),
+            "sim_coll_rev": getattr(SC, "ARM_SIM_COLLIDER_REV", {}).get(arm),
+            "arm_spec": repr(arm_spec),
+            "fingers": {s: list(layout.finger_names[s]) for s in SIDES},
+            "torso_consts": [
+                getattr(TS, "TORSO_SPLIT_FRONT_P90_MM", None),
+                getattr(TS, "TORSO_SPLIT_MAX_PARTS", None),
+                getattr(TS, "ARM_REACH", None),
+                getattr(TS, "_SPLIT_PIX_M", None),
+                getattr(TS, "_SPLIT_DENSITY", None),
+            ],
+            "rule": rule(),
+            "query_distmax_m": QUERY_DISTMAX_M,
+            "class_of": sorted(CLASS_OF.items()),
+            "robust_zero": True,
+            "mujoco": getattr(mujoco, "__version__", ""),
+            "code": _ruler_code_fp(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    fp = hashlib.sha256(payload.encode()).hexdigest()
+    _ROBOT_FP_CACHE[ckey] = fp
+    return fp
+
+
+def _disk_key(combo: str, urdf: Path, names: list, tkey: str) -> str | None:
+    rfp = _robot_fp(combo, urdf)
+    if rfp is None:
+        return None
+    payload = json.dumps([rfp, list(names), tkey], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _disk_get(dkey: str) -> Result | None:
+    conn = _disk_conn()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT depth_m, cls, a, b, frame, frames FROM self_pen WHERE k = ?", (dkey,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    return Result(float(row[0]), str(row[1]), str(row[2]), str(row[3]), int(row[4]), int(row[5])) if row else None
+
+
+def _disk_put(dkey: str, res: Result) -> None:
+    conn = _disk_conn()
+    if conn is None:
+        return
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO self_pen (k, depth_m, cls, a, b, frame, frames) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (dkey, float(res.depth_m), res.cls, res.a, res.b, int(res.frame), int(res.frames)),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        return
+
+
+def _measure_joints_raw(combo: str, names: list, Q: np.ndarray) -> Result:
+    """Uncached MuJoCo measurement of joint table Q on the ruler."""
     from dexengine.core import paths as P  # noqa: PLC0415
 
     arm, hand, _variant = P.split_combo(combo, P.ARM_IDS, P.HAND_IDS)
@@ -202,18 +388,128 @@ def measure_joints(combo: str, names: list, Q) -> Result:
             f"{MARK} recorded joints vs the movable joints of {Path(layout.urdf).name}: missing {gone[:4]} · not "
             f"movable {extra[:4]} — no neutral fill"
         )
-    Q = np.asarray(Q, float)
     body_q = {"right": (body, Q[:, [ix[n] for n in body]]), "left": ([], Q[:, []])}
     fingers = {s: Q[:, [ix[n] for n in layout.finger_names[s]]] for s in SIDES}
     return measure(model, body_q, fingers, np.zeros(3))
 
 
+def _measure_worker(args: tuple) -> tuple[str, Result]:
+    tkey, combo, names, Q = args
+    return tkey, _measure_joints_raw(combo, names, Q)
+
+
+def _urdf_for_combo(combo: str) -> Path:
+    from dexengine.core import paths as P  # noqa: PLC0415
+
+    arm, hand, _variant = P.split_combo(combo, P.ARM_IDS, P.HAND_IDS)
+    return Path(RobotLayout(arm, hand).urdf)
+
+
+def measure_joints(combo: str, names: list, Q, *, use_cache: bool = True) -> Result:
+    """A recorded robot joint table Q (T, len(names)) of the robot `combo` (`<arm>_<hand>`, the dataset's robot_type)
+    on the ruler, every movable joint set from its column (module doc: no neutral fill)."""
+    Q = np.asarray(Q, float)
+    tkey = table_key(Q)
+    ctx_on, ctx_fresh = _CACHE_CTX.get()
+    if ctx_fresh is not None:
+        fhit = ctx_fresh.get((combo, tuple(names), tkey))
+        if fhit is not None:
+            return fhit
+    allow_cache = use_cache and ctx_on
+    dkey = _disk_key(combo, _urdf_for_combo(combo), names, tkey) if allow_cache else None
+    if dkey is not None:
+        hit = _MEAS_MEMO.get(dkey)
+        if hit is not None:
+            print(f"{CACHE_MARK} hit=mem key={dkey[:12]}", file=sys.stderr, flush=True)
+            return hit
+        hit = _disk_get(dkey)
+        if hit is not None:
+            if len(_MEAS_MEMO) >= 1024:
+                _MEAS_MEMO.pop(next(iter(_MEAS_MEMO)))
+            _MEAS_MEMO[dkey] = hit
+            print(f"{CACHE_MARK} hit=sqlite key={dkey[:12]}", file=sys.stderr, flush=True)
+            return hit
+    res = _measure_joints_raw(combo, names, Q)
+    if dkey is not None:
+        _disk_put(dkey, res)
+        if len(_MEAS_MEMO) >= 1024:
+            _MEAS_MEMO.pop(next(iter(_MEAS_MEMO)))
+        _MEAS_MEMO[dkey] = res
+    return res
+
+
+def measure_joints_batch(
+    combo: str,
+    names: list,
+    items: list[tuple[str, np.ndarray]],
+    max_workers: int | None = None,
+    *,
+    use_cache: bool = True,
+) -> dict[str, Result]:
+    """Measure unique `(table_key, Q)` tables using RAM/SQLite cache (when enabled) and ProcessPoolExecutor."""
+    out: dict[str, Result] = {}
+    todo: list[tuple[str, str, list, np.ndarray, str | None]] = []
+    ctx_on, _ = _CACHE_CTX.get()
+    allow_cache = use_cache and ctx_on
+    urdf = _urdf_for_combo(combo) if (items and allow_cache) else None
+    n_mem = n_disk = 0
+    for tkey, Q in items:
+        if tkey in out:
+            continue
+        dkey = _disk_key(combo, urdf, names, tkey) if (allow_cache and urdf is not None) else None
+        if dkey is not None:
+            hit = _MEAS_MEMO.get(dkey)
+            if hit is not None:
+                out[tkey] = hit
+                n_mem += 1
+                continue
+            hit = _disk_get(dkey)
+            if hit is not None:
+                _MEAS_MEMO[dkey] = hit
+                out[tkey] = hit
+                n_disk += 1
+                continue
+        todo.append((tkey, combo, names, np.asarray(Q, float), dkey))
+    if n_mem or n_disk:
+        print(
+            f"{CACHE_MARK} batch hit={n_mem + n_disk}/{len(out) + len(todo)} "
+            f"(mem={n_mem} sqlite={n_disk} miss={len(todo)})",
+            file=sys.stderr,
+            flush=True,
+        )
+    if not todo:
+        return out
+    from dexengine.core import capacity  # noqa: PLC0415
+
+    dkeys = {tkey: dkey for tkey, _, _, _, dkey in todo}
+    with capacity.sized("dexengine.placement.collision.self_pen", len(todo), max_workers) as cap:
+        if cap.workers <= 1:
+            for tkey, c, n, Q, dkey in todo:
+                res = _measure_joints_raw(c, n, Q)
+                if dkey is not None:
+                    _disk_put(dkey, res)
+                    _MEAS_MEMO[dkey] = res
+                out[tkey] = res
+            return out
+        with ProcessPoolExecutor(cap.workers, initializer=capacity.worker_init, initargs=cap.initargs) as ex:
+            for tkey, res in ex.map(_measure_worker, [(tkey, c, n, Q) for tkey, c, n, Q, _ in todo]):
+                dkey = dkeys[tkey]
+                if dkey is not None:
+                    _disk_put(dkey, res)
+                    _MEAS_MEMO[dkey] = res
+                out[tkey] = res
+    return out
+
+
 def read_joints(parquet) -> np.ndarray:
     """The executed robot joints (T, n) of one episode file."""
+    import pyarrow as pa  # noqa: PLC0415
     import pyarrow.parquet as pq  # noqa: PLC0415
 
-    col = pq.read_table(str(parquet), columns=[JOINTS]).column(0).to_pylist()
-    return np.asarray(col, float)
+    col = pq.read_table(str(parquet), columns=[JOINTS]).column(0).combine_chunks()
+    if pa.types.is_fixed_size_list(col.type):
+        return col.values.to_numpy(zero_copy_only=False).reshape(len(col), col.type.list_size).astype(np.float64)
+    return np.asarray(col.to_pylist(), float)
 
 
 def table_key(Q) -> str:

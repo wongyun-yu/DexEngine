@@ -15,6 +15,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from dexengine.rl import app as TK
 from dexengine.rl.launch import plan as PL
 from dexengine.rl.launch import records
 from dexengine.rl.launch.argv import Call
@@ -22,22 +23,25 @@ from dexengine.rl.launch.plan import Plan
 from dexengine.rl.launch.recipe import RecipeError
 from dexengine.rl.tasks import switches
 
+#: The look context of every replay, record or render process: the train-lite switch off (those processes always
+#: build the full look D — dexengine.rl.env_setup.scene_look; one with it on dies).
+FULL_LOOK = {switches.ENV_NAME["look_train_lite"]: "0"}
 
-def scene_env(plan: Plan, physx_lite: bool) -> dict:
+
+def scene_env(plan: Plan) -> dict:
     """Trainer environment of a drawing process's dump: the build-time scene inputs (owner
-    dexengine.record.looks.scene_env; the look itself is applied on the stage by dexengine.record.looks.look_d), plus
-    the light PhysX profile for bimanual scenes. A PRESET (the old render-look preset) dies: there is one look."""
+    dexengine.record.looks.scene_env; look D itself is part of every scene — the env's scene build applies it) and the
+    full look (FULL_LOOK). Physics is training's (no drawing-only PhysX profile). A PRESET (the old render-look preset)
+    dies: there is one look."""
     from dexengine.record.looks import scene_env as SE
 
     environ = {**os.environ, **plan.env}
     if environ.get("PRESET"):
         raise RecipeError(f"PRESET={environ['PRESET']!r} removed — one look (dexengine.record.looks.look_d)")
-    look = SE.env(environ)
-    if physx_lite:
-        look = {"DEXENGINE_PHYSX_LITE": plan.env.get("DEXENGINE_PHYSX_LITE") or "1", **look}
+    look = {**SE.env(environ), **FULL_LOOK}
     print(
         f"[launch] record scene env: key={look.get(SE.KEY_LIGHT, environ.get(SE.KEY_LIGHT))} "
-        f"focal={look.get(SE.FOCAL, environ.get(SE.FOCAL))} physx_lite={look.get('DEXENGINE_PHYSX_LITE', '-')}",
+        f"focal={look.get(SE.FOCAL, environ.get(SE.FOCAL))}",
         flush=True,
     )
     return look
@@ -64,6 +68,7 @@ def train_call(plan: Plan, *, exp: str | None = None, extra_tail: str = "") -> C
         seq_dir=req.seq_dir,
         env=env,
         gpu=req.gpu,
+        mps_workers=int(getattr(req, "mps_workers", 1) or 1),
     )
 
 
@@ -124,9 +129,12 @@ def judge_call(plan: Plan) -> Call:
         env["DEXENGINE_FROZEN_REPLAY_EVALS_PER_CLIP"] = req.judge_epc
     render, look = "", {}
     if entry != "judge":
-        look = scene_env(plan, physx_lite=req.path == "bi")
+        look = scene_env(plan)
         env.update(look, DEXENGINE_FROZEN_RENDER="1")
         render = f"--record_session --enable_cameras --videos_out_dir {req.frozen_render_out}"
+    elif plan.env.get(TK.TRAJ_RECORD):  # the stage-1 trajectory record: a replay — the full look
+        look = dict(FULL_LOOK)
+        env.update(look)
     if req.path == "bi":
         flags = f"{PL.arm_gains(v)} {PL.bi_train_flags(plan)} {PL.policy_flags(plan)} {plan.extra} {resume}" + (
             f" {render}" if render else ""
@@ -234,6 +242,7 @@ def replay_call(plan: Plan, view_dir: str, clip: str, look: dict) -> Call:
         render_tag=f"_{clip}",
         env={**env, **look},
         gpu=req.gpu.split(",")[0],
+        context_switches=tuple(k for k in look if k in switches.FIELD_OF),
     )
 
 

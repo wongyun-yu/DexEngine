@@ -178,9 +178,14 @@ class ExtraSlots:
             for row in self.sig
         ]
         self.hidden_z = float(env.cfg.extra_slot_hidden_z)
+        self._hidden_pos = torch.tensor([0.0, 0.0, self.hidden_z], device=dev)
+        self._hidden_quat = torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev)
+        self._kk = torch.arange(K, device=dev)
+        self._clip_bind_ok_key: tuple | None = None
         self.objs = [env.scene[n] for n in names]
         self.sensors = [env.scene[f"{SENSOR_PREFIX}{k}"] for k in range(K)]
         self.all_ids = torch.arange(env.num_envs, device=dev)
+        self._all_si = self.all_ids % self.valid.shape[0]
         self.n_steps = 0
         # held span table (clip, slot, frame); unknown without a statement (old cfg)
         T = int(tm.clip_lengths.max())
@@ -218,9 +223,17 @@ class ExtraSlots:
 
     def _check_clip_binding(self, env, ids: torch.Tensor) -> torch.Tensor:
         """Every valid slot of clip ci placed on an env must match the identity of the asset standing in that env (clip
-        i % C). Training uses static clip assignment, so always ci = i % C (no pairs to check); the collection render
-        places variants of the same object on env 0."""
-        ci = env.trajectory_manager.clip_ids[ids]
+        i % C). Version-guarded over clip_ids so static training checks all envs once and runs zero-sync thereafter."""
+        clip_ids = env.trajectory_manager.clip_ids
+        ckey = (id(clip_ids), clip_ids._version)
+        if self._clip_bind_ok_key == ckey:
+            return clip_ids if ids is self.all_ids else clip_ids[ids]
+        ci_all = clip_ids
+        off_all = ci_all != self._all_si
+        if not bool(off_all.any()):
+            self._clip_bind_ok_key = ckey
+            return ci_all if ids is self.all_ids else ci_all[ids]
+        ci = clip_ids[ids]
         si = ids % self.valid.shape[0]
         off = ci != si
         if not bool(off.any()):
@@ -245,18 +258,16 @@ class ExtraSlots:
         ci = self._check_clip_binding(env, ids)
         pos, quat = env.trajectory_manager.extra_slot_poses(ids, frames)
         ok = self.valid[ci]  # (n, K)
-        pos = torch.where(ok[..., None], pos, torch.tensor([0.0, 0.0, self.hidden_z], device=pos.device))
-        quat = torch.where(ok[..., None], quat, torch.tensor([1.0, 0.0, 0.0, 0.0], device=quat.device))
+        pos = torch.where(ok[..., None], pos, self._hidden_pos)
+        quat = torch.where(ok[..., None], quat, self._hidden_quat)
         return pos + env.scene.env_origins[ids][:, None, :], quat
 
     def _flush(self, ids: torch.Tensor, ci: torch.Tensor) -> None:
-        """Add the ongoing contactless moving runs of ids to the length distribution and zero them."""
+        """Add the ongoing contactless moving runs of ids to the length distribution and zero them (branchless)."""
         r = self.run[ids]
-        end = r > 0
-        if bool(end.any()):
-            idx = (ci[:, None] * self.K + torch.arange(self.K, device=r.device)[None, :])[end]
-            lens = r[end].clamp(max=self.hist.shape[1] - 1)
-            self.hist.index_put_((idx, lens), torch.ones_like(lens), accumulate=True)
+        idx = ci[:, None] * self.K + self._kk[None, :]
+        lens = r.clamp(max=self.hist.shape[1] - 1)
+        self.hist.index_put_((idx, lens), (r > 0).to(self.hist.dtype), accumulate=True)
         self.run[ids] = 0
 
     def reset(self, env, ids: torch.Tensor) -> None:
@@ -281,7 +292,7 @@ class ExtraSlots:
         ids = self.all_ids
         tm = env.trajectory_manager
         nxt = env.reference_frames(ids) + 1
-        nxt = torch.minimum(nxt, tm.clip_lengths[tm.clip_ids[ids].clamp(max=int(tm.clip_lengths.numel()) - 1)] - 1)
+        nxt = torch.minimum(nxt, (tm.clip_lengths[ids] - 1).clamp(min=0))
         pos, quat = self._pose(env, ids, nxt)
         if self.carry is not None:  # S-carried: carried slots at the simulated carrier × their relative pose
             pos, quat = self.carry.apply(env, ids, env.trajectory_manager.clip_ids[ids], pos, quat)
@@ -310,8 +321,9 @@ class ExtraSlots:
             kk = torch.arange(K, device=f.device)
             held = adv & self.held[ci[:, None], kk[None, :], self.prev_f.clamp(max=self.held.shape[2] - 1)[:, None]]
             idx = ci[:, None] * K + kk[None, :]
+            flat_idx = idx.reshape(-1)
             for j, m in enumerate((held, held & touch, moving, moving & ~touch)):
-                self.cs[:, j].index_add_(0, idx[m], torch.ones_like(idx[m]))
+                self.cs[:, j].index_add_(0, flat_idx, m.reshape(-1).to(self.cs.dtype))
             self.stat[0] += moving.sum()
             self.stat[1] += (moving & touch).sum()
             self.stat[2] += touch.sum()
@@ -320,9 +332,8 @@ class ExtraSlots:
             self.stat[5] = torch.maximum(self.stat[5], torch.where(ok, torch.zeros_like(f), f).max().double())
             run_on = moving & ~touch
             ended = (self.run > 0) & ~run_on & adv
-            if bool(ended.any()):
-                lens = self.run[ended].clamp(max=self.hist.shape[1] - 1)
-                self.hist.index_put_((idx[ended], lens), torch.ones_like(lens), accumulate=True)
+            lens = self.run.clamp(max=self.hist.shape[1] - 1)
+            self.hist.index_put_((idx, lens), ended.to(self.hist.dtype), accumulate=True)
             self.run = torch.where(run_on, self.run + 1, torch.where(adv, torch.zeros_like(self.run), self.run))
         self.n_steps += 1
         if self.n_steps % REPORT_EVERY == 0:

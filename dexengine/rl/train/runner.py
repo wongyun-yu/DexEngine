@@ -32,12 +32,18 @@ import numpy  # noqa: F401
 import torch
 import torch.nn  # noqa: F401
 
+from dexengine.rl.train import dist_mps as _dist_mps
+
+_dist_mps.configure_before_skrl()
+
 import skrl
 import isaaclab_rl.skrl  # noqa: F401
 import skrl.agents.torch.ppo
 import skrl.memories.torch
 import skrl.resources.preprocessors.torch
 import skrl.trainers.torch  # noqa: F401
+
+_dist_mps.install_scaler_sync()
 
 import dexengine.rl.judge.arm_penetration  # noqa: F401
 import dexengine.rl.judge.rollouts  # noqa: F401

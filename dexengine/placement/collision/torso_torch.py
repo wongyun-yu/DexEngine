@@ -5,6 +5,8 @@ collision.torso is the canonical definition; this module reads its block sizes a
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from dexengine.placement.collision import arm_proxy as AP
@@ -72,11 +74,14 @@ def torch_torso(tz: dict, dev) -> dict:
 
 
 def torso_filter_sd_t(tt: dict, Ts):
-    """torch twin of torso_filter_sd: Ts (..., nj, 4, 4) → (...). Per body: the sphere read over every pose, one
-    nonzero for the near poses (grid value · in-hull bound in CHUNK blocks), one for the poses the bound does not
-    clear (in-hull term) — a device sync per stage, not per block."""
+    """torch twin of torso_filter_sd: Ts (..., nj, 4, 4) → (...). On CUDA uses the fused FP32 Warp kernel
+    (zero host syncs, SKIP_M widened by 10 um); set DEXENGINE_TORSO_FP64=1 for legacy FP64."""
     import torch
 
+    if Ts.is_cuda and os.environ.get("DEXENGINE_TORSO_FP64", "0") != "1":
+        from dexengine.placement.collision import torso_warp as TW  # noqa: PLC0415
+
+        return TW.torso_filter_sd_warp(tt, Ts, SKIP_M, LB_EPS_M)
     lead, Tf = Ts.shape[:-3], Ts.reshape(-1, *Ts.shape[-3:])
     P = Tf.shape[0]
     out = torch.full((P,), 1e9, dtype=Ts.dtype, device=Ts.device)

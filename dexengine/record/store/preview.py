@@ -136,7 +136,7 @@ def _depth_previews(picks, tag, dz, pv, add, it):
         fps=30,
         codec="libx264",
         quality=None,
-        ffmpeg_params=["-crf", "23"],
+        ffmpeg_params=["-crf", "23", "-preset", "veryfast", "-threads", "4"],
         macro_block_size=8,
     )
     how = _shrink(tmp, pv / rel)

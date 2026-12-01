@@ -214,14 +214,25 @@ class ResidualStateMixin:
         return pos[ids] - ref[ids] - self._env.scene.env_origins[ids]
 
     def apply_actions(self) -> None:
-        """Delegate to inner action term for simulation writes."""
-        self._inner.apply_actions()
+        """Delegate to inner action term for simulation writes (fusing lead FF into arm IK when active)."""
+        lead_dq = None
+        if (
+            self._arm_ff
+            and self._ff_mode in ("lead", "lead2")
+            and not self._arm_joint_res
+            and not getattr(self._inner, "_park", False)
+        ):
+            lead_dq = self._compute_fused_lead_dq()
+        if lead_dq is not None:
+            self._inner.apply_actions(lead_dq=lead_dq)
+        else:
+            self._inner.apply_actions()
         if self._arm_joint_res and self._arm_q_target is not None:  # arm joint target replaces the IK solution
             self._inner._asset.set_joint_position_target(
                 self._arm_q_target, joint_ids=getattr(self._env, f"_arm_ik_joint_ids_{self._side_rb}")
             )
         if self._arm_ff:
-            self._apply_arm_feedforward()
+            self._apply_arm_feedforward(lead_applied=lead_dq is not None)
         self._accum_arm_jerk()
 
     def reset(self, env_ids: Sequence[int] | None = None) -> None:

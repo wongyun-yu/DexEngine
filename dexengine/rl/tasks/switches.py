@@ -17,7 +17,8 @@ The file holds every field and the list of fields the launch gave (`given`); a f
 A file written before a switch existed lacks that field. It is read only when the switch declares `before` — the value
 that reproduces the behaviour from before it existed (for a new default-off flag: off) — and the reader fills it with
 that value, counts it as given and prints `[RL_SWITCHES] … filled <field>=<value> (declared value before the switch
-existed)`. A missing field without that declaration fails.
+existed)`. A missing field without that declaration fails. A removed switch dies wherever it is given; a record that
+holds it off loads without it (owner list and rules: `dexengine.rl.tasks.switches_removed`).
 `text(name)` returns a switch in its text form ("1"/"0" for on/off, "" or None when unset) for readers that parse text;
 `current()` returns the typed object.
 
@@ -34,6 +35,8 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import get_type_hints
+
+from dexengine.rl.tasks import switches_removed as SR  # stdlib only
 
 #: The one process-boundary variable of the switches: the path of the trainer process's switches file.
 SWITCHES_ENV = "DEXENGINE_RL_SWITCHES"
@@ -111,8 +114,7 @@ class RLSwitches:
     # objects
     obj_spawn_hold: int = _sw(0, "DEXENGINE_OBJ_SPAWN_HOLD", "steps after reset with objects pinned to the reference")
     obj_ref_vel_init: bool = _sw(False, "DEXENGINE_OBJ_REF_VEL_INIT", "objects start with the reference velocity")
-    # physics
-    physx_lite: bool = _sw(False, "DEXENGINE_PHYSX_LITE", "small PhysX GPU buffers (1-few env renders and checks)")
+    # physics (physx_lite is removed: switches_removed)
     physx_cap_auto: bool = _sw(False, "DEXENGINE_PHYSX_CAP_AUTO", "contact / patch caps from the card size")
     physx_contact_cap_log2: int | None = _sw(
         None, "DEXENGINE_PHYSX_CONTACT_CAP_LOG2", "contact stream cap, log2 (None = derived)", unset=""
@@ -130,6 +132,14 @@ class RLSwitches:
     camera_res: int = _sw(1920, "DEXENGINE_CAMERA_RES", "head camera square resolution")
     camera_focal_mm: float = _sw(8.0, "DEXENGINE_CAMERA_FOCAL_MM", "head camera focal length (mm)")
     key_light: str = _sw("", "DEXENGINE_KEY_LIGHT", "render key light 'intensity[,r,g,b]' (empty = none)")
+    # look (the scene's look D: dexengine.record.looks.look_d, mode decided by dexengine.rl.env_setup.scene_look)
+    look_train_lite: bool = _sw(
+        False,
+        "DEXENGINE_LOOK_TRAIN_LITE",
+        "training and judge processes build look D without its visual-only parts look_d.TRAIN_LITE_DROP (physics "
+        "identical); a replay, record or render process with it on dies",
+        before=False,
+    )
 
 
 FIELDS: tuple[str, ...] = tuple(f.name for f in dataclasses.fields(RLSwitches))
@@ -175,7 +185,7 @@ def parse(field: str, value) -> object:
     """`value` (text form, or a JSON / YAML scalar) as the field's type. Empty text means off for an on/off
     switch, None for an optional one and the default otherwise; anything else that does not fit fails."""
     if field not in _TYPES:
-        raise SwitchError(f"{MARK} unknown switch {field!r}; known: {', '.join(FIELDS)}")
+        raise SwitchError(f"{MARK} {SR.error([field]) or f'unknown switch {field!r}'}; known: {', '.join(FIELDS)}")
     tp, opt = _base(field)
     where = f"{MARK} {field} ({ENV_NAME[field]})"
     if value is None:
@@ -224,6 +234,8 @@ def build(values: Mapping[str, object] = (), base: RLSwitches | None = None) -> 
 
 def from_env_names(texts: Mapping[str, str]) -> tuple[RLSwitches, frozenset[str]]:
     """(object, given fields) from {environment name: text}; a name that is not a switch fails."""
+    SR.die_on_env(texts, SwitchError, MARK)
+    texts = {k: v for k, v in texts.items() if k not in SR.ENV}  # a removed switch held off: the behaviour that stays
     bad = sorted(set(texts) - set(FIELD_OF))
     if bad:
         raise SwitchError(f"{MARK} {bad} are not switches (dexengine.rl.tasks.switches.ENV_NAME)")
@@ -277,6 +289,7 @@ def read(path) -> tuple[RLSwitches, frozenset[str]]:
     vals, given = body.get("values"), body.get("given")
     if not isinstance(vals, dict) or not isinstance(given, list):
         raise SwitchError(f"{MARK} {p}: needs 'values' (mapping) and 'given' (list)")
+    vals = SR.drop(vals, given, f"{MARK} {p}", SwitchError)
     unknown, missing = sorted(set(vals) - set(FIELDS)), sorted(set(FIELDS) - set(vals) - set(BEFORE))
     if unknown or missing or set(given) - set(FIELDS):
         raise SwitchError(f"{MARK} {p}: unknown {unknown + sorted(set(given) - set(FIELDS))} · missing {missing}")
@@ -332,6 +345,7 @@ def require_file(environ: Mapping[str, str] | None = None) -> str:
     the file contradicts, or a switch's environment name carries a value that differs from the file. Loading the same
     file again is a no-op; a second file must hold the same switches."""
     environ = os.environ if environ is None else environ
+    SR.die_on_env(environ, SystemExit, MARK)
     path = environ.get(SWITCHES_ENV, "")
     if loaded() and path:
         _check_same_file(path)
@@ -461,6 +475,7 @@ def main(argv=None) -> int:
         if a.to_set is not None:
             for kv in a.to_set:
                 k, _, v = kv.partition("=")
+                SR.die_on_env({k: v}, SwitchError, MARK)
                 if k in FIELD_OF:
                     parse(FIELD_OF[k], v)
                     print(f"--set\n{FIELD_OF[k]}={v}")

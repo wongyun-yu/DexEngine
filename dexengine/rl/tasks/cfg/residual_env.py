@@ -76,7 +76,7 @@ def _residual_env_cfg(
                 f"{self.scene.robot.spawn.activate_contact_sensors}, {_desk_msg}"
             )
 
-            _residual_env_post_init_physx_lite(self)
+            _residual_env_post_init_physx(self)
 
             _residual_env_post_init_collisions(self, left_present, max_depenetration_velocity)
 
@@ -143,62 +143,57 @@ def _residual_env_post_init_collisions(self, left_present, max_depenetration_vel
     _residual_env_post_init_split_artic(self)
 
 
-def _residual_env_post_init_physx_lite(self):
-    """DEXENGINE_PHYSX_LITE step of TrainArmResidualEnvCfg.__post_init__ (statements unchanged)."""
-    # DEXENGINE_PHYSX_LITE=1: small buffers for 1-few-env renders and checks. The eval tasks go through this
-    # residual cfg, so changing only the arm-IK cfg would not take effect (a render process once asked for a
-    # 10 GB mGpuContactPairsDev).
-    if env_flags.get("DEXENGINE_PHYSX_LITE") == "1":
-        self.sim.physx.gpu_found_lost_pairs_capacity = 2**21
-        self.sim.physx.gpu_found_lost_aggregate_pairs_capacity = 2**21
-        self.sim.physx.gpu_total_aggregate_pairs_capacity = 2**21
-        self.sim.physx.gpu_max_rigid_contact_count = 2**22
-        self.sim.physx.gpu_max_rigid_patch_count = 2**18
-    else:
-        # Lower the training-scale buffer exponents by k = physx_shift() (2^26 -> 2^(26-k), ...). There are
-        # only 6 contact sensors per hand (12 for both), so the unshifted values over-allocate (10 GB); PhysX
-        # warns explicitly on overflow, so a measured reduction is safe. Canonical 2 = VRAM 30.9 -> 19.3 GB
-        # (32 clips) and 20.4 GB (256 clips), 0 overflows measured.
-        _shift = physx_shift()
-        self.sim.physx.gpu_found_lost_pairs_capacity = 2 ** (26 - _shift)
-        self.sim.physx.gpu_found_lost_aggregate_pairs_capacity = 2 ** (26 - _shift)
-        self.sim.physx.gpu_total_aggregate_pairs_capacity = 2 ** (26 - _shift)
-        self.sim.physx.gpu_max_rigid_contact_count = 2 ** (27 - _shift)
-        self.sim.physx.gpu_max_rigid_patch_count = 2 ** (23 - _shift)
-        # Memory knobs set in the process environment (unset = the
-        # values above). DEXENGINE_PHYSX_CONTACT_CAP_LOG2 / DEXENGINE_PHYSX_PATCH_CAP_LOG2 set the contact /
-        # patch stream caps as powers of two; past a cap PhysX reports a buffer overflow and drops the extra
-        # contacts of that frame, so a cap is only lowered with headroom over the measured peak.
-        # DEXENGINE_PHYSX_CAP_AUTO=1 picks the caps from the card size (explicit caps win):
-        # < 40 GB -> contact 2^22, patch 2^19; >= 40 GB -> 2^23, 2^20.
-        _cap_c = env_flags.get("DEXENGINE_PHYSX_CONTACT_CAP_LOG2")
-        _cap_p = env_flags.get("DEXENGINE_PHYSX_PATCH_CAP_LOG2")
-        if _cap_c:
-            self.sim.physx.gpu_max_rigid_contact_count = 2 ** int(_cap_c)
-        if _cap_p:
-            self.sim.physx.gpu_max_rigid_patch_count = 2 ** int(_cap_p)
-        if _cap_c or _cap_p:
-            print(
-                f"[PhysX caps] override: contact=2^{int(_cap_c) if _cap_c else 27 - _shift} "
-                f"patch=2^{int(_cap_p) if _cap_p else 23 - _shift} (instead of the SHIFT={_shift} values)",
-                flush=True,
-            )
-        if env_flags.get("DEXENGINE_PHYSX_CAP_AUTO") == "1" and not (_cap_c or _cap_p):
-            try:
-                import torch as _t_cap
+def _residual_env_post_init_physx(self):
+    """PhysX GPU buffer step of TrainArmResidualEnvCfg.__post_init__: the training values in every process (training,
+    judging, replay and every render — physics is the same everywhere; the drawing-only small-buffer profile
+    DEXENGINE_PHYSX_LITE is removed and dies when given: dexengine.rl.tasks.switches_removed)."""
+    # Lower the training-scale buffer exponents by k = physx_shift() (2^26 -> 2^(26-k), ...). There are
+    # only 6 contact sensors per hand (12 for both), so the unshifted values over-allocate (10 GB); PhysX
+    # warns explicitly on overflow, so a measured reduction is safe. Canonical 2 = VRAM 30.9 -> 19.3 GB
+    # (32 clips) and 20.4 GB (256 clips), 0 overflows measured.
+    _shift = physx_shift()
+    self.sim.physx.gpu_found_lost_pairs_capacity = 2 ** (26 - _shift)
+    self.sim.physx.gpu_found_lost_aggregate_pairs_capacity = 2 ** (26 - _shift)
+    self.sim.physx.gpu_total_aggregate_pairs_capacity = 2 ** (26 - _shift)
+    self.sim.physx.gpu_max_rigid_contact_count = 2 ** (27 - _shift)
+    self.sim.physx.gpu_max_rigid_patch_count = 2 ** (23 - _shift)
+    # Memory knobs set in the process environment (unset = the
+    # values above). DEXENGINE_PHYSX_CONTACT_CAP_LOG2 / DEXENGINE_PHYSX_PATCH_CAP_LOG2 set the contact /
+    # patch stream caps as powers of two; past a cap PhysX reports a buffer overflow and drops the extra
+    # contacts of that frame, so a cap is only lowered with headroom over the measured peak.
+    # DEXENGINE_PHYSX_CAP_AUTO=1 picks the caps from the card size (explicit caps win):
+    # < 40 GB -> contact 2^22, patch 2^19; >= 40 GB -> 2^23, 2^20.
+    _cap_c = env_flags.get("DEXENGINE_PHYSX_CONTACT_CAP_LOG2")
+    _cap_p = env_flags.get("DEXENGINE_PHYSX_PATCH_CAP_LOG2")
+    _cap_auto = env_flags.get("DEXENGINE_PHYSX_CAP_AUTO") == "1"
+    if _cap_c:
+        self.sim.physx.gpu_max_rigid_contact_count = 2 ** int(_cap_c)
+    if _cap_p:
+        self.sim.physx.gpu_max_rigid_patch_count = 2 ** int(_cap_p)
+    if _cap_c or _cap_p:
+        print(
+            f"[PhysX caps] override: contact=2^{int(_cap_c) if _cap_c else 27 - _shift} "
+            f"patch=2^{int(_cap_p) if _cap_p else 23 - _shift} (instead of the SHIFT={_shift} values)",
+            flush=True,
+        )
+    _auto_applied = _cap_auto and not (_cap_c or _cap_p)
+    if _auto_applied:
+        try:
+            import torch as _t_cap
 
-                _vram_gb = _t_cap.cuda.get_device_properties(0).total_memory / 2**30
-            except Exception:  # noqa: BLE001 — torch raises AssertionError or RuntimeError without a GPU; unknown VRAM reads 0
-                _vram_gb = 0.0
-            _cc, _pp = (23, 20) if _vram_gb >= 40 else (22, 19)
-            self.sim.physx.gpu_max_rigid_contact_count = 2**_cc
-            self.sim.physx.gpu_max_rigid_patch_count = 2**_pp
-            print(f"[PhysX caps] auto: VRAM={_vram_gb:.0f}G → contact=2^{_cc} patch=2^{_pp}", flush=True)
-        if _shift:
-            print(
-                f"[ArmResidual __post_init__] DEXENGINE_PHYSX_SHIFT={_shift} — "
-                f"found_lost/aggregate=2^{26 - _shift} contact=2^{27 - _shift} patch=2^{23 - _shift}"
-            )
+            _vram_gb = _t_cap.cuda.get_device_properties(0).total_memory / 2**30
+        except Exception:  # noqa: BLE001 — torch raises AssertionError or RuntimeError without a GPU; unknown VRAM reads 0
+            _vram_gb = 0.0
+        _cc, _pp = (23, 20) if _vram_gb >= 40 else (22, 19)
+        self.sim.physx.gpu_max_rigid_contact_count = 2**_cc
+        self.sim.physx.gpu_max_rigid_patch_count = 2**_pp
+        print(f"[PhysX caps] auto: VRAM={_vram_gb:.0f}G → contact=2^{_cc} patch=2^{_pp}", flush=True)
+    self._physx_cap_overrides = (bool(_cap_c) or _auto_applied, bool(_cap_p) or _auto_applied)
+    if _shift:
+        print(
+            f"[ArmResidual __post_init__] DEXENGINE_PHYSX_SHIFT={_shift} — "
+            f"found_lost/aggregate=2^{26 - _shift} contact=2^{27 - _shift} patch=2^{23 - _shift}"
+        )
 
 
 def _residual_env_post_init_split_artic(self):

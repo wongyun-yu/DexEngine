@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +97,7 @@ def _row_item(ds: str, o: dict, row: dict) -> tuple:
 #: extra_slots.clip_rows of the trees this process read last, with what the scene rules printed while computing them.
 #: `bodies` here and repair_bodies.with_bodies read the rows of the same tree, task_info and qpos rows.
 _ROWS: dict = {}
+_ROWS_LOCK = threading.Lock()
 _ROWS_MAX = 8
 
 
@@ -116,13 +118,17 @@ def scene_rows(tree, ti: dict, q: np.ndarray, echo: bool) -> list:
         qa.shape,
         qa.dtype.str,
     )
-    if key not in _ROWS:
-        if len(_ROWS) >= _ROWS_MAX:
-            _ROWS.clear()
+    with _ROWS_LOCK:
+        hit = _ROWS.get(key)
+    if hit is None:
         with stdio.capture() as buf:
             rows = XS.clip_rows(str(tree), ti, q, strict=False, kinds_only=True)
-        _ROWS[key] = (rows, buf.getvalue())
-    rows, text = _ROWS[key]
+        hit = (rows, buf.getvalue())
+        with _ROWS_LOCK:
+            if len(_ROWS) >= _ROWS_MAX:
+                _ROWS.pop(next(iter(_ROWS)))
+            _ROWS[key] = hit
+    rows, text = hit
     if echo and text:
         sys.stdout.write(text)
         sys.stdout.flush()

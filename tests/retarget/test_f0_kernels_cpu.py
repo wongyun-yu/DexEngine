@@ -3,8 +3,8 @@
 Synthetic inputs exercise every branch: two objects (sample, kd-tree and hull offsets), points below the desk, points
 outside the AABB and the 26-DOP, nearest-sample ties (duplicate samples with opposite normals, so the lowest-index
 rule decides the inside verdict), and points inside and outside the hulls on both sides of the clearance and
-penetration margins. `python tests/retarget/test_f0_kernels_cpu.py --write` rewrites the golden. GPU_FUSE_FP is off,
-so the IEEE operations run in written order on every device; this test proves the CPU result only.
+penetration margins. `python tests/retarget/test_f0_kernels_cpu.py --write` rewrites the golden. This test proves the
+CPU result only; on the GPU the kernels are built with FMA contraction unless DEXENGINE_F0_STRICT_FP=1.
 """
 
 from __future__ import annotations

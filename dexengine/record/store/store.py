@@ -423,7 +423,7 @@ def store(out: Path, items: list[dict], source: dict) -> dict:
     vids = {
         k: [episode_file(out, lay, VIDEO_PATH, i, video_key=k) for i in range(len(eps))] for k in VIDEO_KEYS.values()
     }
-    features |= CL.video_features(_ffprobe, vids, rmeta["fps"])
+    features |= CL.video_features(CL.measure_video, vids, rmeta["fps"])
     write_task_meta(out, eps, tasks)
     info = dict(
         codebase_version=CODEBASE,

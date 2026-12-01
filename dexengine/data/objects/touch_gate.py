@@ -22,6 +22,8 @@ an articulated main object's every link posed at each frame's joint values (the 
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 from dexengine.data.objects import collider_shape as CS
@@ -31,6 +33,7 @@ from dexengine.data.objects import scene_requirement as SR
 RULE_ID = "S-touch-gate"
 FRAME_STRIDE = 1  # every tree frame is measured
 MEMO: dict = {}
+_MEMO_LOCK = threading.Lock()
 
 
 class Body:
@@ -152,12 +155,15 @@ def gate_row(tree_dir, ti: dict, q: np.ndarray, row: dict, mains: list[dict], ki
             hash(T0.tobytes()),
             kinds_only,
         )
-        if key not in MEMO:
-            if len(MEMO) >= 256:
-                MEMO.clear()
+        with _MEMO_LOCK:
+            d = MEMO.get(key)
+        if d is None:
             stop = SR.TRUE_SHAPE_OVERLAP_M if kinds_only else None
-            MEMO[key] = pair_depth(sh, q, XG.pose_mats(q, int(m["qpos_start"])), st, T0, stop_above=stop)
-        d = MEMO[key]
+            d = pair_depth(sh, q, XG.pose_mats(q, int(m["qpos_start"])), st, T0, stop_above=stop)
+            with _MEMO_LOCK:
+                if len(MEMO) >= 256:
+                    MEMO.pop(next(iter(MEMO)))
+                MEMO[key] = d
         pairs[str(m["name"])] = {"depth_m": round(d, 4), "pass": d <= SR.TRUE_SHAPE_OVERLAP_M}
         if kinds_only and not pairs[str(m["name"])]["pass"]:
             pairs[str(m["name"])]["depth_at_least"] = True

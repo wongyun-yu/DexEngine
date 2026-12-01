@@ -249,7 +249,7 @@ def _forward_kinematics(model, data, qpos_all, bodies: dict, sites: dict, verbos
     t0 = time.time()
     for t in range(T):
         data.qpos[:] = qpos_all[t]
-        mujoco.mj_forward(model, data)
+        mujoco.mj_kinematics(model, data)
         for side in ("right", "left"):
             for j, (bidx, _name) in enumerate(bodies[side]):
                 out[side]["pos"][t, j] = data.xpos[bidx]

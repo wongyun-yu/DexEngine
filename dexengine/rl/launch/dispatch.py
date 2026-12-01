@@ -60,6 +60,8 @@ def manifest(plan: Plan, out: str) -> str:
     roster = records.arg_path(req, records.log_dir(False, req.run_tree) / f"{out}_roster.txt")
     lines.append(f"ROSTER_RECORD={roster} SEQ_DIR={req.seq_dir}")
     lines += [f"RECIPE::{k}={v[k]}" for k in sorted(v)]
+    if req.mode == "train":
+        lines.append(f"RECIPE::MPS_WORKERS={int(req.mps_workers or 1)}")
     lines += [f"{k}={val}" for k, val in sorted(plan.env.items())]
     return "\n".join(lines) + "\n"
 
@@ -74,6 +76,18 @@ def run(req: Request) -> int:
         records.check_coll_preset(tree, req.run, plan.preset, "judge")
     if req.mode == "render":
         records.check_coll_preset(tree, req.run, plan.preset, "render", render_rundir=req.render_rundir)
+    if req.mode == "train":
+        from dexengine.rl.launch import mps, training
+
+        waited = False
+        if not req.dry_run and not training.is_trained(plan):
+            if req.path == "bi":
+                records.check_coll_preset(tree, req.run, plan.preset, "train", fresh=True)
+            gpu_vram = process.wait_gpu(req.gpu, need) if (req.path == "bi" and need) else None
+            waited = bool(req.path == "bi" and need)
+            mps.resolve_request_workers(plan, ref / f"{out}_cmd.txt", gpu_vram=gpu_vram)
+        records.write_manifest(ref / f"{out}_cmd.txt", manifest(plan, out))
+        return training.train(plan, ref, need, waited=waited)
     records.write_manifest(ref / f"{out}_cmd.txt", manifest(plan, out))
     if req.mode == "smoke":
         return _smoke(plan, ref)
@@ -81,11 +95,7 @@ def run(req: Request) -> int:
         return _judge(plan, ref, need)
     if req.mode == "render":
         return _render(plan, ref)
-    if req.mode == "replay":
-        return _replay(plan, ref)
-    from dexengine.rl.launch import training
-
-    return training.train(plan, ref, need)
+    return _replay(plan, ref)
 
 
 def _smoke(plan: Plan, ref: Path) -> int:
@@ -128,7 +138,7 @@ def _judge(plan: Plan, ref: Path, need: int) -> int:
 def _render(plan: Plan, ref: Path) -> int:
     """Dump only (Request: DRAW_MODES_DUMP_ONLY): one frozen-render dump per checkpoint for a record session."""
     req = plan.req
-    calls = modes.render_calls(plan, modes.scene_env(plan, physx_lite=True))
+    calls = modes.render_calls(plan, modes.scene_env(plan))
     first_rc = 0
     for call in calls:
         first_rc = first_rc or process.start(process.resolve_call(plan, call, ref), req.root, req.dry_run)
@@ -140,7 +150,7 @@ def _replay(plan: Plan, ref: Path) -> int:
     """Dump only (Request: DRAW_MODES_DUMP_ONLY): one kinematic replay dump per clip (one-clip view folder each) for
     the record render."""
     req = plan.req
-    look = modes.scene_env(plan, physx_lite=req.path == "bi")
+    look = modes.scene_env(plan)
     clips = modes.replay_clips(plan)
     first_rc = 0
     tmp = Path(tempfile.mkdtemp(prefix="replay_seq_"))

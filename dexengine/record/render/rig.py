@@ -32,14 +32,15 @@ TILT_NOTE = (
 
 
 def collect_scene_look() -> dict:
-    """Scene look of the record render = the one canonical look (looks.look_d.apply, look D: room, lights, materials,
-    props; it also sets the frame-guard token). A missing look asset dies; the [COLLECT_LOOK] markers are checked again
-    in the session log. Returns the look meta (render_meta render_look)."""
+    """Scene look of the record render = the full look D the scene build applied to this stage before physics started
+    (looks.look_d.applied; the build — rl.env_setup.scene_look — also set the frame-guard token). A stage without it
+    dies; the [COLLECT_LOOK] markers are checked again in the session log. Returns the look meta (render_meta
+    render_look)."""
     import omni.usd
 
     from dexengine.record.looks import look_d as collect_look
 
-    return collect_look.apply(omni.usd.get_context().get_stage())
+    return collect_look.applied(omni.usd.get_context().get_stage())
 
 
 def hide_markers(raw_env) -> None:
@@ -71,7 +72,7 @@ def _fit_pitch(p, d, kz, meas, hist, joint, self, groups, canon_meas):
             break
         joint += err
         self.set_head(joint)
-        self.render(2)
+        self._sync_kinematics()
         p, _q, _f, meas = self.pose("collect_ego_left")
     else:
         raise SystemExit(f"[COLLECT_CAM] pitch fixed point did not converge: {hist}")
@@ -239,10 +240,14 @@ class Rig:
         self.robot.write_joint_state_to_sim(pos, torch.zeros_like(pos), joint_ids=ids, env_ids=self.eids)
         self.robot.set_joint_position_target(pos, joint_ids=ids, env_ids=self.eids)
 
+    def _sync_kinematics(self) -> None:
+        """Push written head joints through PhysX kinematics without paying a 5-camera RTX render."""
+        self.env.sim.physics_sim_view.update_articulations_kinematic()
+
     def _ego_at(self, q):
         """Left eye (pos, q_ros, fwd) of the head pose (yaw, pitch) rad: the pose_fn of render.framing."""
         self.set_heads({self.yaw_joint: q[0], self.head_joint: q[1]})
-        self.render(2)
+        self._sync_kinematics()
         p, qr, f, _ = self.pose("collect_ego_left")
         return p, qr, f
 
@@ -330,7 +335,7 @@ class Rig:
                 raise InputMissingError("[COLLECT_CAM] aerial scene framing has no trajectory points (groups)")
             return
         self.set_heads(self.pinned)
-        self.render(2)
+        self._sync_kinematics()
         p, q, _f, _ = self.pose("collect_ego_left")
         fill = CF.stats(groups, p, q, kz)
         scene = "aerial" if self.desk_dz else "desk"
@@ -452,6 +457,28 @@ class Rig:
     def head_meta(self, frames: list) -> dict:
         """The head of render_meta: owner of the stored state's head joints (store.meta.render_head reads it)."""
         return {"joints": list(self.head_names), "pinned_rad": dict(self.pinned), "frame_rad": frames}
+
+    def rgb_gpu(self, key: str):
+        """Cropped RGB uint8 tensor on GPU (clone so subsequent renders cannot alias it; 0 D2H transfer)."""
+        import torch
+
+        from dexengine.record.looks import look_guard as LG
+
+        LG.require(f"render.rig.Rig.rgb_gpu({key})")
+        if key not in self.active:
+            raise InputMissingError(f"[COLLECT_CAM] {key} is a camera that is off: it cannot be read")
+        fr = self.cams[key].data.output["rgb"][self.e].detach()
+        if fr.dtype != torch.uint8:
+            fr = (fr * 255.0).clamp_(0.0, 255.0).to(torch.uint8)
+        fr = fr[..., :3]
+        return (CC.crop_ego(fr) if key in EGO_KEYS else fr).clone()
+
+    def capture_gpu(self, n: int = STILL_WARMUP, cams: tuple[str, ...] = ("egoL",)) -> dict:
+        """Render n steps and return only the requested cameras as GPU uint8 tensors (no depth/unused D2H)."""
+        key_of = {"egoL": "collect_ego_left", "egoR": "collect_ego_right", "exo": "collect_exo_front"}
+        self.set_heads(self.pinned)
+        self.render(n)
+        return {c: self.rgb_gpu(key_of[c]) for c in cams}
 
     def capture(self, n: int = STILL_WARMUP) -> dict:
         """Draw the current state (head = automatic pitch) n more times, then capture egoL, egoR (RGB uint8), depth_m

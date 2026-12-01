@@ -18,6 +18,8 @@ hand enters the still extra; measured only, the reference is kept as recorded).
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 from dexengine.data.objects import scene_requirement as SR
@@ -36,6 +38,7 @@ PRUNE_EPS_M = 1e-9  # margin of the floor pruning (rounding of the surface dista
 POINT_CHUNK = 32768  # points per signed-distance call (a memory setting: the values do not depend on it)
 HULL_CACHE_MAX = 512  # hulls kept by `_hull` (a memory setting: a hull's parts depend only on its vertices)
 _HULLS: dict = {}
+_HULLS_LOCK = threading.Lock()
 
 
 def _hull(CS, v: np.ndarray):
@@ -44,11 +47,14 @@ def _hull(CS, v: np.ndarray):
     same input and the shared Parts is the one a fresh build gives."""
     v = np.asarray(v, float)
     key = (v.shape, v.tobytes())
-    got = _HULLS.get(key)
+    with _HULLS_LOCK:
+        got = _HULLS.get(key)
     if got is None:
-        if len(_HULLS) >= HULL_CACHE_MAX:
-            _HULLS.clear()
-        got = _HULLS[key] = CS.Parts([v])
+        got = CS.Parts([v])
+        with _HULLS_LOCK:
+            if len(_HULLS) >= HULL_CACHE_MAX:
+                _HULLS.clear()
+            _HULLS[key] = got
     return got
 
 

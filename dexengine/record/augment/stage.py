@@ -207,7 +207,29 @@ def canon_problem(m: dict) -> str:
     )
 
 
-def gen(a, cell: dict, clip: str, d: Path, shadow: Path, env: dict, bundle: Path) -> Path:
+def _shared_pool_env(a, clip: str, info: dict, shadow: Path, env: dict, pools, pool_log_dir: Path) -> dict:
+    """Attach a bundle-shared resident Bake Pool to `place_gen` env when axes match (0.0 s per-clip boot)."""
+    if pools is None or os.environ.get("DEXENGINE_AUG_SHARED_POOL", "1") == "0":
+        return env
+    from dexengine.core import capacity  # noqa: PLC0415
+    from dexengine.record.augment import bake as AB  # noqa: PLC0415
+
+    try:
+        stub = types.SimpleNamespace(
+            ds=info["ds"], emb=info["emb"], hand=a.hand, arm=env["DEXENGINE_ARM"], tree_name=clip
+        )
+        ctx = AB.clip_ctx(stub)
+        penv = AB.bake_env(stub, ctx["active"], shadow, base_env=env)
+        n_jobs = PF.pool_sizes()["gen"]
+        p = capacity.plan("dexengine.record.augment.bake_run", n_jobs, n_jobs)
+        cenv = capacity.child_env(p.threads, penv)
+        pdir, pkey = pools.ensure(p.workers, pool_log_dir, cenv)
+    except (InputMissingError, KeyError, FileNotFoundError, SystemExit):
+        return env
+    return dict(env, **{AB.ENV_POOL_DIR: str(pdir), AB.ENV_POOL_KEY: pkey})
+
+
+def gen(a, cell: dict, clip: str, d: Path, shadow: Path, env: dict, bundle: Path, pools=None) -> Path:
     name = clip.removesuffix(P.TREE_SFX)
     vj = d / "gen" / f"variants_{name}.json"
     if vj.is_file():
@@ -215,6 +237,7 @@ def gen(a, cell: dict, clip: str, d: Path, shadow: Path, env: dict, bundle: Path
         return vj
     info = clip_info(cell, clip)
     say(f"{name}: judged cell bundle {bundle} · clip_seed {AP.clip_seed(info['ds'], name)}")
+    run_env = _shared_pool_env(a, clip, info, shadow, env, pools, shadow.parent / "_bake_pool")
     run_logged(
         [
             sys.executable,
@@ -241,7 +264,7 @@ def gen(a, cell: dict, clip: str, d: Path, shadow: Path, env: dict, bundle: Path
         ],
         d / "gen.log",
         SR.GenBound(TIMEOUT_PER_CLIP_S),
-        env,
+        run_env,
         "[AUG_GEN] DONE",
     )
     return vj
@@ -255,7 +278,7 @@ def rollout(a, cell: dict, vj: Path, d: Path, shadow: Path, launch_args=()) -> t
     spec = dict(AR.cell_spec(cell, a.hand, a.main, shadow, base), variants=V)
     rd = d / "run"
     rj = rd / "run.json"
-    if rj.is_file() and json.loads(rj.read_text()).get("rc") == 0 and (rd / "rollouts.npz").is_file():
+    if AR.run_ok(rj) and (rd / "rollouts.npz").is_file():
         say(f"rollout present {rd}")
     elif AR.run_spec(spec, shadow, rd, "A", AP.EPC, a.gpu, "", k_keep=AP.K_KEEP, launch_args=launch_args) != 0:
         raise SystemExit(f"{MARK} rollout failed: {rd}/session.log")

@@ -207,10 +207,14 @@ def audit_env(
         unknown,
     ) = _collect_collision_state(scene, env_root, cls, stage)
     from dexengine.rl.tasks.scene import collision_dyn_pairs as DG  # noqa: PLC0415 — the S-dyn-pairs group cut
+    from dexengine.rl.tasks.scene import collision_split_off as SG  # noqa: PLC0415 — split-artic robot_r/robot_l cut
 
     sides = [{k for k in obj_bodies if cls[k] == c} for c in ("OBJ_R", "OBJ_L")]
     cut = DG.cut(stage, *sides)
     filt["R7"] += cut  # R7 reads the cut (inter)
+    r2_cut, r3l_cut = SG.cut(stage, cls, robot_bodies)
+    filt["R2"] += r2_cut
+    filt["R3"] += r3l_cut
 
     res = _effective_rows(
         scene,

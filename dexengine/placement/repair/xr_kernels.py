@@ -18,6 +18,10 @@ def _warp():
     from dexengine.core import runtime_env
 
     wp = runtime_env.warp()
+    # Disable backward codegen BEFORE importing mujoco_warp._src.collision_gjk so imported @wp.func modules snapshot
+    # enable_backward=False instead of compiling unused adjoint functions.
+    wp.config.enable_backward = False
+    wp.config.quiet = True
 
     if "mujoco_warp" not in _sys.modules:
         # The top-level package __init__ pulls in the whole physics engine (forward, solver, io ...) at ~1.9 s. Only
@@ -39,12 +43,12 @@ def _warp():
 
     if FLOAT_MAX != 1e30:  # the separating-plane sentinel the filter reads (xr_gpu.GpuDist.query) — a change dies
         raise RuntimeError(f"[XR_GPU] mujoco_warp FLOAT_MAX is {FLOAT_MAX!r}, the filter was proven for 1e30")
-    wp.config.quiet = True
     _WP.update(
         wp=wp,
         NF=MJ_MAX_EPAFACES,
         NH=MJ_MAX_EPAHORIZON,
         kernels={},
+        gjk_kernels={},
         commit=_mjw_commit(),
         FAR=float(np.float32(FLOAT_MAX)),  # the sentinel as the float32 out_d reads back
     )
@@ -110,6 +114,81 @@ def struct_of(kind: str, arrays: dict):
     for name in cls.vars:
         setattr(st, name, arrays[name])
     return st
+
+
+def _gjk_kernel(T1: int, T2: int):
+    """GJK-only separating-plane kernel (no EPA codegen or 893 MB EPA polytope buffers): identical separating-plane
+    certificate to _ccd_kernel (out_d == FLOAT_MAX, out_n == 1) when pairs exceed cutoff, else out_d <= cutoff."""
+    W = _warp()
+    key = (int(T1), int(T2))
+    if key not in W["gjk_kernels"]:
+        W["gjk_kernels"][key] = _build_gjk_kernel(W["wp"], _structs(), *key)
+    return W["gjk_kernels"][key]
+
+
+def _build_gjk_kernel(wp, S: dict, T1: int, T2: int):
+    """Lightweight GJK-only kernel specialised to (T1, T2) for fast separating-plane filtering."""
+    from mujoco_warp._src.collision_gjk import FLOAT_MAX, _discrete_geoms, gjk
+    from mujoco_warp._src.collision_primitive import Geom
+
+    Model, Query, Out = S["model"], S["query"], S["out"]
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def _xr_gjk(model: Model, q: Query, tol: float, cutoff: float, iters: int, out: Out):
+        tid = wp.tid()
+        g1 = q.q_g1[tid]
+        g2 = q.q_g2[tid]
+        geom1 = Geom()
+        geom2 = Geom()
+        geom1.pos = wp.vec3(q.q_dx[tid], 0.0, 0.0)
+        geom1.rot = q.q_r1[tid]
+        geom1.size = model.geom_size[g1]
+        geom1.normal = wp.vec3(geom1.rot[0, 2], geom1.rot[1, 2], geom1.rot[2, 2])
+        geom2.pos = q.q_p2[tid]
+        geom2.rot = q.q_r2[tid]
+        geom2.size = model.geom_size[g2]
+        geom2.normal = wp.vec3(geom2.rot[0, 2], geom2.rot[1, 2], geom2.rot[2, 2])
+        t1 = wp.static(T1)
+        t2 = wp.static(T2)
+        if wp.static(T1 == 7):
+            d1 = model.geom_dataid[g1]
+            geom1.vertadr = model.mesh_vertadr[d1]
+            geom1.vertnum = model.mesh_vertnum[d1]
+            geom1.graphadr = model.mesh_graphadr[d1]
+            geom1.vert = model.mesh_vert
+            geom1.graph = model.mesh_graph
+            geom1.mesh_polyadr = -1
+            geom1.mesh_polynum = -1
+        if wp.static(T2 == 7):
+            d2 = model.geom_dataid[g2]
+            geom2.vertadr = model.mesh_vertadr[d2]
+            geom2.vertnum = model.mesh_vertnum[d2]
+            geom2.graphadr = model.mesh_graphadr[d2]
+            geom2.vert = model.mesh_vert
+            geom2.graph = model.mesh_graph
+            geom2.mesh_polyadr = -1
+            geom2.mesh_polynum = -1
+        geom1.index = -1
+        geom1.margin = 0.0
+        geom2.index = -1
+        geom2.margin = 0.0
+        is_discrete = _discrete_geoms(t1, t2)
+        c_eff = cutoff
+        if wp.static(T1 == 2 or T1 == 3):
+            c_eff = c_eff + geom1.size[0]
+            geom1.size = wp.vec3(0.0, geom1.size[1], geom1.size[2])
+        if wp.static(T2 == 2 or T2 == 3):
+            c_eff = c_eff + geom2.size[0]
+            geom2.size = wp.vec3(0.0, geom2.size[1], geom2.size[2])
+        res = gjk(tol, iters, geom1, geom2, geom1.pos, geom2.pos, t1, t2, c_eff, is_discrete)
+        if res.dist == FLOAT_MAX:
+            out.out_d[tid] = FLOAT_MAX
+            out.out_n[tid] = 1
+        else:
+            out.out_d[tid] = res.dist
+            out.out_n[tid] = 0
+
+    return _xr_gjk
 
 
 def _kernel(T1: int, T2: int):

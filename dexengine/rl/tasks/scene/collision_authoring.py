@@ -41,9 +41,11 @@ class PostSpawnHookScene(InteractiveScene):
             print(f"[PRE_PARSE] {label} done ({time.time() - t0:.1f}s, env {len(self.env_prim_paths)})", flush=True)
 
     def filter_collisions(self, global_prim_paths=None):
-        """Isaac Lab's env groups, then the robot-off groups and the dyn-pair groups the hooks planned, before PhysX
+        """Isaac Lab's env groups, then the robot-off, dyn-pair and obj-off groups the hooks planned, before PhysX
         parses the stage."""
         from dexengine.rl.tasks.scene import collision_dyn_pairs as DG
+        from dexengine.rl.tasks.scene import collision_obj_off as OG
+        from dexengine.rl.tasks.scene import collision_split_off as SG
         from dexengine.rl.tasks.scene.collision_groups import author_pending
 
         super().filter_collisions(global_prim_paths)
@@ -52,6 +54,10 @@ class PostSpawnHookScene(InteractiveScene):
             print(f"[PRE_PARSE] robot-off collision groups done ({time.time() - t0:.1f}s)", flush=True)
         if DG.author_pending(self) is not None:  # after the robot groups: the pair groups list them
             print(f"[PRE_PARSE] dyn-pair collision groups done ({time.time() - t0:.1f}s)", flush=True)
+        if OG.author_pending(self) is not None:  # after robot-off & dyn-pairs: inherits both group graphs
+            print(f"[PRE_PARSE] obj-off collision groups done ({time.time() - t0:.1f}s)", flush=True)
+        if SG.author_pending(self) is not None:  # last: splits robot<j>/group<j> -> robot_r<j>/robot_l<j>
+            print(f"[PRE_PARSE] split-off robot collision groups done ({time.time() - t0:.1f}s)", flush=True)
 
 
 def for_every_env(scene, fn, label: str):

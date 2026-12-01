@@ -10,6 +10,9 @@
                         (dumps only, for a record session: the RL trainer draws nothing — robot videos come only from
                          the record render, scripts/stage4_record.py; without --dry-run / DUMP_ONLY=1 these modes die)
   … --set NE=2048 --set LAGW=0                                            (recipe overrides, configs/rl/recipe.yaml)
+  … --mps-workers 1   (opt out of default single-GPU training MPS_WORKERS=2 Split & Merge; non-train/multi-GPU stay 1)
+  … --gpu-mode single|throughput   (single = 1 bundle/GPU lowest latency: 1xW=2 on 24 GiB, 1xW=4 on >= 32 GiB;
+                                    throughput = multi-bundle pipeline: 2xW=2 on >= 48 GiB via dexengine.cluster)
   … --set arm_ff=0 --set obj_spawn_hold=0       (RL switches: fields of dexengine.rl.tasks.switches.RLSwitches)
   … --dry-run           (write the manifest and the trainer argv dumps; train · smoke · judge also run each trainer
                          process's preflight: its pre-Kit checks and the scene-input checks of the env build, CPU
@@ -52,6 +55,8 @@ FLAG_ENV = {
     "judge_iter": "FROZEN_REPLAY_ITER",
     "render_rundir": "RENDER_RUNDIR",
     "extra": "EXTRA",
+    "mps_workers": "MPS_WORKERS",
+    "gpu_mode": "DEXENGINE_GPU_MODE",
 }
 
 

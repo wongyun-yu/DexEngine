@@ -26,6 +26,24 @@ def main(argv=None) -> int:
     r = sub.add_parser("run", help="run on local GPUs")
     r.add_argument("--gpus", default=os.environ.get("CUDA_VISIBLE_DEVICES", ""), help="GPU ids, comma-separated")
     r.add_argument("--log-dir", required=True)
+    r.add_argument(
+        "--gpu-mode",
+        choices=("throughput", "single"),
+        default="throughput",
+        help="GPU scheduling mode: 'throughput' packs multi-bundle slots on >= 48 GiB GPUs (2xW=2); "
+        "'single' dedicates each GPU to 1 bundle for lowest single-bundle latency (1xW=4 on >= 32 GiB)",
+    )
+    r.add_argument(
+        "--slots-per-gpu",
+        default="auto",
+        help="concurrent single-GPU bundles per GPU ('auto' detects from GPU VRAM + host RAM, or integer >= 1)",
+    )
+    r.add_argument(
+        "--slot-stagger-s",
+        type=float,
+        default=runner.SLOT_STAGGER_S,
+        help="seconds between launching concurrent slots on the same GPU (default: 45)",
+    )
     s = config.add_cli(sub.add_parser("slurm", help="write a Slurm array script"))
     s.add_argument("--name", required=True)
     s.add_argument("--log-dir", required=True)
@@ -37,7 +55,14 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     jobs = load_jobs(a.jobs)
     if a.cmd == "run":
-        rcs = runner.run_local(jobs, [g for g in a.gpus.split(",") if g.strip()], a.log_dir)
+        rcs = runner.run_local(
+            jobs,
+            [g for g in a.gpus.split(",") if g.strip()],
+            a.log_dir,
+            slots_per_gpu=a.slots_per_gpu,
+            slot_stagger_s=a.slot_stagger_s,
+            gpu_mode=a.gpu_mode,
+        )
         bad = {n: rc for n, rc in rcs.items() if rc != 0}
         print(f"[cluster] {len(rcs) - len(bad)}/{len(jobs)} jobs ok" + (f" · failed {bad}" if bad else ""))
         return 0 if not bad and len(rcs) == len(jobs) else 1

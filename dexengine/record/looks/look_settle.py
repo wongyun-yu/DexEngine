@@ -62,19 +62,35 @@ def settle_flat(trace: list) -> dict | None:
     return None
 
 
+def _settle_capture(rig, use_gpu: bool):
+    """Capture only SETTLE_CAMS on GPU when supported (0 D2H pixel copies), else fall back to CPU capture."""
+    if use_gpu:
+        import torch
+
+        cap = rig.capture_gpu(4, SETTLE_CAMS)
+        return torch.cat([cap[c].reshape(-1) for c in SETTLE_CAMS]).to(torch.int16)
+    import numpy as np
+
+    cap = rig.capture(4)
+    return np.concatenate([cap[c].reshape(-1) for c in SETTLE_CAMS]).astype(np.int16)
+
+
 def settle_load(rig, info: dict | None = None) -> int:
     """Settle stage 1 (MDL compile, texture load): until the mean pixel |delta| of consecutive captures (4 renders) is
     below SETTLE_TOL; returns the number of rounds. Two-eye settles also converge on a plateau (settle_flat, from
     round SETTLE_FLAT_N; recorded in info). Dies when it never converges."""
-    import numpy as np
-
     prev, trace = None, []
     flat_on = SETTLE_CAMS == ("egoL", "egoR")
+    use_gpu = callable(getattr(rig, "capture_gpu", None))
     for r in range(SETTLE_MAX):
-        cap = rig.capture(4)
-        cur = np.concatenate([cap[c].reshape(-1) for c in SETTLE_CAMS]).astype(np.int16)
+        cur = _settle_capture(rig, use_gpu)
         if prev is not None:
-            d = float(np.abs(cur - prev).mean())
+            if use_gpu:
+                d = float((cur - prev).abs().float().mean().item())
+            else:
+                import numpy as np
+
+                d = float(np.abs(cur - prev).mean())
             trace.append(round(d, 3))
             if d < SETTLE_TOL:
                 print(f"{MARK} settle {r + 1} rounds · |Δ| {d:.3f} < {SETTLE_TOL}", flush=True)
@@ -102,7 +118,14 @@ def chan_means(cap) -> dict:
     """Capture -> per-camera channel means (8-bit floats), the unit of the stage-2 drift measurement."""
     import numpy as np
 
-    return {c: cap[c].reshape(-1, 3).astype(np.float64).mean(0) for c in SETTLE_CAMS}
+    out = {}
+    for c in SETTLE_CAMS:
+        img = cap[c]
+        if hasattr(img, "is_cuda"):
+            out[c] = img.reshape(-1, 3).double().mean(0).cpu().numpy()
+        else:
+            out[c] = img.reshape(-1, 3).astype(np.float64).mean(0)
+    return out
 
 
 def settle_drift(rig) -> dict:
@@ -110,11 +133,12 @@ def settle_drift(rig) -> dict:
     import numpy as np
 
     hist = []
+    use_gpu = callable(getattr(rig, "capture_gpu", None))
     for _ in range(DRIFT_MAX):
         rig.render(DRIFT_EXTRA)
-        a = chan_means(rig.capture(4))
+        a = chan_means(rig.capture_gpu(4, SETTLE_CAMS) if use_gpu else rig.capture(4))
         rig.render(DRIFT_GAP)
-        b = chan_means(rig.capture(4))
+        b = chan_means(rig.capture_gpu(4, SETTLE_CAMS) if use_gpu else rig.capture(4))
         d = max(float(np.abs(b[c] - a[c]).max()) for c in SETTLE_CAMS)
         hist.append(round(d, 3))
         if d < DRIFT_TOL:

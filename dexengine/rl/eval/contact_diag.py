@@ -138,9 +138,11 @@ def _contact_audit_setup(
     tip_ids = resolve_tip_body_ids(hand, side)
     surf = load_object_surface_points(args_cli.object_mesh_dir, raw_env.device)
     hbn = hand.data.body_names
-    cs = scene["right_hand_contact"]
-    sbn = cs.body_names
-    sensor_tip_ids = [sbn.index(hbn[i]) if hbn[i] in sbn else -1 for i in tip_ids]
+    hc_key = f"{side}_hand_contact"
+    cs = scene[hc_key] if hc_key in scene.sensors else None
+    sensor_tip_ids = (
+        [cs.body_names.index(hbn[i]) if hbn[i] in cs.body_names else -1 for i in tip_ids] if cs is not None else []
+    )
     obj_sensors = [scene[n] for n in OBJ_SENSOR_NAMES[side]]
     names = ["thumb", "index", "middle", "ring", "pinky"]
     F_TH, D_TH = 0.5, 0.01
@@ -155,6 +157,8 @@ def _contact_audit_setup(
         return torch.stack(cols, dim=1)  # (N,5)
 
     def _netforce():
+        if cs is None:
+            return torch.stack([torch.norm(s.data.net_forces_w[:, 0, :], dim=-1) for s in obj_sensors], dim=1)
         net = cs.data.net_forces_w
         return torch.stack(
             [

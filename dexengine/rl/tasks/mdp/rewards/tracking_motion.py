@@ -24,20 +24,17 @@ class RewardEefVel(_BimanualRewardBase):
     def __call__(self, env: ManagerBasedEnv, k: float = 1.0, side: str = "both") -> torch.Tensor:
         ref_body = self._traj_mgr.get_reference_body_pos(env.episode_length_buf)
 
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
+        def _side_vel(s: str) -> torch.Tensor:
+            hand = env.scene[f"{s}_hand"]
+            pid = self._rh_palm_body_id if s == "right" else self._lh_palm_body_id
+            cur = hand.data.body_link_lin_vel_w[:, pid, :]
+            return torch.exp(-k * torch.norm(ref_body[f"{s}_body_vel"][:, _PALM_IDX, :] - cur, dim=-1))
 
-        # Right hand
-        rh_cur = rh.data.body_link_lin_vel_w[:, self._rh_palm_body_id, :]
-        rh_ref = ref_body["right_body_vel"][:, _PALM_IDX, :]
-        rh_dist = torch.norm(rh_ref - rh_cur, dim=-1)
-
-        # Left hand
-        lh_cur = lh.data.body_link_lin_vel_w[:, self._lh_palm_body_id, :]
-        lh_ref = ref_body["left_body_vel"][:, _PALM_IDX, :]
-        lh_dist = torch.norm(lh_ref - lh_cur, dim=-1)
-
-        return self._combine(torch.exp(-k * rh_dist), torch.exp(-k * lh_dist))
+        if self._side == "right":
+            return _side_vel("right")
+        if self._side == "left":
+            return _side_vel("left")
+        return 0.5 * (_side_vel("right") + _side_vel("left"))
 
 
 class RewardJointsVel(_BimanualRewardBase):
@@ -52,32 +49,24 @@ class RewardJointsVel(_BimanualRewardBase):
 
     def __call__(self, env: ManagerBasedEnv, k: float = 1.0, side: str = "both") -> torch.Tensor:
         frame_ids = env.episode_length_buf
-
-        # Reference state at t and t+1
         ref_t = self._traj_mgr.get_reference_state(frame_ids)
-        ref_t1 = self._traj_mgr.get_reference_state(frame_ids + 1)
+        ref_t1 = self._traj_mgr.get_reference_state(frame_ids, frame_offset=1)
 
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
+        def _side_jvel(s: str) -> torch.Tensor:
+            hand = env.scene[f"{s}_hand"]
+            traj_ids = self._rh_traj_indep_ids if s == "right" else self._lh_traj_indep_ids
+            indep_ids = self._rh_indep_ids if s == "right" else self._lh_indep_ids
+            key = f"{s}_hand_qpos"
+            ref_dq = (ref_t1[key][:, traj_ids] - ref_t[key][:, traj_ids]) * self._fps
+            cur_dq = hand.data.joint_vel[:, indep_ids]
+            m = min(ref_dq.shape[-1], cur_dq.shape[-1])
+            return torch.exp(-k * torch.abs(ref_dq[:, :m] - cur_dq[:, :m]).mean(dim=-1))
 
-        # Right hand: independent joint velocities
-        rh_ref_dq = (
-            ref_t1["right_hand_qpos"][:, self._rh_traj_indep_ids] - ref_t["right_hand_qpos"][:, self._rh_traj_indep_ids]
-        ) * self._fps
-        rh_cur_dq = rh.data.joint_vel[:, self._rh_indep_ids]
-        # Truncate to match dims (ref may have 12/18, current may have 6/12)
-        min_dim = min(rh_ref_dq.shape[-1], rh_cur_dq.shape[-1])
-        rh_err = torch.abs(rh_ref_dq[:, :min_dim] - rh_cur_dq[:, :min_dim]).mean(dim=-1)
-
-        # Left hand
-        lh_ref_dq = (
-            ref_t1["left_hand_qpos"][:, self._lh_traj_indep_ids] - ref_t["left_hand_qpos"][:, self._lh_traj_indep_ids]
-        ) * self._fps
-        lh_cur_dq = lh.data.joint_vel[:, self._lh_indep_ids]
-        min_dim_l = min(lh_ref_dq.shape[-1], lh_cur_dq.shape[-1])
-        lh_err = torch.abs(lh_ref_dq[:, :min_dim_l] - lh_cur_dq[:, :min_dim_l]).mean(dim=-1)
-
-        return self._combine(torch.exp(-k * rh_err), torch.exp(-k * lh_err))
+        if self._side == "right":
+            return _side_jvel("right")
+        if self._side == "left":
+            return _side_jvel("left")
+        return 0.5 * (_side_jvel("right") + _side_jvel("left"))
 
 
 class RewardFingerPose(_BimanualRewardBase):
@@ -93,8 +82,6 @@ class RewardFingerPose(_BimanualRewardBase):
 
     def __call__(self, env: ManagerBasedEnv, k: float = 4.0, side: str = "both") -> torch.Tensor:
         ref = self._traj_mgr.get_reference_state(env.episode_length_buf)
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
 
         def _pose(asset, indep_ids, traj_ids, ref_key):
             if indep_ids is None or len(indep_ids) == 0:
@@ -105,9 +92,14 @@ class RewardFingerPose(_BimanualRewardBase):
             err = torch.abs(ref_q[:, :m] - cur_q[:, :m]).mean(dim=-1)
             return torch.exp(-k * err)
 
-        rh_r = _pose(rh, self._rh_indep_ids, self._rh_traj_indep_ids, "right_hand_qpos")
-        lh_r = _pose(lh, self._lh_indep_ids, self._lh_traj_indep_ids, "left_hand_qpos")
-        return self._combine(rh_r, lh_r)
+        if self._side == "right":
+            return _pose(env.scene["right_hand"], self._rh_indep_ids, self._rh_traj_indep_ids, "right_hand_qpos")
+        if self._side == "left":
+            return _pose(env.scene["left_hand"], self._lh_indep_ids, self._lh_traj_indep_ids, "left_hand_qpos")
+        return 0.5 * (
+            _pose(env.scene["right_hand"], self._rh_indep_ids, self._rh_traj_indep_ids, "right_hand_qpos")
+            + _pose(env.scene["left_hand"], self._lh_indep_ids, self._lh_traj_indep_ids, "left_hand_qpos")
+        )
 
 
 class RewardPower(_BimanualRewardBase):
@@ -117,13 +109,15 @@ class RewardPower(_BimanualRewardBase):
     """
 
     def __call__(self, env: ManagerBasedEnv, k: float = 10.0, side: str = "both") -> torch.Tensor:
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
+        def _side_power(s: str) -> torch.Tensor:
+            hand = env.scene[f"{s}_hand"]
+            return torch.exp(-k * torch.sum(torch.abs(hand.data.joint_vel * hand.data.applied_torque), dim=-1))
 
-        rh_power = torch.sum(torch.abs(rh.data.joint_vel * rh.data.applied_torque), dim=-1)
-        lh_power = torch.sum(torch.abs(lh.data.joint_vel * lh.data.applied_torque), dim=-1)
-
-        return self._combine(torch.exp(-k * rh_power), torch.exp(-k * lh_power))
+        if self._side == "right":
+            return _side_power("right")
+        if self._side == "left":
+            return _side_power("left")
+        return 0.5 * (_side_power("right") + _side_power("left"))
 
 
 class RewardWristPower(_BimanualRewardBase):
@@ -140,27 +134,20 @@ class RewardWristPower(_BimanualRewardBase):
         self._lh_wrist_ids = self._find_joint_ids(lh, resolve_wrist_joints(lh, "left"))
 
     def __call__(self, env: ManagerBasedEnv, k: float = 2.0, side: str = "both") -> torch.Tensor:
-        rh = env.scene["right_hand"]
-        lh = env.scene["left_hand"]
         N = env.num_envs
 
-        if self._rh_wrist_ids is not None:
-            rh_power = torch.sum(
-                torch.abs(rh.data.joint_vel[:, self._rh_wrist_ids] * rh.data.applied_torque[:, self._rh_wrist_ids]),
-                dim=-1,
-            )
-        else:
-            rh_power = torch.zeros(N, device=env.device)
+        def _side_wp(s: str, ids) -> torch.Tensor:
+            if ids is None:
+                return torch.ones(N, device=env.device)
+            hand = env.scene[f"{s}_hand"]
+            p = torch.sum(torch.abs(hand.data.joint_vel[:, ids] * hand.data.applied_torque[:, ids]), dim=-1)
+            return torch.exp(-k * p)
 
-        if self._lh_wrist_ids is not None:
-            lh_power = torch.sum(
-                torch.abs(lh.data.joint_vel[:, self._lh_wrist_ids] * lh.data.applied_torque[:, self._lh_wrist_ids]),
-                dim=-1,
-            )
-        else:
-            lh_power = torch.zeros(N, device=env.device)
-
-        return self._combine(torch.exp(-k * rh_power), torch.exp(-k * lh_power))
+        if self._side == "right":
+            return _side_wp("right", self._rh_wrist_ids)
+        if self._side == "left":
+            return _side_wp("left", self._lh_wrist_ids)
+        return 0.5 * (_side_wp("right", self._rh_wrist_ids) + _side_wp("left", self._lh_wrist_ids))
 
 
 class RewardActionRate(_BimanualRewardBase):
@@ -186,7 +173,7 @@ class RewardActionRate(_BimanualRewardBase):
             if self._prev_rh_actions is None:
                 self._prev_rh_actions = rh_actions.clone()
             rh_delta = torch.sum(torch.abs(rh_actions - self._prev_rh_actions), dim=-1)
-            self._prev_rh_actions = rh_actions.clone()
+            self._prev_rh_actions.copy_(rh_actions)
             rh_reward = torch.exp(-k * rh_delta)
 
         if self._side in ("left", "both"):
@@ -195,7 +182,7 @@ class RewardActionRate(_BimanualRewardBase):
             if self._prev_lh_actions is None:
                 self._prev_lh_actions = lh_actions.clone()
             lh_delta = torch.sum(torch.abs(lh_actions - self._prev_lh_actions), dim=-1)
-            self._prev_lh_actions = lh_actions.clone()
+            self._prev_lh_actions.copy_(lh_actions)
             lh_reward = torch.exp(-k * lh_delta)
 
         if self._side == "right":

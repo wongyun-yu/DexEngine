@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -78,6 +79,7 @@ KEEP_OFF = "pair_off"  # a main pair this rule does not free: S-dyn-pairs keeps 
 MAIN_KIND = "main"  # the kind of a main pair's partner
 _RANK = {CLEAN: 0, APPLIED: 0, SEPARATE: 1, HOLD: 2, DROP: 3}
 _MEMO: dict = {}
+_MEMO_LOCK = threading.Lock()
 DYNAMIC = DP.DYNAMIC_ROLES  # the Item classes dynamic in training (`dynamic`): an Item's class is its role
 
 
@@ -300,11 +302,15 @@ def plan(tree, q: np.ndarray | None = None) -> dict:
     ti_b = (tree / "task_info.json").read_bytes()
     on = RO.obj_repair_on()
     key = (str(tree), hashlib.sha1(np.ascontiguousarray(q).tobytes()).hexdigest(), hashlib.sha1(ti_b).hexdigest(), on)
-    if key not in _MEMO:
-        if len(_MEMO) >= 256:
-            _MEMO.clear()
-        _MEMO[key] = _plan(tree, json.loads(ti_b), np.asarray(q), on)
-    return _MEMO[key]
+    with _MEMO_LOCK:
+        hit = _MEMO.get(key)
+    if hit is None:
+        hit = _plan(tree, json.loads(ti_b), np.asarray(q), on)
+        with _MEMO_LOCK:
+            if len(_MEMO) >= 256:
+                _MEMO.pop(next(iter(_MEMO)))
+            _MEMO[key] = hit
+    return hit
 
 
 def applied(tree, q: np.ndarray) -> np.ndarray:

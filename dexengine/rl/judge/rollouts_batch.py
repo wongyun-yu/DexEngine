@@ -420,37 +420,27 @@ def _record_active_envs(
     if traj_recorder is not None:
         traj_recorder.after_step(step, term, trunc, done_mask)
 
-    # Process newly completed envs (only count first completion)
+    # Process newly completed envs (only count first completion); batch D2H to avoid 4 syncs per env
     newly_done = done & ~done_mask
     if newly_done.any():
-        newly_done_ids = newly_done.nonzero(as_tuple=True)[0]
-        for eid in newly_done_ids:
-            eid_int = eid.item()
-            if eid_int >= batch_size:
-                continue
-
-            cid = clip_assignment[eid_int].item()
-            is_early = (term[eid] & ~trunc[eid]).item()
-            ep_len = ep_len_tracker[eid].item()
-
-            # Per-clip recorder: save or discard this env's trajectory
-            if per_clip_recorder is not None:
-                per_clip_recorder.process_done(eid_int, terminated=is_early)
-
-            if is_early:
-                result.early_terminated += 1
-                if cid not in result.clip_counts:
-                    result.clip_counts[cid] = (0, 0)
-                c, e = result.clip_counts[cid]
-                result.clip_counts[cid] = (c, e + 1)
-            else:
-                result.completed += 1
-                if cid not in result.clip_counts:
-                    result.clip_counts[cid] = (0, 0)
-                c, e = result.clip_counts[cid]
-                result.clip_counts[cid] = (c + 1, e)
-
-            result.step_sum += ep_len
+        ids = newly_done.nonzero(as_tuple=True)[0]
+        ids = ids[ids < batch_size]
+        if ids.numel():
+            eids = ids.tolist()
+            cids = clip_assignment[ids].tolist()
+            earlies = (term[ids] & ~trunc[ids]).tolist()
+            lens = ep_len_tracker[ids].tolist()
+            for eid_int, cid, is_early, ep_len in zip(eids, cids, earlies, lens, strict=True):
+                if per_clip_recorder is not None:
+                    per_clip_recorder.process_done(eid_int, terminated=bool(is_early))
+                c, e = result.clip_counts.get(cid, (0, 0))
+                if is_early:
+                    result.early_terminated += 1
+                    result.clip_counts[cid] = (c, e + 1)
+                else:
+                    result.completed += 1
+                    result.clip_counts[cid] = (c + 1, e)
+                result.step_sum += ep_len
 
         done_mask[newly_done] = True
         ep_len_tracker[newly_done] = 0

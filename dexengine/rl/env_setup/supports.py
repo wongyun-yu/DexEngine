@@ -412,6 +412,7 @@ def _build_support_slots(cfg, seqs: list, tag: str, seq_dir, *, aerial: bool, n_
                 usd_path=r[k][1] if len(r) > k else stand_in,
                 visible=len(r) > k,
                 rigid_props=_su.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True),
+                collision_props=None if len(r) > k else _su.CollisionPropertiesCfg(collision_enabled=False),
             )
             for r in rows
         ]

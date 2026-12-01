@@ -5,7 +5,8 @@ kinematic replay dump of the record render, the pose of a clip) or from the froz
 (DEXENGINE_FROZEN_RENDER, the E5 closed-loop sessions). A record session (dexengine.record.session.entry: stages
 render · render_clip · render_clips · plugin stages; experiments.sim_eval.session) replaces `render` right after this
 module is imported (post-import hook, marker `[COLLECT_SESSION] hook: session_render.render → …`) with its own
-function, which applies the canonical look (dexengine.record.looks.look_d.apply) and writes through the frame guard.
+function, which draws the scene's look D (applied by the env's scene build, dexengine.rl.env_setup.scene_look) and
+writes through the frame guard.
 Called without that hook, render() dies: robot videos come only from scripts/stage4_record.py.
 
 Signature of an attached function: (wrapped, policy_fn, traj_mgr, num_clips, clip_names, raw_env, checkpoint_path,

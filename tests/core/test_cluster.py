@@ -176,3 +176,73 @@ def test_k8s_prep_init_container():
     assert init["volumeMounts"] == pod["containers"][0]["volumeMounts"]
     assert "nvidia.com/gpu" not in str(init["resources"])
     assert "initContainers" not in yaml.safe_load(k8s.render([Job("b", ("y",))], cfg))["spec"]["template"]["spec"]
+
+
+def test_run_local_multi_slot_per_gpu_and_auto(tmp_path, monkeypatch):
+    import json
+
+    from dexengine.rl.launch import mps as MPS
+
+    stopped = []
+    monkeypatch.setattr(
+        runner,
+        "_start_gpu_mps",
+        lambda gpus, sc: {g: (f"/tmp/p{g}", f"/tmp/l{g}", True) for g in gpus if sc[g] > 1},
+    )
+    monkeypatch.setattr(runner, "_stop_gpu_mps", lambda d: stopped.extend(sorted(d)))
+    probe = (
+        PY,
+        "-c",
+        "import json, os, time; time.sleep(0.15); print(json.dumps({"
+        "'gpu': os.environ['CUDA_VISIBLE_DEVICES'], 'slots': os.environ.get('DEXENGINE_GPU_SLOTS'), "
+        "'jit': os.environ.get('DEXENGINE_JIT_CACHE_DIR'), 'pipe': os.environ.get('CUDA_MPS_PIPE_DIRECTORY'), "
+        "'ind': os.environ.get('TORCHINDUCTOR_COMPILE_THREADS'), "
+        "'pinned': os.environ.get('DEXENGINE_MPS_PINNED_GPU')}))",
+    )
+    # A GPU that is not device 0 of the host: the job keeps the physical id and learns which GPU the shared daemon pins.
+    out5 = tmp_path / "out5"
+    rcs5 = runner.run_local(
+        [Job("k0", probe, gpus=1), Job("k1", probe, gpus=1)],
+        ["5"],
+        out5,
+        poll_s=0.05,
+        slots_per_gpu=2,
+        slot_stagger_s=0.0,
+    )
+    assert rcs5 == {"k0": 0, "k1": 0}
+    k0 = json.loads((out5 / "k0.log").read_text())
+    assert (k0["gpu"], k0["pinned"], k0["pipe"]) == ("5", "5", "/tmp/p5")
+    stopped.clear()
+    # A daemon the runner did not start (reused pipe, owned False) is not known to be pinned: no statement about it.
+    assert MPS.PINNED_GPU_ENV not in runner._slot_env("5", 0, 2, tmp_path / "o", ("/tmp/px", "/tmp/lx", False))
+    assert runner._slot_env("5", 0, 2, tmp_path / "o", ("/tmp/px", "/tmp/lx", True))[MPS.PINNED_GPU_ENV] == "5"
+    out = tmp_path / "out2"
+    rcs = runner.run_local(
+        [Job("j0", probe, gpus=1), Job("j1", probe, gpus=1)],
+        ["0"],
+        out,
+        poll_s=0.05,
+        slots_per_gpu=2,
+        slot_stagger_s=0.0,
+    )
+    assert rcs == {"j0": 0, "j1": 0} and stopped == ["0"]
+    d0, d1 = json.loads((out / "j0.log").read_text()), json.loads((out / "j1.log").read_text())
+    assert d0["gpu"] == d1["gpu"] == "0" and d0["slots"] == d1["slots"] == "2"
+    assert d0["pipe"] == d1["pipe"] == "/tmp/p0" and d0["ind"] == d1["ind"] == "1"
+    assert d0["jit"] != d1["jit"]
+
+    monkeypatch.setattr(
+        MPS,
+        "detect_gpu_concurrency",
+        lambda g, **kw: MPS.plan_gpu_concurrency(46068, 46000, mode=kw.get("mode", "throughput"), host_ram_gib=90.0),
+    )
+    assert runner._resolve_slots(["0"], "auto") == {"0": 2}
+    assert runner._resolve_slots(["0"], "auto", gpu_mode="single") == {"0": 1}
+    with pytest.raises(ValueError, match="conflicts"):
+        runner._resolve_slots(["0"], 2, gpu_mode="single")
+    monkeypatch.setattr(
+        MPS,
+        "detect_gpu_concurrency",
+        lambda g, **kw: MPS.plan_gpu_concurrency(32607, 32000, mode=kw.get("mode", "throughput"), host_ram_gib=90.0),
+    )
+    assert runner._resolve_slots(["0"], "auto") == {"0": 1}

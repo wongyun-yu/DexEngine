@@ -25,46 +25,35 @@ timestamps off the 30 fps grid.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import numpy as np
 
-from dexengine.core.errors import InputMissingError, input_missing
+from dexengine.core.errors import input_missing
+from dexengine.record import ff_tools as FT
 from dexengine.record.store.parquet import read_table
 
 MARK = "[COLLECT_LEROBOT]"
 STATS = "meta/episodes_stats.jsonl"
 ABSENT = "absent_features"
 VIDEO_NAMES = ["height", "width", "channels"]
-TOOLS_MARK = "[COLLECT_TOOLS]"
+TOOLS_MARK = FT.TOOLS_MARK
 
 
 def die(msg: str) -> None:
     raise SystemExit(f"{MARK} ✗ {msg}")
 
 
-def _tool(name: str) -> str | None:
-    return shutil.which(name) or shutil.which(name, path=str(Path.home() / ".local" / "bin"))
-
-
 def ffprobe_bin() -> str:
-    """ffprobe from PATH, else ~/.local/bin. Missing is an error (videos are not stored without a frame-count check)."""
-    b = _tool("ffprobe")
-    if not b:
-        raise InputMissingError(
-            f"{TOOLS_MARK} ffprobe not found on PATH or in ~/.local/bin (cannot check video frame counts)"
-        )
-    return b
+    """ffprobe by the record's tool rule (record.ff_tools). Missing is an error (videos are not stored without a
+    frame-count check)."""
+    return FT.need("ffprobe", "cannot check video frame counts")
 
 
 def ffmpeg_bin() -> str:
-    """ffmpeg, found like ffprobe_bin. Missing is an error."""
-    b = _tool("ffmpeg")
-    if not b:
-        raise InputMissingError(f"{TOOLS_MARK} ffmpeg not found on PATH or in ~/.local/bin")
-    return b
+    """ffmpeg by the record's tool rule (record.ff_tools). Missing is an error."""
+    return FT.need("ffmpeg", "the store decodes and probes videos with it")
 
 
 def write_parquet(path: Path, cols: dict, extra: dict, names: dict | None = None) -> list[dict]:
@@ -78,7 +67,9 @@ def write_parquet(path: Path, cols: dict, extra: dict, names: dict | None = None
         arrays.append(
             pa.array(v)
             if v.ndim == 1
-            else pa.array(list(v.astype(np.float32)), type=pa.list_(pa.float32(), v.shape[1]))
+            else pa.FixedSizeListArray.from_arrays(
+                pa.array(np.ascontiguousarray(v, dtype=np.float32).reshape(-1)), v.shape[1]
+            )
         )
         keys.append(k)
         nm = (names or {}).get(k)

@@ -83,11 +83,64 @@ def class_sum(mat, oh):
     return torch.einsum("rfk,fc->rck", mat, oh.to(mat.device, mat.dtype))
 
 
+_MIN_SEP_WP: dict = {}
+
+
+def _min_sep_kernel():
+    if _MIN_SEP_WP:
+        return _MIN_SEP_WP
+    from dexengine.core import runtime_env as RE  # noqa: PLC0415
+
+    wp = RE.warp()
+    wp.init()
+
+    @wp.kernel(enable_backward=False)
+    def _min_sep(
+        sep: wp.array(dtype=float),
+        cnt: wp.array(dtype=wp.int32),
+        st: wp.array(dtype=wp.int32),
+        out: wp.array(dtype=float),
+    ):
+        i = wp.tid()
+        c = cnt[i]
+        if c <= 0:
+            return
+        s = st[i]
+        best = sep[s]
+        for k in range(1, c):
+            v = sep[s + k]
+            if v < best:
+                best = v
+        out[i] = best
+
+    _MIN_SEP_WP["wp"] = wp
+    _MIN_SEP_WP["RE"] = RE
+    _MIN_SEP_WP["kernel"] = _min_sep
+    return _MIN_SEP_WP
+
+
 def min_sep(sep, cnt, st, rows: int, n_filt: int):
     """separation, count and start of get_contact_data -> [rows, n_filt] minimum separation per pair (no contact =
-    +inf)."""
+    +inf). Uses a zero-sync Warp kernel on CUDA (eliminates cnt.sum() host stall + repeat_interleave allocations)."""
     import torch
 
+    n_pairs = rows * n_filt
+    if cnt.is_cuda and sep.is_cuda and st.is_cuda and n_pairs > 0:
+        m = _min_sep_kernel()
+        wp = m["wp"]
+        out = torch.full((n_pairs,), float("inf"), dtype=torch.float32, device=cnt.device)
+        sep_c = sep.reshape(-1).float().contiguous()
+        cnt_c = cnt.reshape(-1).to(torch.int32).contiguous()
+        st_c = st.reshape(-1).to(torch.int32).contiguous()
+        m["RE"].launch(
+            m["kernel"],
+            dim=n_pairs,
+            inputs=[wp.from_torch(sep_c), wp.from_torch(cnt_c), wp.from_torch(st_c)],
+            outputs=[wp.from_torch(out)],
+            device=str(cnt.device),
+            stream=wp.stream_from_torch(torch.cuda.current_stream(cnt.device)),
+        )
+        return out.reshape(rows, n_filt)
     cnt = cnt.reshape(-1).long()
     st = st.reshape(-1).long()
     out = torch.full((cnt.numel(),), float("inf"), device=cnt.device)
@@ -323,10 +376,8 @@ class PartnerReader:
             net = v.get_net_contact_forces(dt).reshape(R, 3)
             c[("net", o["key"])] = torch.zeros(n, 3, device=net.device, dtype=net.dtype).index_add_(0, o["env"], net)
             _f, _p, _nrm, sep, cnt, st = v.get_contact_data(dt)
-            if int(cnt.sum()) > o["cap"]:
-                raise RuntimeError(
-                    f"[COLLECT_REC] partner: object {o['key']} contacts {int(cnt.sum())} > buffer {o['cap']}"
-                )
+            tot_c = cnt.sum()
+            o["_max_cnt"] = tot_c if "_max_cnt" not in o else torch.maximum(o["_max_cnt"], tot_c)
             sm = min_sep(sep, cnt, st, R, F)
             se = torch.full((n, F), float("inf"), device=sm.device).scatter_reduce(
                 0, o["env"].to(sm.device)[:, None].expand(R, F), sm, "amin"
@@ -336,13 +387,7 @@ class PartnerReader:
         self.cache = c
 
     def check(self, totals: dict) -> None:
-        """Oracle accumulation: totals = {sensor key: [n, B·3] force_total values (same _row)}."""
-        import torch
-
-        if self.ora is None:
-            self.ora = {"link": torch.zeros(4), "obj": torch.zeros(4)}
-            for k in self.ora:
-                self.ora[k][1] = -float("inf")
+        """Oracle accumulation on GPU (0 host syncs per step); drained once in verdict()."""
         for d in self.links:
             parts = self.cache[("link", d["key"])]
             self._acc("link", oracle_excess(parts, totals[d["key"]].reshape(self.n, len(d["names"]), 3)))
@@ -350,19 +395,35 @@ class PartnerReader:
             self._acc("obj", oracle_excess(self.cache[("obj", o["key"])], self.cache[("net", o["key"])]))
 
     def _acc(self, k, vals) -> None:
-        d, ex, ref, nc = (float(x) for x in vals)
-        a = self.ora[k]
-        a[0], a[1], a[2] = max(float(a[0]), d), max(float(a[1]), ex), max(float(a[2]), ref)
-        a[3] += nc
+        import torch
+
+        d, ex, ref, nc = (v.detach().float() for v in vals)
+        if self.ora is None:
+            self.ora = {}
+        a = self.ora.get(k)
+        if a is None:
+            self.ora[k] = [d, ex, ref, nc]
+        else:
+            a[0] = torch.maximum(a[0], d)
+            a[1] = torch.maximum(a[1], ex)
+            a[2] = torch.maximum(a[2], ref)
+            a[3] = a[3] + nc
 
     def verdict(self) -> tuple[list[str], list[str]]:
-        """For finalize: the oracle lines; a mismatch raises RuntimeError (dies before writing)."""
+        """For finalize: check contact buffer cap and drain GPU oracle lines; mismatch raises RuntimeError."""
+        for o in self.objs:
+            mc = o.get("_max_cnt")
+            if mc is not None and int(mc.item()) > o["cap"]:
+                raise RuntimeError(
+                    f"[COLLECT_REC] partner: object {o['key']} contacts {int(mc.item())} > buffer {o['cap']}"
+                )
         lines, bad = [], []
         for k, what in (
             ("link", "Σ partner classes = force_total (same link)"),
             ("obj", "Σ partner classes = object net"),
         ):
-            d, ex, ref, nc = (float(x) for x in self.ora[k]) if self.ora else (0.0, 0.0, 0.0, 0.0)
+            a = self.ora.get(k) if self.ora else None
+            d, ex, ref, nc = (float(x.item()) for x in a) if a is not None else (0.0, 0.0, 0.0, 0.0)
             lines.append(
                 f"[COLLECT_REC] partner oracle {what} · touched samples {int(nc)} · max difference "
                 f"{d:.4g} N · max |F| {ref:.4g} N · over threshold {max(ex, 0.0):.4g} N"

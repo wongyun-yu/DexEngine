@@ -191,7 +191,7 @@ def check_view(rig, groups: dict | None) -> dict:
 
     ref = rig.view_ref
     rig.set_heads(rig.pinned)
-    rig.render(2)
+    rig._sync_kinematics()
     pl, ql, _f, _ = rig.pose("collect_ego_left")
     pr, _q, _f2, _ = rig.pose("collect_ego_right")
     names, P_up = rig._upper_points()

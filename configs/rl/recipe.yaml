@@ -20,6 +20,7 @@ common:
   DEXENGINE_CKPT_INTERVAL: "25"          # checkpoint every 25 PPO iterations (judges read them; 7/8 of MI 1400 = 1225)
   DEXENGINE_INTRAIN_EVAL: "0"            # no evaluation inside training; the fresh-process judge scores
   DEXENGINE_ENVZ: "1"                    # apply each clip's desk-relative base height from the arm-IK cache
+  DEXENGINE_LOOK_TRAIN_LITE: "1"         # drop visual-only look D parts & Willow desk in plain-kit train/judge
   MOUNT_TOL: "0.0025"                    # arm-IK cache mount tolerance (m) -> DEXENGINE_MOUNT_TOL
 
   # Tracking gate and termination.

@@ -160,8 +160,9 @@ class GpuEvaluator(_DeviceUploads):
             m = hands == h
             if h not in self._expand_identity:
                 i0 = int(np.flatnonzero(m)[0])
-                probe = P[int(slots[i0])]["expand"](ind[i0])
-                self._expand_identity[h] = bool(probe.shape == ind[i0].shape and np.array_equal(probe, ind[i0]))
+                test_v = np.arange(1, ind.shape[1] + 1, dtype=np.float64) * 0.1
+                probe = P[int(slots[i0])]["expand"](test_v)
+                self._expand_identity[h] = bool(probe.shape == test_v.shape and np.array_equal(probe, test_v))
             if self._expand_identity[h]:
                 fs[m, : ind.shape[1]] = ind[m]
             else:
@@ -223,9 +224,11 @@ class GpuEvaluator(_DeviceUploads):
             self.b_qoff,
         ]
         self._ensure_q(1)
+        nl = n * L
         RE.launch(K["pts"], dim=(n, L), device=d, inputs=[0, L] + mid + [self.b_qk, self.b_qloc])
-        wp.utils.array_scan(self.b_qcnt, self.b_qoff, inclusive=False)
-        nq = int(self.b_qoff[n * L - 1 : n * L].numpy()[0]) + int(self.b_qcnt[n * L - 1 : n * L].numpy()[0])
+        self.b_qcnt[nl : nl + 1].zero_()
+        wp.utils.array_scan(self.b_qcnt[: nl + 1], self.b_qoff[: nl + 1], inclusive=False)
+        nq = int(self.b_qoff[nl : nl + 1].numpy()[0])
         self._ensure_q(nq)
         RE.launch(K["pts"], dim=(n, L), device=d, inputs=[1, L] + mid + [self.b_qk, self.b_qloc])
         return nq
@@ -339,19 +342,18 @@ class GpuEvaluator(_DeviceUploads):
         t0 = time.perf_counter()
         self._ensure_cap(n)
         L = self.Lmax
-        A = self._A
-        c_prob = A(slots, wp.int32)
-        c_hand = A(hands, wp.int32)
-        c_wp = A(wpv, wp.vec3d)
-        c_wR = A(wR, wp.mat33d)
-        c_f = A(fs, wp.float64)
-        self._launch_fk(wp, d, K, g, n, c_hand, c_wp, c_wR, c_f)
-        nq = self._launch_pts(wp, d, K, n, L, c_prob, c_hand)
-        self._launch_nn(wp, d, K, g, nq, c_prob)
-        self._launch_rev(wp, d, K, g, n, L, c_prob, c_hand)
+        wp.copy(self.b_c_prob, wp.array(np.ascontiguousarray(slots, np.int32), dtype=wp.int32, device="cpu"), count=n)
+        wp.copy(self.b_c_hand, wp.array(np.ascontiguousarray(hands, np.int32), dtype=wp.int32, device="cpu"), count=n)
+        wp.copy(self.b_c_wp, wp.array(np.ascontiguousarray(wpv, np.float64), dtype=wp.vec3d, device="cpu"), count=n)
+        wp.copy(self.b_c_wR, wp.array(np.ascontiguousarray(wR, np.float64), dtype=wp.mat33d, device="cpu"), count=n)
+        wp.copy(self.b_c_f[:n], wp.array(np.ascontiguousarray(fs, np.float64), dtype=wp.float64, device="cpu"))
+        self._launch_fk(wp, d, K, g, n, self.b_c_hand, self.b_c_wp, self.b_c_wR, self.b_c_f)
+        nq = self._launch_pts(wp, d, K, n, L, self.b_c_prob, self.b_c_hand)
+        self._launch_nn(wp, d, K, g, nq, self.b_c_prob)
+        self._launch_rev(wp, d, K, g, n, L, self.b_c_prob, self.b_c_hand)
         self._launch_red(wp, d, K, n, L, nq)
-        cnt = self.b_ocnt.numpy()[:n].astype(np.int64)
-        dep = self.b_odep.numpy()[:n].copy()
+        cnt = self.b_ocnt[:n].numpy().astype(np.int64)
+        dep = self.b_odep[:n].numpy().copy()
         self.stats["t_gpu"] += time.perf_counter() - t0
         self.stats["n_eval"] += n
         self.stats["n_query"] += nq

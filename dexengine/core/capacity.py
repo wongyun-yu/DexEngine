@@ -135,6 +135,7 @@ NEEDS: dict[str, Need] = {
     "dexengine.record.augment.recv_clearance": unmeasured(4),
     "dexengine.record.scene.render_only_build": unmeasured(1),
     "dexengine.retarget.f0.shadow_gpu": unmeasured(16, "thread", F0_PREP_PRELOAD),
+    "dexengine.placement.collision.self_pen": unmeasured(8),
 }
 
 

@@ -41,6 +41,29 @@ def freeze_training_state(*, args_cli, raw_env, traj_mgr):
     )
 
 
+def _pin_ramp_for_eval(raw_env) -> dict:
+    """Save gravity/friction ramp params and `_friction_ramp_done`, then pin ramps at full magnitude for eval."""
+    saved_ramp_state: dict = {}
+    _prev_fric = getattr(raw_env, "_friction_ramp_done", None)
+    saved_ramp_state["__friction_ramp_done__"] = dict(_prev_fric) if isinstance(_prev_fric, dict) else _prev_fric
+    if hasattr(raw_env, "_friction_ramp_done"):
+        raw_env._friction_ramp_done = {} if isinstance(_prev_fric, dict) else False
+    for term_cfg_ev in _grav_ramp_term_cfgs(raw_env.event_manager):
+        if not (hasattr(term_cfg_ev, "params") and "ramp_steps" in term_cfg_ev.params):
+            continue
+        func_name = str(term_cfg_ev.func)
+        saved = {"ramp_steps": term_cfg_ev.params["ramp_steps"]}
+        term_cfg_ev.params["ramp_steps"] = 0
+        if "start_fraction" in term_cfg_ev.params:
+            saved["start_fraction"] = term_cfg_ev.params["start_fraction"]
+            term_cfg_ev.params["start_fraction"] = 1.0
+        if "initial_multiplier" in term_cfg_ev.params and "final_multiplier" in term_cfg_ev.params:
+            saved["initial_multiplier"] = term_cfg_ev.params["initial_multiplier"]
+            term_cfg_ev.params["initial_multiplier"] = term_cfg_ev.params["final_multiplier"]
+        saved_ramp_state[func_name] = saved
+    return saved_ramp_state
+
+
 def _disable_reset_physics_dr(
     raw_env,
     saved_class_cfgs,
@@ -59,11 +82,13 @@ def _disable_reset_physics_dr(
     already 1.0 past iter ~40, so this is a no-op for normal runs — it matters for short runs / custom
     --gravity_ramp_*.
     """
-    saved_grav_ramp = []
-    for term_cfg_ev in _grav_ramp_term_cfgs(raw_env.event_manager):
-        if hasattr(term_cfg_ev, "params") and "gravity_magnitude" in term_cfg_ev.params:
-            saved_grav_ramp.append((term_cfg_ev, term_cfg_ev.params.get("ramp_steps")))
-            term_cfg_ev.params["ramp_steps"] = 1
+    # Do NOT overwrite ramp_steps to 1 here before step 3 saves the original ramp_steps:
+    # step 3 below records the true pre-eval ramp_steps and pins ramp_steps=0, start_fraction=1.0.
+    saved_grav_ramp = [
+        (term_cfg_ev, term_cfg_ev.params.get("ramp_steps"))
+        for term_cfg_ev in _grav_ramp_term_cfgs(raw_env.event_manager)
+        if hasattr(term_cfg_ev, "params") and "gravity_magnitude" in term_cfg_ev.params
+    ]
     if saved_grav_ramp:
         print("    [FROZEN EVAL] gravity ramp pinned to 100% (matches standalone eval)")
 
@@ -92,20 +117,7 @@ def _disable_reset_physics_dr(
     # Save the curriculum clock: the eval's env.step calls advance it (see frozen_eval.frozen_eval_snapshot).
     _saved_clock = int(getattr(raw_env, "common_step_counter", 0))
 
-    saved_ramp_state = {}
-    for term_cfg_ev in _grav_ramp_term_cfgs(raw_env.event_manager):
-        if not (hasattr(term_cfg_ev, "params") and "ramp_steps" in term_cfg_ev.params):
-            continue
-        func_name = str(term_cfg_ev.func)
-        saved = {"ramp_steps": term_cfg_ev.params["ramp_steps"]}
-        term_cfg_ev.params["ramp_steps"] = 0
-        if "start_fraction" in term_cfg_ev.params:
-            saved["start_fraction"] = term_cfg_ev.params["start_fraction"]
-            term_cfg_ev.params["start_fraction"] = 1.0
-        if "initial_multiplier" in term_cfg_ev.params and "final_multiplier" in term_cfg_ev.params:
-            saved["initial_multiplier"] = term_cfg_ev.params["initial_multiplier"]
-            term_cfg_ev.params["initial_multiplier"] = term_cfg_ev.params["final_multiplier"]
-        saved_ramp_state[func_name] = saved
+    saved_ramp_state = _pin_ramp_for_eval(raw_env)
     return (
         _saved_clock,
         saved_class_cfgs,
@@ -308,6 +320,13 @@ def _restore_curriculum_and_ramps(
         if func_name in saved_ramp_state:
             for k, v in saved_ramp_state[func_name].items():
                 term_cfg_ev.params[k] = v
+    if "__friction_ramp_done__" in saved_ramp_state:
+        _orig_fric = saved_ramp_state["__friction_ramp_done__"]
+        if _orig_fric is None:
+            if hasattr(raw_env, "_friction_ramp_done"):
+                delattr(raw_env, "_friction_ramp_done")
+        else:
+            raw_env._friction_ramp_done = _orig_fric
 
     return _restore_randomization_params(_mem_restart_check, iteration, raw_env, saved_randomize_params, wrapped)
 

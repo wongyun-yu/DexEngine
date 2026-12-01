@@ -28,12 +28,26 @@ class ReferenceStateMixin:
         env-local frame as ``get_reference_state`` (same loader gather + rotate path).
         """
         F = self.side_abs_frames(side, frame_ids, clamp=True)  # (N,)
-        ks = torch.arange(-int(ahead), window + 1, device=F.device, dtype=F.dtype)
+        ks_cache = getattr(self, "_win_ks_cache", None)
+        if ks_cache is None:
+            ks_cache = self._win_ks_cache = {}
+        ks_key = (int(ahead), int(window), F.device, F.dtype)
+        ks = ks_cache.get(ks_key)
+        if ks is None:
+            ks = ks_cache[ks_key] = torch.arange(-int(ahead), window + 1, device=F.device, dtype=F.dtype)
         win = (F.unsqueeze(1) - ks.unsqueeze(0)).clamp(min=0)  # (N, K)
         if ahead > 0:
             _last = (self.clip_lengths - 1).clamp(min=0).unsqueeze(1)
             win = torch.minimum(win, _last)
         N, K = win.shape
+        if self._ref_table is not None:
+            T = self._ref_table["T"]
+            pfx = "left" if side == "left" else "right"
+            idx = (self.clip_ids.unsqueeze(1) * T + win.clamp(max=T - 1)).reshape(-1)
+            st = self._ref_table["state"]
+            return st[f"{pfx}_obj_pos"].index_select(0, idx).view(N, K, 3), st[f"{pfx}_obj_quat"].index_select(
+                0, idx
+            ).view(N, K, 4)
         cids = self.clip_ids.unsqueeze(1).expand(N, K).reshape(-1)
         # Rule D1: get_frame returns an 8-tuple (… extra, artic). When the joint columns were added this caller missed
         # the sweep and the lag_window termination path (canary) died with "too many values to unpack".
@@ -130,13 +144,51 @@ class ReferenceStateMixin:
             "left_obj_quat": res_l["left_obj_quat"],
         }
 
-    def get_reference_state(self, frame_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+    def _get_ref_state_table(self, frame_ids: torch.Tensor, frame_offset: int) -> dict[str, torch.Tensor]:
+        """Zero-sync cached reference-table lookup keyed by tensor versions + frame_offset (restores _REF_STASH)."""
+        vkey, refs = self._ref_version_key(frame_ids)
+        cur_vkey = getattr(self, "_tbl_cache_vkey", None)
+        if cur_vkey == vkey:
+            hit = self._tbl_cache_by_off.get(frame_offset)
+            if hit is not None:
+                out, stash = hit
+                for k, v in stash.items():
+                    setattr(self, k, v)
+                return out
+        eff = (
+            frame_ids
+            if frame_offset == 0
+            else ((frame_ids + frame_offset).clamp(min=0) if frame_offset < 0 else frame_ids + frame_offset)
+        )
+        out = self._ref_state_per_side_clock(eff) if self.per_side_clock else self._ref_state_at_abs(self._abs_frames(eff))
+        stash = {k: getattr(self, k) for k in _REF_STASH if hasattr(self, k)}
+        if cur_vkey == vkey:
+            self._tbl_cache_by_off[frame_offset] = (out, stash)
+        else:
+            # Replace cached base slot only when empty or stale so one-off temporary tensors never evict episode_length_buf.
+            cur_refs = getattr(self, "_tbl_cache_refs", None)
+            stale = (
+                cur_vkey is None
+                or cur_refs is None
+                or cur_vkey[0] == vkey[0]
+                or cur_refs[0]._version != cur_vkey[1]
+                or cur_vkey[2:] != vkey[2:]
+            )
+            if stale:
+                self._tbl_cache_vkey = vkey
+                self._tbl_cache_refs = refs
+                self._tbl_cache_by_off = {frame_offset: (out, stash)}
+        return out
+
+    def get_reference_state(self, frame_ids: torch.Tensor, *, frame_offset: int = 0) -> dict[str, torch.Tensor]:
         """Get reference state at given frame indices for ALL envs.
 
         Args:
             frame_ids: POLICY-STEP indices of shape (num_envs,). Typically env.episode_length_buf.
                 RSI start_frames offset AND slowdown_factor are applied internally
                 (effective trajectory frame = floor(frame_ids / slowdown) + start_frames).
+            frame_offset: Optional integer policy-step offset added to ``frame_ids`` (negative offsets clamp at 0),
+                allowing callers such as velocity/acceleration terms to share the zero-sync cache.
 
         Returns:
             Dictionary with keys:
@@ -147,14 +199,17 @@ class ReferenceStateMixin:
             - left_obj_pos: (num_envs, 3)
             - left_obj_quat: (num_envs, 4) wxyz
         """
-        if self._ref_table is not None:  # table path: one gather, so no cache (its key would be a host sync .item())
-            if self.per_side_clock:
-                return self._ref_state_per_side_clock(frame_ids)
-            return self._ref_state_at_abs(self._abs_frames(frame_ids))
-        # Per-step cache: rewards call with both frame_ids and frame_ids+1.
-        # Key = frame_ids.sum(), but **a hit needs the same real inputs** (clip and per-side absolute frames): the sum
-        # alone would return a stale reference after a reset, side_resample or in-place mapping change with an equal
-        # sum. Still one host sync per call (_cache_probe).
+        if self._ref_table is not None:
+            return self._get_ref_state_table(frame_ids, frame_offset)
+        if frame_offset != 0:
+            frame_ids = (frame_ids + frame_offset).clamp(min=0) if frame_offset < 0 else frame_ids + frame_offset
+        # Zero-sync fast path: identical tensor identities + PyTorch _version counters guarantee unchanged GPU inputs.
+        vkey, refs = self._ref_version_key(frame_ids)
+        if self._cache_state is not None and getattr(self, "_cache_state_vkey", None) == vkey:
+            return self._cache_state
+        if self._cache_state_p1 is not None and getattr(self, "_cache_state_p1_vkey", None) == vkey:
+            return self._cache_state_p1
+        # Fallback for freshly allocated tensors (e.g. frame_ids + 1): sum + exact input check.
         sig = self._ref_input_sig(frame_ids)
         fsum, e0, e1 = self._cache_probe(frame_ids, sig, self._cache_state_sig, self._cache_state_p1_sig)
         if self._cache_state is not None and self._cache_state_key == fsum:
@@ -162,11 +217,13 @@ class ReferenceStateMixin:
                 return self._cache_state
             self._ref_cache_collision("get_reference_state", fsum)
             self._cache_state, self._cache_state_key, self._cache_state_sig = None, -1, None
+            self._cache_state_vkey = self._cache_state_refs = None
         if self._cache_state_p1 is not None and self._cache_state_p1_key == fsum:
             if e1:
                 return self._cache_state_p1
             self._ref_cache_collision("get_reference_state(+1)", fsum)
             self._cache_state_p1, self._cache_state_p1_key, self._cache_state_p1_sig = None, -1, None
+            self._cache_state_p1_vkey = self._cache_state_p1_refs = None
 
         if self.per_side_clock:
             result = self._ref_state_per_side_clock(frame_ids)
@@ -177,10 +234,12 @@ class ReferenceStateMixin:
             self._cache_state = result
             self._cache_state_key = fsum
             self._cache_state_sig = sig
+            self._cache_state_vkey, self._cache_state_refs = vkey, refs
         elif self._cache_state_p1 is None:
             self._cache_state_p1 = result
             self._cache_state_p1_key = fsum
             self._cache_state_p1_sig = sig
+            self._cache_state_p1_vkey, self._cache_state_p1_refs = vkey, refs
         return result
 
     def get_reference_state_for_envs(self, env_ids: torch.Tensor, frame_ids: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -254,12 +313,76 @@ class ReferenceStateMixin:
         K = int(self._loader.n_extra_slots)
         if K == 0:
             raise RuntimeError("[EXTRA_SLOTS] extra_slot_poses called with 0 slots")
+        if self._ref_table is not None:
+            ex_tbl = self._ref_table.get("extra")
+            if ex_tbl is None:
+                ex_tbl = self._build_extra_slot_table(K)
+                self._ref_table["extra"] = ex_tbl
+            T = self._ref_table["T"]
+            idx = self.clip_ids[env_ids] * T + frame_ids.clamp(0, T - 1)
+            return ex_tbl[0].index_select(0, idx), ex_tbl[1].index_select(0, idx)
         _, _, _, _, _, _, extra, _ = self._loader.get_frame(self.clip_ids[env_ids], frame_ids)
         n = extra.shape[0]
         pos, quat = extra[..., 0:3].reshape(n * K, 3), extra[..., 3:7].reshape(n * K, 4)
         if self._rotate:
             pos, quat = self._rotate_pos_batch(pos), self._rotate_quat_batch(quat)
         return pos.reshape(n, K, 3), quat.reshape(n, K, 4)
+
+    def _build_extra_slot_table(self, k_slots: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pre-rotate static extra-slot poses once into `(C*T, K, 3)` and `(C*T, K, 4)` tables."""
+        n_clips, T = int(self._loader.num_clips), int(self._ref_table["T"])
+        dev = self.clip_ids.device
+        clips = torch.arange(n_clips, device=dev).repeat_interleave(T)
+        frames = torch.arange(T, device=dev).repeat(n_clips)
+        _, _, _, _, _, _, extra, _ = self._loader.get_frame(clips, frames)
+        n = extra.shape[0]
+        pos, quat = extra[..., 0:3].reshape(n * k_slots, 3), extra[..., 3:7].reshape(n * k_slots, 4)
+        if self._rotate:
+            pos, quat = self._rotate_pos_batch(pos), self._rotate_quat_batch(quat)
+        return pos.reshape(n, k_slots, 3).contiguous(), quat.reshape(n, k_slots, 4).contiguous()
+
+    def get_object_ref_for_envs(
+        self, env_ids: torch.Tensor, frame_ids: torch.Tensor, sides, *, with_arti: bool = False
+    ) -> dict[str, torch.Tensor]:
+        """Lean object-only gather from ``_ref_table`` (skips hand qpos and side-stash gathers for SPAWN_HOLD/PARK)."""
+        tbl = self._ref_table
+        T = tbl["T"]
+        idx = self.clip_ids[env_ids] * T + frame_ids.clamp(0, T - 1)
+        st = tbl["state"]
+        out: dict[str, torch.Tensor] = {}
+        for side in sides:
+            out[f"{side}_obj_pos"] = st[f"{side}_obj_pos"].index_select(0, idx)
+            out[f"{side}_obj_quat"] = st[f"{side}_obj_quat"].index_select(0, idx)
+            if with_arti and f"{side}_obj_arti" in st:
+                out[f"{side}_obj_arti"] = st[f"{side}_obj_arti"].index_select(0, idx)
+        return out
+
+    def get_reference_obj_derivs(
+        self, frame_ids: torch.Tensor, side: str
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Precomputed `(ref_obj_vel, ref_obj_ang_vel_aa, ref_obj_ang_vel_fd)` at 50 Hz when table + slowdown=1."""
+        tbl = self._ref_table
+        if tbl is None or self._slowdown_factor != 1.0 or self.per_side_clock:
+            return None
+        derivs = tbl.get("derivs")
+        if derivs is None or side not in derivs:
+            return None
+        vkey, refs = self._ref_version_key(frame_ids)
+        dcache = getattr(self, "_deriv_cache", None)
+        if dcache is not None and dcache[0] == vkey:
+            hit = dcache[2].get(side)
+            if hit is not None:
+                return hit
+        T = tbl["T"]
+        abs_f = self._abs_frames(frame_ids)
+        idx = self.clip_ids * T + abs_f.clamp(0, T - 1)
+        row = derivs[side].index_select(0, idx)
+        res = (row[:, 0:3], row[:, 3:6], row[:, 6:9])
+        if dcache is not None and dcache[0] == vkey:
+            dcache[2][side] = res
+        else:
+            self._deriv_cache = (vkey, refs, {side: res})
+        return res
 
     def _ref_table_read(self, clip_ids: torch.Tensor, frames: torch.Tensor, variant: str) -> dict[str, torch.Tensor]:
         out, stash = self._ref_table_gather(self._ref_table, clip_ids, frames, variant)
@@ -268,11 +391,33 @@ class ReferenceStateMixin:
         return out
 
     @staticmethod
+    def _pack_table_dict(d: dict[str, torch.Tensor]) -> tuple[torch.Tensor, tuple[str, ...], tuple[int, ...]] | None:
+        if not d:
+            return None
+        keys = tuple(d.keys())
+        tensors = [d[k] for k in keys]
+        dtype0 = tensors[0].dtype
+        if not all(t.dim() == 2 and t.dtype == dtype0 for t in tensors):
+            return None
+        widths = tuple(int(t.shape[1]) for t in tensors)
+        return torch.cat(tensors, dim=-1).contiguous(), keys, widths
+
+    @staticmethod
     def _ref_table_gather(tbl: dict, clip_ids: torch.Tensor, frames: torch.Tensor, variant: str):
         T = tbl["T"]
         idx = clip_ids * T + frames.clamp(0, T - 1)
-        out = {k: v.index_select(0, idx) for k, v in tbl["state"].items()}
-        stash = {k: v.index_select(0, idx) for k, v in tbl["stash_" + variant].items()}
+        p_st = tbl.get("packed_state")
+        if p_st is not None:
+            mat, keys, widths = p_st
+            out = dict(zip(keys, mat.index_select(0, idx).split(widths, dim=-1), strict=True))
+        else:
+            out = {k: v.index_select(0, idx) for k, v in tbl["state"].items()}
+        p_sh = tbl.get("packed_stash_" + variant)
+        if p_sh is not None:
+            mat, keys, widths = p_sh
+            stash = dict(zip(keys, mat.index_select(0, idx).split(widths, dim=-1), strict=True))
+        else:
+            stash = {k: v.index_select(0, idx) for k, v in tbl["stash_" + variant].items()}
         return out, stash
 
     def _ref_rows_eager(self, clips: torch.Tensor, frames: torch.Tensor, chunk: int, variant: str):
@@ -366,6 +511,11 @@ class ReferenceStateMixin:
             state, stash_abs = self._ref_rows_eager(clips, frames, chunk, "abs")
             _, stash_envs = self._ref_rows_eager(clips, frames, chunk, "envs")
             tbl = {"T": T, "state": state, "stash_abs": stash_abs, "stash_envs": stash_envs}
+            for tk, src in (("packed_state", state), ("packed_stash_abs", stash_abs), ("packed_stash_envs", stash_envs)):
+                packed = self._pack_table_dict(src)
+                if packed is not None:
+                    tbl[tk] = packed
+            tbl["derivs"] = self._build_obj_derivs_table(state, n_clips, T, dev)
             err_a, n_a = self._ref_table_oracle(tbl, n_clips, chunk, "abs", seed=1, edges=False)
             err_b, n_b = self._ref_table_oracle(tbl, n_clips, chunk_b, "envs", seed=2, edges=True)
         finally:
@@ -383,6 +533,63 @@ class ReferenceStateMixin:
             f"{time.perf_counter() - t0:.1f} s",
             flush=True,
         )
+
+    def _build_obj_derivs_table(
+        self, state: dict[str, torch.Tensor], n_clips: int, T: int, dev: torch.device
+    ) -> dict[str, torch.Tensor]:
+        """Precompute per-(clip, frame) 50 Hz object linear velocity and angular velocities (axis-angle + small-angle)."""
+        from isaaclab.utils.math import axis_angle_from_quat, quat_conjugate, quat_mul
+
+        clip_lens = self._loader.get_clip_lengths(torch.arange(n_clips, device=dev))
+        f_cur = torch.arange(T, device=dev).unsqueeze(0).expand(n_clips, T)
+        last = (clip_lens - 1).clamp(min=0).unsqueeze(1)
+        f_cur_c = torch.minimum(f_cur, last)
+        f_nxt_c = torch.minimum(f_cur_c + 1, last)
+        base = (torch.arange(n_clips, device=dev) * T).unsqueeze(1)
+        idx_c = (base + f_cur_c).reshape(-1)
+        idx_n = (base + f_nxt_c).reshape(-1)
+        fps = 50.0
+        out: dict[str, torch.Tensor] = {}
+        for side in ("right", "left"):
+            pk, qk = f"{side}_obj_pos", f"{side}_obj_quat"
+            if pk not in state or qk not in state:
+                continue
+            p0, p1 = state[pk].index_select(0, idx_c), state[pk].index_select(0, idx_n)
+            q0, q1 = state[qk].index_select(0, idx_c), state[qk].index_select(0, idx_n)
+            vel = (p1 - p0) * fps
+            dq = quat_mul(q1, quat_conjugate(q0))
+            ang_aa = axis_angle_from_quat(dq) * fps
+            sgn = torch.sign(dq[:, 0:1])
+            sgn = torch.where(sgn == 0, torch.ones_like(sgn), sgn)
+            ang_fd = 2.0 * (dq * sgn)[:, 1:4] * fps
+            out[side] = torch.cat([vel, ang_aa, ang_fd], dim=-1).contiguous()
+        return out
+
+    def _ref_version_key(self, frame_ids: torch.Tensor) -> tuple[tuple, tuple]:
+        """Pure-CPU zero-sync cache key over every tensor that feeds a reference lookup (returns (key, held_refs))."""
+        refs: tuple = (frame_ids, self.clip_ids, self.start_frames, self.clip_lengths)
+        key: tuple = (
+            id(frame_ids),
+            frame_ids._version,
+            id(self.clip_ids),
+            self.clip_ids._version,
+            id(self.start_frames),
+            self.start_frames._version,
+            id(self.clip_lengths),
+            self.clip_lengths._version,
+            self._slowdown_factor,
+            self.per_side_clock,
+        )
+        if self.per_side_clock:
+            refs = (*refs, self._side_start, self._side_birth)
+            key = (
+                *key,
+                id(self._side_start),
+                self._side_start._version,
+                id(self._side_birth),
+                self._side_birth._version,
+            )
+        return key, refs
 
     def _ref_input_sig(self, frame_ids: torch.Tensor) -> torch.Tensor:
         """Real input of a reference lookup = (clip, per-side absolute frame [after clamp]).

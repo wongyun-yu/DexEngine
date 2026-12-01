@@ -35,6 +35,12 @@ class RewardClosureForce(ContactMatchBase):
         super().__init__(cfg, env)
         self._cap = float(cfg.params.get("cap", 5.0))
         self._nonthumb = float(cfg.params.get("nonthumb_scale", 1.5))
+        self._finger_w = torch.tensor(
+            [[1.0, self._nonthumb, self._nonthumb, self._nonthumb, self._nonthumb]],
+            device=env.device,
+            dtype=torch.float32,
+        )
+        self._finger_w_sum = float(1.0 + 4.0 * self._nonthumb)
         # A1 per-finger mode (default OFF = legacy hand-level any() gate, baseline-reproducible).
         self._perfinger = bool(int(cfg.params.get("perfinger", 0)))
         self._f_contact = float(cfg.params.get("contact_f_min", 0.05))
@@ -64,11 +70,10 @@ class RewardClosureForce(ContactMatchBase):
         force_immediate: int = 0,
     ) -> torch.Tensor:
         F = self._robot_obj_force_mag(env)  # (N,5) Newtons
-        w = torch.ones_like(F)
-        w[:, 1:] = self._nonthumb  # thumb 1.0, fingers 1-4 scaled
+        w = self._finger_w
         if not self._perfinger:
             # Legacy hand-level any() gate (baseline).
-            r = (w * F.clamp(max=self._cap)).sum(dim=-1) / (self._cap * w.sum(dim=-1))
+            r = (w * F.clamp(max=self._cap)).sum(dim=-1) / (self._cap * self._finger_w_sum)
             active = self._ref_for_frame(env).any(dim=-1).float()
             if not self._sanity_done:
                 print(
@@ -125,6 +130,11 @@ class RewardClosurePotential(ContactMatchBase):
         self._clamp_m = float(cfg.params.get("clamp_cm", 1.0)) / 100.0
         self._f_contact = float(cfg.params.get("contact_f_min", 0.05))
         self._nonthumb = float(cfg.params.get("nonthumb_scale", 1.5))
+        self._finger_w = torch.tensor(
+            [[1.0, self._nonthumb, self._nonthumb, self._nonthumb, self._nonthumb]],
+            device=env.device,
+            dtype=torch.float32,
+        )
         # A1 per-finger mode (default OFF = legacy hand-level any() gate + nearest-surface distance).
         self._perfinger = bool(int(cfg.params.get("perfinger", 0)))
         self._margins = torch.tensor(
@@ -168,7 +178,7 @@ class RewardClosurePotential(ContactMatchBase):
             r = torch.where(msum > 0, r, torch.zeros_like(r))
             active = self._ref_for_frame(env).any(dim=-1)
             r = torch.where(fresh, torch.zeros_like(r), r * active.float())
-            self._prev_d = d.clone()
+            self._prev_d.copy_(d)
             if not self._sanity_done:
                 print(
                     f"[RewardClosurePotential][sanity legacy] clamp={self._clamp_m * 100:.1f}cm "
@@ -195,12 +205,10 @@ class RewardClosurePotential(ContactMatchBase):
         newly = active & (~self._prev_active | fresh)  # reseed mask
         prev = torch.where(newly, d, self._prev_d)
         delta = (prev - d).clamp(-self._clamp_m, self._clamp_m) / self._clamp_m  # (N,5) in [-1,1]
-        w = torch.ones_like(d)
-        w[:, 1:] = self._nonthumb
-        af_w = active.float() * w
+        af_w = active.float() * self._finger_w
         r = (af_w * delta).sum(dim=-1) / af_w.sum(dim=-1).clamp(min=1e-6)  # normalize by ACTIVE weight
-        self._prev_d = d.clone()
-        self._prev_active = active.clone()
+        self._prev_d.copy_(d)
+        self._prev_active.copy_(active)
         env._closure_pot_active = active  # diag stash
         env._closure_pot_d = d
         if not self._sanity_done:

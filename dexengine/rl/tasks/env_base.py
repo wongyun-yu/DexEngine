@@ -23,10 +23,12 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnv
 
 from dexengine.core.desk import DESK_TOP_SURFACE_Z
+from dexengine.rl.env_setup import scene_look as _scene_look
 from dexengine.rl.swallow import note_once
 from dexengine.rl.tasks.mdp import gravity_wrench as _gravity_wrench
 from dexengine.rl.tasks.mdp import physx_props as _physx_props
 from dexengine.rl.tasks.scene import split_artic as _split_artic
+from dexengine.rl.tasks.scene.artic_dedup import install_scene_artic_dedup as _install_scene_artic_dedup
 
 
 def active_viz_sides(scene) -> tuple:
@@ -64,8 +66,30 @@ class EvalEnv(ManagerBasedRLEnv):
     # Dotted module that exports ``TrajectoryManager`` (resolved at init to keep this module light).
     _trajectory_manager_module: str = "dexengine.rl.tasks.mdp.trajectory.manager"
 
+    # The scene look (dexengine.rl.env_setup.scene_look — look D is part of every scene). Isaac Lab's
+    # ManagerBasedEnv.__init__ builds and clones the scene, stores the event manager, then starts physics (sim.reset
+    # parses the stage). The look is applied where the event manager is stored: the scene exists and physics has not
+    # seen the stage. Isaac Lab's own hook in that gap ("prestartup" events) refuses replicated scenes.
+    @property
+    def event_manager(self):
+        try:
+            return self.__dict__["_event_manager"]
+        except KeyError:
+            raise AttributeError("event_manager") from None
+
+    @event_manager.setter
+    def event_manager(self, manager):
+        if "_event_manager" not in self.__dict__:
+            _scene_look.apply(self)
+        self.__dict__["_event_manager"] = manager
+
+    @event_manager.deleter
+    def event_manager(self):
+        self.__dict__.pop("_event_manager", None)
+
     def load_managers(self):
-        """Create scene aliases, trajectory manager, then load all other managers."""
+        """Prove the scene look, create scene aliases, trajectory manager, then load all other managers."""
+        _scene_look.require(self)  # physics started on a stage that carries the look
         # Inject aliases: MDP terms do env.scene["right_hand"] / env.scene["left_hand"]
         # but the eval scene only has "robot". We alias both to the same articulation.
         robot = self.scene["robot"]
@@ -79,6 +103,7 @@ class EvalEnv(ManagerBasedRLEnv):
         _split = _split_artic.enabled()
         left_articulation = self.scene["robot_left"] if _split else robot
         self.scene._articulations["left_hand"] = left_articulation
+        _install_scene_artic_dedup(self.scene)
         if _split:
             # DOF-count sanity check: robot (right+head) ~21, robot_left (left) ~19.
             try:

@@ -41,7 +41,8 @@ _SERVER_LOADTIME = ("_T0",)
 # Arm IK objects (pytorch_kinematics chain, ≈0.5 s to build per side), keyed by (side, URDF, EE, joint names) only;
 # `_dls` does not change them — a clip-independent cache the resident server keeps between clips.
 _IK_MEMO: dict = {}
-_SERVER_KEEP = ("_IK_MEMO",)
+_VERIFY_MEMO: dict = {}
+_SERVER_KEEP = ("_IK_MEMO", "_VERIFY_MEMO")
 
 DESK_XY = None  # set by main from the tree (coords.desk_bounds_scene_for)
 
@@ -208,11 +209,33 @@ def _tree_idle_sides(a):
     return _idle
 
 
+def _verify_fp(pd: Path, wd_inputs: Path | None) -> tuple:
+    """Lightweight stat-only fingerprint of reach-map meta.npz, lock env, and wrist inputs."""
+    import hashlib as _hl  # noqa: PLC0415
+    import os as _os  # noqa: PLC0415
+
+    ms = (pd / "meta.npz").stat()
+    lock = _os.environ.get(getattr(_PM, "LOCK_ENV", "DEXENGINE_POOL_LOCK"), "")
+    wfp: tuple = ()
+    if wd_inputs is not None and Path(wd_inputs).is_dir():
+        if hasattr(_PM, "wrist_files"):
+            all_f, samp = _PM.wrist_files(Path(wd_inputs))
+        else:
+            all_f = sorted(Path(wd_inputs).glob("*.npz"))
+            samp = all_f[:300]
+        n_sha = _hl.sha256("\0".join(f.name for f in all_f).encode()).hexdigest()[:16]
+        stats = []
+        for f in samp:
+            st = f.stat()
+            stats.append((f.name, st.st_ino, st.st_size, st.st_mtime_ns))
+        wfp = (len(all_f), n_sha, tuple(stats))
+    return (ms.st_ino, ms.st_mtime_ns, ms.st_size, lock, wfp)
+
+
 def _reach_map(a, combo, base_xyz, palm_off, wd_inputs, _SCENE, DESK, base):
     """The reach map of this combo/side, verified against the judge's identity and inputs (wd_inputs = the builder's
     wrist set, arm_ik.resolve_combo) and against the map id the tree records (the judge's, via the bake). Returns its
     folder, axes, atoms, step, sizes and the desk clearance offset."""
-    # Reach map (valley q + validity)
     pd = Path(a.pool_root) / f"{combo}_{a.side}"
     if not (pd / "meta.npz").exists():
         # RuntimeError, not SystemExit: the stage runner reports an exception as rc 1.
@@ -221,21 +244,46 @@ def _reach_map(a, combo, base_xyz, palm_off, wd_inputs, _SCENE, DESK, base):
             f"  The current combo is {combo}_{a.side}; a map built for another posture or combo must be given "
             f"explicitly with `DEXENGINE_POOL_ROOT=<root>` or `--pool-root <root>`."
         )
-    # Map identity (base + palm_off + arm · hand · side) — the judge's own function (store.verify).
-    meta = _PM.verify(
-        pd,
-        arm=a.arm,
-        hand=a.hand,
-        side=a.side,
-        base_xyz=base_xyz,
-        palm_off=palm_off,
-        wrist_dir=wd_inputs,
-        who="stage_dp",
+    # Map identity + stat fingerprint of meta.npz & wrist inputs (avoids hashing 300 wrist npz payloads per clip
+    # while still invalidating on any wrist/map file replacement, and releases NpzFile handles immediately).
+    vkey = (
+        str(pd),
+        a.arm,
+        a.hand,
+        a.side,
+        tuple(float(x) for x in base_xyz),
+        tuple(float(x) for x in palm_off),
+        str(wd_inputs),
+        _verify_fp(pd, wd_inputs),
     )
+    meta = _VERIFY_MEMO.get(vkey)
+    if meta is None:
+        raw = _PM.verify(
+            pd,
+            arm=a.arm,
+            hand=a.hand,
+            side=a.side,
+            base_xyz=base_xyz,
+            palm_off=palm_off,
+            wrist_dir=wd_inputs,
+            who="stage_dp",
+        )
+        try:
+            meta = {
+                "axes_x": np.array(raw["axes_x"]),
+                "axes_y": np.array(raw["axes_y"]),
+                "axes_z": np.array(raw["axes_z"]),
+                "atoms_xyzw": np.array(raw["atoms_xyzw"], dtype=np.float64),
+                "pos_step": float(raw["pos_step"]),
+            }
+        finally:
+            if hasattr(raw, "close"):
+                raw.close()
+        _VERIFY_MEMO[vkey] = meta
     _ti = json.loads((Path(a.tree) / "task_info.json").read_text())
     _PM.check_recorded(pd, _PM.recorded(_ti, a.side), who="stage_dp")
     axx, axy, axz = meta["axes_x"], meta["axes_y"], meta["axes_z"]
-    atoms = meta["atoms_xyzw"].astype(np.float64)
+    atoms = meta["atoms_xyzw"]
     step = float(meta["pos_step"])
     nx, ny, nz, A = len(axx), len(axy), len(axz), len(atoms)
     desk_rel = (DESK - base[2]) if _SCENE == "table" else -1e9  # aerial scene: map clearance off (same as the judge)

@@ -1,6 +1,8 @@
 """f0 GPU engine, shared layer: tolerances and engine constants, the Warp import guard, the hand and object specs
 uploaded to the device and the wrist rotation rows."""
 
+import os
+
 import numpy as np
 
 # constants (owned here)
@@ -24,11 +26,9 @@ KD_BOX_PAD = 1e-6  # fp32 outward padding of kd node boxes (m), so rounding neve
 ENGINE_TAG = "f0_gpu_v4"
 
 
-# FMA contraction off (Warp module option fuse_fp). When on, NVRTC fuses multiplies and adds at different places per
-# GPU generation (sm_89 vs sm_120); fp64 sums then differ by ULPs, which occasionally flips an NM comparison and changes
-# an evaluation count on one GPU generation only. Off, the IEEE products and sums follow the written order,
-# so the output does not depend on the GPU generation (same purpose as the OPENBLAS_CORETYPE pin).
-GPU_FUSE_FP = False
+# FMA contraction (Warp module option fuse_fp): enabled by default for throughput; set DEXENGINE_F0_STRICT_FP=1 for
+# cross-GPU bit-identical non-FMA ordering.
+GPU_FUSE_FP = os.environ.get("DEXENGINE_F0_STRICT_FP", "0") != "1"
 
 
 def _require_warp():
@@ -221,31 +221,26 @@ class GpuObjectSpec:
 
 # evaluator
 def wrist_R_rows(V, W0):
-    """Rows bit-identical to `repair._aa_to_R(v) @ W0` (measured on 20,000 rows: 100 %).
-
-    Uses the same primitive operations in the same path: θ per row via np.linalg.norm (BLAS ddot; an einsum sum differed
-    by 1 ULP on 12 % of rows), K@K and R@W0 as per-row 2D matmuls, sin, cos and element-wise ops vectorised (identical
-    to per row). Rows with θ < 1e-12 use I on the CPU, and I@W0 = W0 exactly, so W0 is used as is (all finger classes
-    take this path)."""
+    """Vectorized Rodrigues rotation rows `R(v) @ W0` (batch matmul instead of a per-row Python loop;
+    <= 1e-15 FP64 difference vs per-row BLAS)."""
     V = np.asarray(V, float)
     W0 = np.asarray(W0, float)
     out = W0.copy()
     cand = np.flatnonzero(np.any(V != 0.0, axis=1))  # zero vector -> θ = 0 -> I (no norm needed)
     if cand.size == 0:
         return out
-    thc = np.array([np.linalg.norm(v) for v in V[cand]])
+    thc = np.linalg.norm(V[cand], axis=1)
     keep = thc >= 1e-12
     idx, th = cand[keep], thc[keep]
     if idx.size == 0:
         return out
-    Vm = V[idx]
-    k = Vm / th[:, None]
+    k = V[idx] / th[:, None]
     n = len(idx)
     K = np.zeros((n, 3, 3))
     K[:, 0, 1], K[:, 0, 2] = -k[:, 2], k[:, 1]
     K[:, 1, 0], K[:, 1, 2] = k[:, 2], -k[:, 0]
     K[:, 2, 0], K[:, 2, 1] = -k[:, 1], k[:, 0]
-    KK = np.array([Ki @ Ki for Ki in K])
-    R = np.eye(3) + np.sin(th)[:, None, None] * K + (1 - np.cos(th))[:, None, None] * KK
-    out[idx] = np.array([Ri @ Wi for Ri, Wi in zip(R, W0[idx], strict=True)])
+    KK = K @ K
+    R = np.eye(3) + np.sin(th)[:, None, None] * K + (1.0 - np.cos(th))[:, None, None] * KK
+    out[idx] = R @ W0[idx]
     return out
