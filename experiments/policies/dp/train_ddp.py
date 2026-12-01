@@ -306,7 +306,7 @@ def _check_launch():
         raise SystemExit(f"{MARK} FAIL WORLD_SIZE {WORLD} — run with torchrun --nproc_per_node ≥ 2 (1 GPU = train_ema)")
     if not any(x.startswith("--output_dir=") for x in sys.argv[1:]):
         raise SystemExit(f"{MARK} FAIL --output_dir=<dir> is required (ranks > 0 get <dir>.rank<r>)")
-    # NCCL SHM by copy engine (NCCL_SHM_USE_CUDA_MEMCPY=1 · L40S cards without P2P: bf16 0.54 GB all-reduce 293 → 104
+    # NCCL SHM by copy engine (NCCL_SHM_USE_CUDA_MEMCPY=1 · 48 GiB GPUs without P2P: bf16 0.54 GB all-reduce 293 → 104
     # ms) makes NCCL progress depend on the proxy thread's cudaMemcpyAsync; with CUDA lazy module loading the first
     # launch of a new kernel takes cudart's lock and waits on the GPU while the collective waits on the proxy →
     # first-step deadlock (py-spy: main thread in cudaLaunchKernel → cuLibraryGetModule · pin-memory thread on the

@@ -3,7 +3,7 @@
 Runs the training command given after ``--`` and samples the newest ``<ref>/<run>*train.log`` every STEP_S s (the tqdm
 stamp ``n/total [h:mm:ss<`` → iterations = n ÷ (total ÷ MI) · elapsed s). It reports (a) the mean s/iter (first
 iteration included), (b) the steady s/iter (the first WARM fraction of the iterations left out), (c) minutes per 100
-iterations. Used for the floating-hand Ours row's speed ratio (the L40S short run, ``ratio_entries.ours_na_entry``).
+iterations. Used for the floating-hand Ours row's speed ratio (the 48 GiB GPU short run, ``ratio_entries.ours_na_entry``).
 Outputs: <out>/progress_<run>.json (latest sample, rewritten while the run goes) · <out>/time_<run>.json (result) ·
 the line ``[E5NA_TIME] run=<run> arm=<arm> rc=<rc> iters=<n>/<MI> s_per_iter=<mean> s_per_iter_steady=<steady>
 min_per_100=<min> wall_s=<wall>`` (job scripts grep it; steady=None with fewer than two samples).

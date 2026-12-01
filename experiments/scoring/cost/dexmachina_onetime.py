@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """DexMachina one-time setup of one clip, measured from the run's own logs (the Tab. 2 time = steady GPU-minutes per
-clip on L40S = wall time minus the one-time setup the run's own log measures; evaluation not included). The per-clip
+clip on a 48 GiB GPU = wall time minus the one-time setup the run's own log measures; evaluation not included). The per-clip
 work that produces the policy = retarget + contact precompute + training (to the cap); the
 evaluation is not in it. Each setup term is read from timestamped lines (the [Genesis] logger's HH:MM:SS, local time):
   retarget  parallel_retarget.log: the first [Genesis] line -> the first [Genesis] line after 'Compiling simulation

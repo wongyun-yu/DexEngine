@@ -1,7 +1,7 @@
 #!/bin/bash
 # DexMachina card speed probe: the author recipe on clip e123c000 (same code, B=4096,
-# same clip as the reference RTX 5090 run) for 20 epochs on the row's card. Steady s/epoch = wall between the epoch-10 and epoch-20 lines
-# (env build, kernel compile and the first epochs excluded) = the window of the RTX 5090 figure (epochs 10->20).
+# same clip as the reference 32 GiB GPU run) for 20 epochs on the row's card. Steady s/epoch = wall between the epoch-10 and epoch-20 lines
+# (env build, kernel compile and the first epochs excluded) = the window of the reference 32 GiB GPU figure (epochs 10->20).
 # Run on a card other than the reference to convert the RL cap to that card.
 # usage: dexmachina_fps_row.sh <gpu>  -> <workspace>/logs/dexmachina/fps/c000_E20/fps.json (+ an [FPS] line)
 set -u

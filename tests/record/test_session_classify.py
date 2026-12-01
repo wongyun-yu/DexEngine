@@ -29,7 +29,7 @@ TREE = f"{SR.MARK} tree=/x commit=0 branch=b"
 HOOK_R = L.HOOK_LINE["render"] + " → render"
 HOOK_T = L.HOOK_LINE["record"] + " → record"
 CRASH = "[Fatal] [carb.crashreporter-breakpad.plugin] [crash] Crash detected in pid 1 thread 1"
-CUDA = "[Warning] [gpu.foundation.plugin] Skipping NVIDIA GPU due CUDA being in bad state: NVIDIA GeForce RTX 5090"
+CUDA = "[Warning] [gpu.foundation.plugin] Skipping NVIDIA GPU due CUDA being in bad state: NVIDIA GeForce GPU"
 MARKS = {  # one line per render checker (marker head -> line)
     "look": f"{LOOK.MARK} {LOOK.LOOK} applied · exposure ISO 1600",
     "look_token": f"{LG.MARK} canonical look {LOOK.LOOK} applied · stage anon:0",

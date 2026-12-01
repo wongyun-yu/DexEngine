@@ -3,7 +3,7 @@
 # (only --clip / --hand / -exp differ; -B 4096 as in the released script — the paper's 12,000 envs need > 32 GB).
 # usage: train_clip.sh <clip key e.g. e123c000> <T60 frames> <num_envs> <gpu> [max_epochs]
 #   env DM_TRAIN_TIMEOUT = training wall limit in s (default 345600 = 96 h, a hang guard: the full recipe needs ~117 h on a
-#   5090) · DM_TRAIN_LIMIT = timeout (a cap: TRIM if hit) | budget (the row's declared budget, common/capbin/budget:
+#   32 GiB GPU) · DM_TRAIN_LIMIT = timeout (a cap: TRIM if hit) | budget (the row's declared budget, common/capbin/budget:
 #   judged by what the run left) — the row runner passes the row budget minus its margin with DM_TRAIN_LIMIT=budget
 # writes: logs/dexmachina/train/<key>_B<n>_E<epochs>/{train.log,rc,vram.tsv,epochs.tsv,start,end,commit,pid,limit}
 #   (pid = this script) · epochs.tsv = "<unix s> <epoch>" each time rl-games prints an epoch line (2 s poll)

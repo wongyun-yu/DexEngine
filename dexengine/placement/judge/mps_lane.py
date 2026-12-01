@@ -26,7 +26,7 @@ Lane VRAM budget (lane_cap — assert_lane calls it at the end of both branches)
   stage2_ground.sh looks for this line with the same value in the log of a judging it gave a share to
   (missing → that judging is invalid — an input with no consumer).
   The proof that the MPS wall is set is not re-reading env but **a value this process measures**. The MPS wall
-  does not change the cudaMemGetInfo total (an RTX 5090 measured total 32106 unchanged) but trims **only the free
+  does not change the cudaMemGetInfo total (a 32 GiB GPU measured total 32106 unchanged) but trims **only the free
   amount** to wall − own use (wall 15998M → free 15416 · 2000M → 1503). So:
     ① free (process view) > share means the wall is not set → dies.
     ② if the device view (nvidia-smi --id=<UUID> memory.free · outside MPS) exceeds the process view by WALL_GAP_MIB or
@@ -43,8 +43,8 @@ import subprocess
 
 # VRAM outside torch in a judge process (CUDA·MPS client context · cuBLAS/cuSOLVER workspaces · graph executables).
 # The lane share minus this is the torch cap. Basis: of 7 MPS judge OOMs on a 48 GB judge server,
-# 'process use − allocated − reserved·unallocated' = 2.8–4.1 GiB (max 4188 MiB, hot3d_00) · an RTX 5090 without MPS
-# 1.2–2.2 GB · MPS client context ≈ 500 MiB inside the wall (RTX 5090 measured). Max + margin.
+# 'process use − allocated − reserved·unallocated' = 2.8–4.1 GiB (max 4188 MiB, hot3d_00) · a 32 GiB GPU without MPS
+# 1.2–2.2 GB · MPS client context ≈ 500 MiB inside the wall (32 GiB GPU measured). Max + margin.
 NONTORCH_MIB = 4608
 # Floor of the torch cap — live tensors of a heavy clip + one request must fit. Basis: of 7 MPS judge OOMs on a 48 GB
 # judge server, max = taco_06 allocated 7.13 GiB + request 1.01 GiB = 8335 MiB. Below the floor that clip OOMs itself

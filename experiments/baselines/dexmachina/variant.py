@@ -7,7 +7,7 @@ No variant (DM_VARIANT unset or empty) = the original rows: no script reads this
              unchanged (taco_to_dexmachina.py --dump-inertia … --mass-variant m0p2 ->
              data/dexmachina/<key>/inertia_m0p2.json). Own clip keys (alphanumeric only: DexMachina's clip strings
              split on '-' and file names on '_'), own object
-             assets, own curve and record dirs, own record label. RL cap = 2 h of NVIDIA L40S time
+             assets, own curve and record dirs, own record label. RL cap = 2 h of 48 GiB GPU time
              (scaled by card speed on another card).
   m0p2match  the m0p2 clips (same keys, assets and inertia) rerun on the DexMachina port's DEXM_MATCH switch:
   hand-object

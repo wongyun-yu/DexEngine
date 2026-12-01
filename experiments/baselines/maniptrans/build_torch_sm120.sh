@@ -1,12 +1,12 @@
 #!/bin/bash
-# PyTorch v2.3.1 (py3.8) built from source for RTX 5090 (sm_120), then Isaac Gym Preview 4 on that wheel: needed only to
+# PyTorch v2.3.1 (py3.8) built from source for sm_120 (32 GiB GPU), then Isaac Gym Preview 4 on that wheel: needed only to
 # run ManipTrans / Isaac Gym on an sm_120 card. Recipe: CUDA_COMMON_GPU_ARCHITECTURES gains "12.0" in
 # cmake/Modules_CUDA_fix/upstream/FindCUDA/select_compute_arch.cmake (line 227), TORCH_CUDA_ARCH_LIST=12.0, nvcc >= 12.8.
 # Isolation: a dedicated conda prefix env inside the workspace (build_sm120/env38) with CUDA 12.8 from the conda nvidia
 # channel; no system CUDA, driver, sudo or global pip. The build runs at low priority with MAX_JOBS=6 and is paused
 # (SIGSTOP) while available RAM is below 40 GB, resumed at 48 GB.
 # After the wheel: install it and isaacgym (-e <workspace>/code/isaacgym_pv4/isaacgym/python) into that env and check
-# that gymtorch imports on an RTX 5090 (sm_120).
+# that gymtorch imports on an sm_120 GPU.
 set -euo pipefail
 B="${DEXENGINE_E123_ROOT:?set DEXENGINE_E123_ROOT to the experiment workspace}"
 W=$B/build_sm120; E=$W/env38; L=$B/logs/build_sm120.log

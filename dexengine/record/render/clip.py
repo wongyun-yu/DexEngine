@@ -42,7 +42,7 @@ ROOT_DIR = "stage2c"  # per-clip render root (under out)
 EPISODE_GLOB = "*/*/*/*"  # <key>/<clip>/<traj>/<look>: episode render folder shape (record.clean finds them so)
 SHADOW_REL = Path("aug") / "shadow"  # shadow root (owner: the augment run, root/"shadow")
 #: per-clip render share of the bundle time cap (driver default; spec mode uses the spec's budget_s): a new session
-#: per look, so one clip = 1 head + <= 20 episode sessions (aug rows 0-3 x 5 looks) · RTX 5090 shared-load sessions
+#: per look, so one clip = 1 head + <= 20 episode sessions (aug rows 0-3 x 5 looks) · 32 GiB GPU shared-load sessions
 #: 105-187 s -> 21 x 150 s leaves margin. A hung session is cut first by the session cap (launch.SESSION_TIMEOUT_S).
 RENDER_TIMEOUT_PER_CLIP_S = 3600
 

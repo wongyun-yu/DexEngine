@@ -44,10 +44,10 @@ loaded) · at the end of the session check_render_blas (persist_kit.finish_rende
 late-loaded ones included.
 
 RTX driver check off (render stages only; env COLLECT_RTX_SKIP_DRIVER_CHECK, default off = argv unchanged):
-Why: on an RTX 3090 with driver 535.104 Kit printed '[gpu.foundation.plugin] … driver is unsupported' and
+Why: on a 24 GiB GPU with driver 535.104 Kit printed '[gpu.foundation.plugin] … driver is unsupported' and
 'rtx driver verification failed', rebuilt the RTX viewport forever and produced 0 frames (render_clip 600 s stall).
 With 1 the Kit setting /rtx/verifyDriverVersion/enabled=false is added through --kit_args; adoption is decided by a
-frame comparison with the 5090 render (only that lane turns it on).
+frame comparison with the canonical reference render (only that lane turns it on).
 Markers: before the launch ``[RTX_DRIVER_CHECK] off host=<host> driver=<version>`` (apply_driver_check) · after the
 app is up ``[RTX_DRIVER_CHECK] applied {…}`` (check_driver_check dies if it was requested and the setting is not false).
 Values other than 0 and 1 die.

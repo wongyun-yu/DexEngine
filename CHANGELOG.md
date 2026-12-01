@@ -246,6 +246,9 @@ once comments, docstrings or message text are set aside, and every other changed
 - Package layout `dexengine/`; hand, arm and mount are set by config (also in v0).
 - Stage speed-ups (record, judge, hand-clear ruler, frame-0 separation) (also in v0).
 - Robot assets keep one plain name each in paths, configs and tests (also in v0).
+- `dexengine.record.chain.canon_class` returns the class `canon_reference` (constant `CANON_REFERENCE`) for a clip
+  that goes back to the canonical reference machine; the class and its constant were named after that machine's
+  GPU. Nothing in this tree calls the function or stores the class (also in v0).
 - The machine-sized pools change source bytes that cache keys hash: the first run after this change rebuilds the
   augment cache (generation, rollout, post gate), the judge-input parts and the torso-parts geometry cache. The 2f
   ruler's files are unchanged, so 2f verdicts stay current.
@@ -311,6 +314,9 @@ v0 reproduces the code that generated the released v0 data:
   "render-only object index missing … run the generator first"). The hands are derived from the base layers: the axis
   hand when it has base trees, otherwise the one hand of the root; any other root dies, and a clip that cannot be
   measured writes nothing and stops the run. An index already present is used as it is.
+- **Canonical oracle class:** `dexengine.record.chain.canon_class` returns the class `canon_reference` (constant
+  `CANON_REFERENCE`) for a clip that goes back to the canonical reference machine; the class and its constant were
+  named after that machine's GPU. Nothing in this tree calls the function or stores the class.
 
 ### Known limits
 
