@@ -42,6 +42,7 @@ class AcceptMixin:
                 "desk_xy",
                 "swivel",  # last stage of check_batch (swivel)
                 "arm_flip",
+                "f0_pen",
             ):
                 if why.startswith(key):
                     self.REJ[f"{stage}/{key}"] = self.REJ.get(f"{stage}/{key}", 0) + 1
@@ -319,6 +320,91 @@ class AcceptMixin:
                 q_dp[:, jj] = np.interp(np.arange(T2), ks, qsel[:, jj])
             out[c] = (True, f"coverage{cov * 100:.0f}%", q_dp)
 
+    def _gate_polish_empty_slots(self, side, S, lst, rows, qp, pe, red, mg, pen_all, srv_all, zrow, fxy):
+        """Nullspace gate rescue for (cell, frame) slots that currently have zero surviving clean rows."""
+        if not (hasattr(S["ik"], "polish_nullspace_rows") and not getattr(self, "_ABL", None)):
+            return
+        lim_mm = SCL.DESK_SURF_PEN_MM + SCL.POLICY_MOTION_ALLOWANCE_MM + self.FILT_SLACK_MM
+        pen_mm = pen_all[srv_all] * 1000.0
+        T2_g = int(lst[0][1]["T2"])
+        cf_id = np.concatenate([ci * T2_g + st_["idxf"] for ci, (_i, st_) in enumerate(lst)])
+        clean_g = srv_all[pen_mm <= lim_mm]
+        has_ok = np.zeros(len(lst) * T2_g, dtype=bool)
+        if len(clean_g):
+            has_ok[cf_id[clean_g]] = True
+        bad_sub = np.flatnonzero((pen_mm > lim_mm) & (pen_mm <= 45.0) & (~has_ok[cf_id[srv_all]]))
+        if not len(bad_sub):
+            return
+        # Polish only the single shallowest-penetration row per empty (cell, frame) slot (5-10x fewer rows).
+        cf_bad = cf_id[srv_all[bad_sub]]
+        ord_i = np.lexsort((pen_mm[bad_sub], cf_bad))
+        cf_s = cf_bad[ord_i]
+        first = np.empty(len(cf_s), dtype=bool)
+        first[0] = True
+        first[1:] = cf_s[1:] != cf_s[:-1]
+        bad_g = srv_all[bad_sub[ord_i[first]]]
+        z_safe = (float(S["desk_rel"]) - zrow[bad_g] + 0.18) if self._SCENE == "table" else None
+        CHn = 16384
+        qn_l, pn_l, rn_l, mn_l = [], [], [], []
+        idx_t = torch.tensor(bad_g, dtype=torch.long, device=DEV)
+        q_bad_t = torch.tensor(qp[bad_g], dtype=DT, device=DEV)
+        for c0 in range(0, len(bad_g), CHn):
+            c1 = min(len(bad_g), c0 + CHn)
+            zs_c = None if z_safe is None else z_safe[c0:c1]
+            qn_, pn_, rn_, mn_ = S["ik"].polish_nullspace_rows(
+                rows[idx_t[c0:c1]], q_bad_t[c0:c1], z_safe=zs_c, torso_repel=True
+            )
+            qn_l.append(qn_.cpu().numpy())
+            pn_l.append(pn_.cpu().numpy())
+            rn_l.append(rn_.cpu().numpy())
+            mn_l.append(mn_.cpu().numpy())
+        qn_a, pn_a, rn_a, mn_a = (np.concatenate(x) for x in (qn_l, pn_l, rn_l, mn_l))
+        ok_n = np.flatnonzero((pn_a < 0.01) & (rn_a < 8.0))
+        if not len(ok_n):
+            return
+        qn64 = torch.tensor(qn_a[ok_n].astype(np.float64), dtype=torch.float64, device=DEV)
+        zn64 = torch.tensor(zrow[bad_g[ok_n]], dtype=torch.float64, device=DEV)
+        CHp = self.PEN_EACH_CHUNK
+        ppn = [
+            SCT.desk_penetration_each_t(self._TC[side], qn64[c0 : c0 + CHp], z_off=zn64[c0 : c0 + CHp], desk_xy=fxy)
+            for c0 in range(0, len(ok_n), CHp)
+        ]
+        pen_n = torch.cat(ppn).cpu().numpy()
+        imp = pen_n < pen_all[bad_g[ok_n]]
+        if imp.any():
+            take_l = ok_n[imp]
+            take_g = bad_g[take_l]
+            qp[take_g], pe[take_g], red[take_g], mg[take_g] = qn_a[take_l], pn_a[take_l], rn_a[take_l], mn_a[take_l]
+            pen_all[take_g] = pen_n[imp]
+
+    def _gate_eval_side(self, side, S, lst):
+        """Run chunked _dls + desk penetration + empty-slot nullspace polish for one side's cells."""
+        rows = torch.cat([st_["Tt"][torch.tensor(st_["idxf"], dtype=torch.long, device=DEV)] for _, st_ in lst])
+        q0 = torch.tensor(np.concatenate([st_["q0"] for _, st_ in lst]), dtype=DT, device=DEV)
+        CH = 49152
+        _qs, _ps, _rs, _ms = [], [], [], []
+        for c0 in range(0, len(q0), CH):
+            qp_, pe_, red_, mg_ = S["ik"]._dls(rows[c0 : c0 + CH], 8, 1e-2, 0.0, q0[c0 : c0 + CH])
+            _qs.append(qp_.cpu().numpy())
+            _ps.append(pe_.cpu().numpy())
+            _rs.append(red_.cpu().numpy())
+            _ms.append(mg_.cpu().numpy())
+        qp, pe, red, mg = (np.concatenate(x) for x in (_qs, _ps, _rs, _ms))
+        srv_all = np.flatnonzero((pe < 0.01) & (red < 8.0))
+        pen_all = np.full(len(qp), np.nan)
+        if len(srv_all):
+            zrow = np.concatenate([np.full(len(st_["q0"]), float(st_["dzm"])) for _, st_ in lst])
+            qs64 = torch.tensor(qp[srv_all].astype(np.float64), dtype=torch.float64, device=DEV)
+            zs64 = torch.tensor(zrow[srv_all], dtype=torch.float64, device=DEV)
+            CHp, fxy = self.PEN_EACH_CHUNK, self._filt_xy()
+            pp = [
+                SCT.desk_penetration_each_t(self._TC[side], qs64[c0 : c0 + CHp], z_off=zs64[c0 : c0 + CHp], desk_xy=fxy)
+                for c0 in range(0, len(srv_all), CHp)
+            ]
+            pen_all[srv_all] = torch.cat(pp).cpu().numpy()
+            self._gate_polish_empty_slots(side, S, lst, rows, qp, pe, red, mg, pen_all, srv_all, zrow, fxy)
+        return qp, pe, red, mg, pen_all
+
     def gate_multi_g(self, items, traj):
         """N-cell batched gate — refinement _dls merged per side. Returns: (ok, met, gateq) per item."""
         res = [{"ok": True, "met": {}, "gateq": {}} for _ in items]
@@ -332,7 +418,6 @@ class AcceptMixin:
                     break
                 group[side].append((i, st_))
         # The 12° dedup of every surviving cell of a side in ONE tensor call
-        # (rows are independent → the same picks as one call per cell).
         for side, S in self.sides.items():
             _g = [(i, st_) for (i, st_) in group[side] if res[i]["ok"]]
             for (_i, st_), (cand, off, clrs) in zip(
@@ -343,42 +428,7 @@ class AcceptMixin:
             lst = [(i, st_) for (i, st_) in group[side] if res[i]["ok"]]
             if not lst:
                 continue
-            rows = torch.cat([st_["Tt"][torch.tensor(st_["idxf"], dtype=torch.long, device=DEV)] for _, st_ in lst])
-            q0 = torch.tensor(np.concatenate([st_["q0"] for _, st_ in lst]), dtype=DT, device=DEV)
-            # The intermediate tensors inside _dls (Jacobians and such) are tens of
-            # times the row count, so a large batch blows up the GPU (measured as a simultaneous spike
-            # across 16 shards) — it is called in row chunks. The op is row-independent, so the result
-            # is identical.
-            CH = 49152
-            _qs, _ps, _rs, _ms = [], [], [], []
-            for c0 in range(0, len(q0), CH):
-                qp_, pe_, red_, mg_ = S["ik"]._dls(rows[c0 : c0 + CH], 8, 1e-2, 0.0, q0[c0 : c0 + CH])
-                _qs.append(qp_.cpu().numpy())
-                _ps.append(pe_.cpu().numpy())
-                _rs.append(red_.cpu().numpy())
-                _ms.append(mg_.cpu().numpy())
-            qp = np.concatenate(_qs)
-            pe = np.concatenate(_ps)
-            red = np.concatenate(_rs)
-            mg = np.concatenate(_ms)
-            # The stage2 per-row penetration for every cell of the group in one tensor call
-            # (rows × caps × samples), per-row z_off = the cell's dzm; _gate_stage2 reads its slice.
-            _okc_all = (pe < 0.01) & (red < 8.0)
-            _srv_all = np.flatnonzero(_okc_all)
-            pen_all = np.full(len(qp), np.nan)
-            if len(_srv_all):
-                _zrow = np.concatenate([np.full(len(st_["q0"]), float(st_["dzm"])) for _, st_ in lst])
-                _qs64 = torch.tensor(qp[_srv_all].astype(np.float64), dtype=torch.float64, device=DEV)
-                _zs64 = torch.tensor(_zrow[_srv_all], dtype=torch.float64, device=DEV)
-                _CHp = self.PEN_EACH_CHUNK
-                _fxy = self._filt_xy()
-                _pp = [
-                    SCT.desk_penetration_each_t(
-                        self._TC[side], _qs64[c0 : c0 + _CHp], z_off=_zs64[c0 : c0 + _CHp], desk_xy=_fxy
-                    )
-                    for c0 in range(0, len(_srv_all), _CHp)
-                ]
-                pen_all[_srv_all] = torch.cat(_pp).cpu().numpy()
+            qp, pe, red, mg, pen_all = self._gate_eval_side(side, S, lst)
             o = 0
             _cells = []
             for i, st_ in lst:
@@ -387,7 +437,6 @@ class AcceptMixin:
                     (i, (st_, qp[o : o + n], pe[o : o + n], red[o : o + n], mg[o : o + n], pen_all[o : o + n]))
                 )
                 o += n
-            # the frame DP of every cell of the side in one device loop (was one Python DP per cell)
             for (i, _cl), (ok_, met_s, q_dp) in zip(
                 _cells, self._gate_stage2_batch(side, S, [cl for _, cl in _cells]), strict=True
             ):

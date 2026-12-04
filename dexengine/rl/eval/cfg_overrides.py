@@ -219,28 +219,30 @@ def _eval_arm_pd_gains(cfg, args_cli, _ACTIVE_OBJ_KEY, _active_side):
     # from step 0 (ramp_steps=0, start_fraction=1.0) so there is NO ramp schedule.
     # Friction_decay similarly fixed to its final value (initial_multiplier=1.0).
     if hasattr(cfg, "events"):
-        grav = getattr(cfg.events, "gravity_ramp", None)
+        _pin_eval_ramps(cfg.events, args_cli)
+
+
+def _pin_eval_ramps(events, args_cli) -> None:
+    """Pin gravity and friction ramps at full/final magnitude for deterministic eval."""
+    _obj_f = getattr(args_cli, "object_friction", None)
+    sides = [("", "")] + ([("_left", "(bimanual) ")] if args_cli.bimanual else [])
+    for suf, tag in sides:
+        grav = getattr(events, f"gravity_ramp{suf}", None)
         if grav is not None and hasattr(grav, "params"):
             grav.params["ramp_steps"] = 0
             grav.params["start_fraction"] = 1.0
-            print("[eval_cfg_overrides] gravity_ramp pinned at 100% (no curriculum)")
-        fric = getattr(cfg.events, "friction_decay", None)
+            print(f"[eval_cfg_overrides] {tag}gravity_ramp{suf} pinned at 100% (no curriculum)")
+        fric = getattr(events, f"friction_decay{suf}", None)
         if fric is not None and hasattr(fric, "params"):
+            if _obj_f is not None:
+                fric.params["nominal_friction"] = float(_obj_f)
+            fric.params["start_step"] = 0
             fric.params["ramp_steps"] = 0
             fric.params["initial_multiplier"] = fric.params.get("final_multiplier", 1.0)
-            print("[eval_cfg_overrides] friction_decay pinned at final value (no curriculum)")
-        # Bimanual: pin the LEFT object gravity/friction the same way.
-        if args_cli.bimanual:
-            grav_l = getattr(cfg.events, "gravity_ramp_left", None)
-            if grav_l is not None and hasattr(grav_l, "params"):
-                grav_l.params["ramp_steps"] = 0
-                grav_l.params["start_fraction"] = 1.0
-                print("[eval_cfg_overrides] (bimanual) gravity_ramp_left pinned at 100%")
-            fric_l = getattr(cfg.events, "friction_decay_left", None)
-            if fric_l is not None and hasattr(fric_l, "params"):
-                fric_l.params["ramp_steps"] = 0
-                fric_l.params["initial_multiplier"] = fric_l.params.get("final_multiplier", 1.0)
-                print("[eval_cfg_overrides] (bimanual) friction_decay_left pinned at final value")
+            print(
+                f"[eval_cfg_overrides] {tag}friction_decay{suf} pinned at final value "
+                f"(nominal={fric.params.get('nominal_friction', 2.0)})"
+            )
 
 
 def _eval_physics_dr(cfg, args_cli):
@@ -253,16 +255,24 @@ def _eval_physics_dr(cfg, args_cli):
             print(f"[eval_cfg_overrides] WARNING: unknown DR mode '{dr_mode}', skipping")
         elif hasattr(cfg, "events"):
             dr_ranges = PHYSICS_DR_RANGES[dr_mode]
-            for ev_name, param_key in [
+            _eval_dr = [
                 ("physics_dr_mass", "mass_scale_range"),
                 ("physics_dr_friction", None),
                 ("physics_dr_restitution", "restitution_scale_range"),
                 ("physics_dr_com", "com_offset_range_m"),
-            ]:
+            ]
+            if args_cli.bimanual:
+                _eval_dr += [
+                    ("physics_dr_mass_left", "mass_scale_range"),
+                    ("physics_dr_friction_left", None),
+                    ("physics_dr_restitution_left", "restitution_scale_range"),
+                    ("physics_dr_com_left", "com_offset_range_m"),
+                ]
+            for ev_name, param_key in _eval_dr:
                 ev = getattr(cfg.events, ev_name, None)
                 if ev is None:
                     continue
-                if ev_name == "physics_dr_friction":
+                if ev_name in ("physics_dr_friction", "physics_dr_friction_left"):
                     ev.params["static_friction_scale_range"] = dr_ranges["static_friction_scale_range"]
                     ev.params["dynamic_friction_scale_range"] = dr_ranges["dynamic_friction_scale_range"]
                 elif param_key is not None:
@@ -335,6 +345,9 @@ def _eval_finger_gains(cfg, args_cli):
         "damping": getattr(args_cli, "finger_kd", None),
         "stiffness": getattr(args_cli, "finger_kp", None),
     }
+    from dexengine.rl.tasks.scene import finger_plant
+
+    finger_plant.refuse_scalar_gains(_fg["stiffness"], _fg["damping"], "eval_cfg_overrides")  # identified finger drive
     if any(v is not None for v in _fg.values()) and hasattr(cfg, "scene"):
         _fg_applied, _fg_seen = False, {}
         for _nm in dir(cfg.scene):

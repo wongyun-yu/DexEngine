@@ -8,13 +8,19 @@ compiling (options, hyperextension clip, prior damping). The scene model itself 
 from __future__ import annotations
 
 import math
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from pathlib import Path
 
 import mujoco
 import numpy as np
 
 from dexengine.retarget.ik import prior as P
 from dexengine.retarget.ik.inputs import FINGERS, object_col, tip_col, wrist_col
+
+BASE_SLIDE_SUFFIXES = ("_pos_x", "_pos_y", "_pos_z")
+BASE_SLIDE_RANGE = (-10.0, 10.0)
+_OBJ_ROOT_NAMES = ("right_object", "left_object")
 
 #: Equality parameters per entity class: (type, solref, solimp, torque scale).
 _EQ = {
@@ -69,9 +75,70 @@ def tracked_entities(scene: mujoco.MjModel, sides: tuple[str, ...], n_extra: int
     return out
 
 
-def build_ik_model(scene_xml: str, tracked: list[Tracked], h: float) -> mujoco.MjModel:
-    """Compile the IK model from the scene file; targets are mocap bodies after every scene body."""
-    spec = mujoco.MjSpec.from_file(scene_xml)
+def unlimit_base_slides(spec: mujoco.MjSpec) -> None:
+    """Unlimit floating-hand translation slide joints (`*_pos_{x,y,z}`) so world coords > 1 m are never clamped."""
+    for joint in spec.joints:
+        if joint.type == mujoco.mjtJoint.mjJNT_SLIDE and joint.name.endswith(BASE_SLIDE_SUFFIXES):
+            joint.limited = mujoco.mjtLimited.mjLIMITED_FALSE
+            joint.range = list(BASE_SLIDE_RANGE)
+
+
+def _is_object_root(name: str) -> bool:
+    return name in _OBJ_ROOT_NAMES or name.startswith("extra_object_")
+
+
+def _strip_object_subtree_meshes(body: ET.Element) -> None:
+    """Remove mesh geoms from an object body subtree (keeping sites, joints, ref_object_* children, and inertia)."""
+    if body.get("name", "").startswith("ref_object_"):
+        return
+    has_inertial = body.find("inertial") is not None
+    removed = 0
+    for g in list(body.findall("geom")):
+        if g.get("type") == "mesh" or g.get("mesh") is not None:
+            body.remove(g)
+            removed += 1
+    if removed and not has_inertial and body.find("geom") is None:
+        ET.SubElement(body, "inertial", {"pos": "0 0 0", "mass": "0.1", "diaginertia": "0.0001 0.0001 0.0001"})
+    for child in body.findall("body"):
+        _strip_object_subtree_meshes(child)
+
+
+def strip_object_meshes_xml(scene_xml: str) -> str:
+    """Return XML text with object collision/visual mesh geoms & `<contact>` stripped for fast contact-free IK.
+
+    Hand bodies, sites, joints, and articulated object joints are preserved intact; object trajectories are overwritten
+    by `post.object_passthrough` and IK runs with `mjDSBL_CONTACT`, so compiling high-poly object convex hulls is pure
+    waste (16.9 s -> 0.19 s on 10-object HOT3D scenes).
+    """
+    tree = ET.parse(scene_xml)
+    root = tree.getroot()
+    for contact in list(root.findall("contact")):
+        root.remove(contact)
+    wb = root.find("worldbody")
+    if wb is not None:
+        for body in wb.findall("body"):
+            if _is_object_root(body.get("name", "")):
+                _strip_object_subtree_meshes(body)
+    used_msh = {g.get("mesh") for g in root.iter("geom") if g.get("mesh")}
+    used_mat = {g.get("material") for g in root.iter("geom") if g.get("material")}
+    for asset in root.findall("asset"):
+        for msh in list(asset.findall("mesh")):
+            nm = msh.get("name") or Path(msh.get("file", "")).stem
+            if nm not in used_msh:
+                asset.remove(msh)
+        for mat in list(asset.findall("material")):
+            if mat.get("name") not in used_mat:
+                asset.remove(mat)
+        used_tex = {m.get("texture") for m in asset.findall("material") if m.get("texture")}
+        for tex in list(asset.findall("texture")):
+            if tex.get("name") not in used_tex:
+                asset.remove(tex)
+    return ET.tostring(root, encoding="unicode")
+
+
+def _configure_ik_spec(spec: mujoco.MjSpec, tracked: list[Tracked], h: float) -> mujoco.MjModel:
+    """Mutate a scene MjSpec into the contact-free soft-equality IK model and compile it."""
+    unlimit_base_slides(spec)
     for joint in spec.joints:
         joint.actfrclimited = mujoco.mjtLimited.mjLIMITED_FALSE
     for geom in spec.geoms:
@@ -106,6 +173,28 @@ def build_ik_model(scene_xml: str, tracked: list[Tracked], h: float) -> mujoco.M
     model.opt.ls_iterations = 50
     model.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONTACT) | int(mujoco.mjtDisableBit.mjDSBL_ACTUATION)
     return model
+
+
+def build_ik_model(scene_xml: str, tracked: list[Tracked], h: float) -> mujoco.MjModel:
+    """Compile the IK model from the scene file; targets are mocap bodies after every scene body."""
+    spec = mujoco.MjSpec.from_file(scene_xml)
+    return _configure_ik_spec(spec, tracked, h)
+
+
+def load_fast_models(
+    scene_xml: str, sides: tuple[str, ...], n_extra: int, h: float
+) -> tuple[mujoco.MjModel, list[Tracked], mujoco.MjModel]:
+    """Compile lightweight kinematics-only scene model and IK model from one object-mesh-stripped MjSpec."""
+    xml_dir = Path(scene_xml).resolve().parent
+    spec = mujoco.MjSpec.from_string(strip_object_meshes_xml(scene_xml))
+    spec.meshdir = str((xml_dir / (spec.meshdir or "")).resolve())
+    spec.texturedir = str((xml_dir / (spec.texturedir or "")).resolve())
+    unlimit_base_slides(spec)
+    scene = spec.compile()
+    scene.opt.timestep = h
+    tracked = tracked_entities(scene, sides, n_extra)
+    ik = _configure_ik_spec(spec, tracked, h)
+    return scene, tracked, ik
 
 
 def target_mocap_ids(model: mujoco.MjModel, tracked: list[Tracked]) -> np.ndarray:

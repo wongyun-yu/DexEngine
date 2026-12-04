@@ -56,7 +56,7 @@ def episodes_per_session(rule: str | None) -> int:
 
 
 CHOOSE_RULE = "grasp_visible_first_aug_only"
-#: E5 kinematic baseline (experiments.policies.kin_data.collect): no choice by visibility (off-screen original skip and
+#: Kinematic collection mode: no choice by visibility (off-screen original skip and
 #: variant visibility choice both off; measured values are still recorded). Switched on by plan(kin=True) only (plan
 #: body field kin; the render cache fingerprint differs) · default off = same bytes.
 KIN_RULE = "e5_kin_no_visibility_select"

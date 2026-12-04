@@ -36,6 +36,7 @@ from dexengine.core.hands import (
     finger_velocity_applied,
 )
 from dexengine.core.hands import mirror_right_to_left as _to_left
+from dexengine.rl.tasks.scene import finger_plant
 from dexengine.robots.selection import USD_CACHE_DIR, assert_generation_coherent, combo_usd_path
 
 
@@ -307,6 +308,14 @@ def _floating_hand_joints(ImplicitActuatorCfg, hand, usd_path):
     return actuators, usd_path
 
 
+def _finger_friction_args(hand) -> dict:
+    """Joint friction arguments of the finger actuator group: ``HandSpec.finger_friction`` (N·m, Coulomb) goes to both
+    the static and the dynamic joint friction, mirrored to the left hand like the gains. None stated (every hand file
+    today) = no friction argument at all, so the group is built exactly as before the field existed."""
+    friction = _mirror_keys(hand.finger_friction)
+    return {} if friction is None else {"friction": friction, "dynamic_friction": friction}
+
+
 def _finger_effort_cap(
     finger_armature, mimic_kp, mimic_kd, mimic_armature, ImplicitActuatorCfg, hand, usd_path, actuators, finger_joints
 ):
@@ -318,7 +327,10 @@ def _finger_effort_cap(
     **Above 1
     = beyond the hardware maximum, diagnostics only** (like the "too weak" check of an earlier hand port). Never used
     in canonical runs.
+
+    The switch finger_plant swaps in the identified damping, armature and joint friction first (default: no change).
     """
+    hand = finger_plant.identified(hand)
     _eff_scale = finger_effort_scale_from_env()
     _eff = _mirror_keys(finger_effort_applied(hand))
     if _eff_scale != 1.0:
@@ -345,6 +357,7 @@ def _finger_effort_cap(
     _peak = float(hand.finger_effort_peak_scale)
     _vel = _mirror_keys(finger_velocity_applied(hand))
     _vpeak = float(hand.finger_velocity_peak_scale)
+    _friction_args = _finger_friction_args(hand)
     print(
         f"[FINGER_GAINS] hand={hand.name} effort={_span(_eff)} N·m kp={_span(_kp)} "
         f"kd={_span(_kd)} peak×{_peak:g}"
@@ -359,7 +372,8 @@ def _finger_effort_cap(
             f" (effort ×{_eff_scale} {'diagnostic' if _eff_scale > 1.0 else 'conservative cap'})"
             if _eff_scale != 1.0
             else ""
-        ),
+        )
+        + (f" joint friction={_span(_friction_args['friction'])} N·m" if _friction_args else ""),
         flush=True,
     )
     actuators[finger_actuator_key(hand.name)] = ImplicitActuatorCfg(
@@ -370,6 +384,7 @@ def _finger_effort_cap(
         armature=(finger_armature if hand.finger_armature is None else hand.finger_armature),
         effort_limit_sim=_eff,
         velocity_limit_sim=_vel,
+        **_friction_args,
     )
     if hand.coupled_joint_names_right:
         coupled_joints = list(hand.coupled_joint_names_right) + [_to_left(n) for n in hand.coupled_joint_names_right]

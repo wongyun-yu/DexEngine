@@ -20,10 +20,6 @@ Order of work:
 import os
 import sys
 
-# Prevent PyTorch Inductor from forking 24-32 persistent compile_worker copies (~28-57 GiB host RSS) even when cli.py
-# is invoked directly outside dexengine.rl.launch.process; explicit caller env still wins.
-os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
-
 # Started as a script (`isaaclab.sh -p dexengine/rl/cli.py`), Python puts this file's folder first on sys.path. Its
 # sibling modules and packages (args, tasks, train, eval, ...) would then also load as top-level names and could
 # shadow other modules of the same name. The package is imported from the repository root (PYTHONPATH, set by the
@@ -32,6 +28,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.curdir) != _HERE]
 
 from dexengine.rl import preapp as _preapp  # stdlib only; records who imports numpy/torch before Kit
+from dexengine.rl.launch.process import (  # pre-Kit safe (no numpy/torch/warp/scipy)
+    RL_MEMORY_ENV_DEFAULTS as _RL_MEM_ENV,
+)
+
+# Prevent PyTorch Inductor from forking 24-32 persistent compile_worker copies (~28-57 GiB host RSS) even when cli.py
+# is invoked directly outside dexengine.rl.launch.process; explicit caller env still wins.
+os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", _RL_MEM_ENV["TORCHINDUCTOR_COMPILE_THREADS"])
 
 _preapp.watch()
 

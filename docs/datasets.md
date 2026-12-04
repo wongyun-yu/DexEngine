@@ -106,7 +106,7 @@ Download pages (accept each dataset's terms before downloading):
 - H2O: https://h2odataset.ethz.ch
 - HO-Cap: https://irvlutd.github.io/HOCap
 - HRDexDB: Hugging Face `HRDexDB/HRDexDB`
-- DexCanvas: Hugging Face `Dex-GEM/DexCanvas`
+- DexCanvas: Hugging Face `DEXROBOT/DexCanvas`
 
 **TACO.** The released TACO object tracks come from an earlier generation whose generator no longer exists; they are
 not a resample of the public `Object_Poses` (same-time difference p99 12.2 mm, max 41.9°). The release therefore
@@ -186,8 +186,8 @@ from the delivered task names (`dexengine.core.layout.clip_id_from_task`).
 4. **State its MANO left-model convention** in `mano_conventions.LEFT_FIX` if the reader poses MANO parameters.
 5. **Override the storage path** in `dexengine.core.layout.STORAGE`, but only if a hand-independent input layer has
    to live elsewhere.
-6. **Run the registry tests**: `python -m pytest tests/core/test_registries.py tests/data/test_registries.py`. They
-   check that every dataset has a reader, that the reader modules exist, and that each driver's contract holds.
+6. **Verify the registries**: check `python -m dexengine.core.paths --what datasets` and verify that the reader
+   module imports cleanly.
 7. **Run the pipeline.** Read the raw data, retarget (`reretarget <ds>`), then follow
    `dexengine/data/stages.py --status --datasets <ds>` through the base-layer steps, then cut the long-clip pieces
    and aerial tails with `ARM=<arm> CAMPAIGN_DIR=<log folder> python -m dexengine.data.stage1.split_apply <hand> --datasets <ds>`, then stage 2.

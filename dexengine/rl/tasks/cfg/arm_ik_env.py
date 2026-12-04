@@ -158,8 +158,17 @@ def _post_init_sim_settings(
     """
     _post_init_episode_settings(self)
 
+    from dexengine.rl.tasks.mdp.actions import arm_plant
+    from dexengine.rl.tasks.scene import finger_plant
     from dexengine.rl.tasks.scene.robot import make_combo_articulation_cfg
 
+    # Identified arm plant (switch arm_plant): its own damping on the ROBOT's links; the objects keep the constant.
+    rigid_linear_damping, rigid_angular_damping = arm_plant.robot_link_damping(
+        rigid_linear_damping, rigid_angular_damping, arm_spec
+    )
+    arm_plant.check_hand(arm_spec, hand_spec)  # its distal mass and gravity terms hold for one hand
+    # Identified finger drive (switch finger_plant): its values hold at the physics step they were fitted at.
+    finger_plant.check_physics_dt(self.sim.dt, hand_spec)
     _prev_robot = self.scene.robot
     self.scene.robot = make_combo_articulation_cfg(
         arm_spec,

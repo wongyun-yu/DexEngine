@@ -36,6 +36,23 @@ def _contact_positions(keypoints_file: str, sides: tuple[str, ...]) -> dict[str,
     return out
 
 
+BASE_SLIDE_SUFFIXES = ("_pos_x", "_pos_y", "_pos_z")
+BASE_SLIDE_RANGE = (-10.0, 10.0)
+
+
+def _unlimit_base_slides(spec: mujoco.MjSpec) -> None:
+    """Free floating-hand root translation slide joints from the ±1 m rig template cap.
+
+    The rig XML defines `*_pos_{x,y,z}` with `range="-1.0 1.0"` and `autolimits="true"`, which clamps world
+    trajectories exceeding 1 m from origin (GRAB up to 1.83 m, HOT3D up to 1.44 m). Root world translation is
+    unbounded; widening/unlimiting here keeps `hand_rig_sha` intact while preventing glass-wall clipping.
+    """
+    for joint in spec.joints:
+        if joint.type == mujoco.mjtJoint.mjJNT_SLIDE and joint.name.endswith(BASE_SLIDE_SUFFIXES):
+            joint.limited = mujoco.mjtLimited.mjLIMITED_FALSE
+            joint.range = list(BASE_SLIDE_RANGE)
+
+
 def _rebase_rig_files(spec: mujoco.MjSpec, rig_dir: str, assets_dir: str) -> None:
     """Rewrite rig mesh/texture files relative to the dataset assets folder (the scene's meshdir/texturedir)."""
     for items, subdir in ((spec.meshes, spec.meshdir), (spec.textures, spec.texturedir)):
@@ -134,6 +151,7 @@ def build_scene(
     contact_pos = _contact_positions(os.path.join(mano_dir, "trajectory_keypoints.npz"), sides)
 
     spec = mujoco.MjSpec.from_file(rig_file)
+    _unlimit_base_slides(spec)
     _rebase_rig_files(spec, rig_dir, assets_dir)
     rel_assets = os.path.relpath(assets_dir, out_dir) + "/"
     spec.meshdir = rel_assets

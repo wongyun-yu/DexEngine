@@ -4,6 +4,105 @@ Every version lists its changes in behaviour or output against the version befor
 written here in the same commit as the code that makes it. Changes that leave every output unchanged are listed last
 in their version.
 
+## v0.4 (from v0.2.1)
+
+`v0.4` brings DexEngine from `v0.2.1` to realistic robot/hand physics across all four hands, substantially higher
+Stage 1–2 kinematic yield and speed, stronger Stage 3 RL convergence under realistic plants and contact friction, and
+hardened multi-GPU cluster throughput — packaged as a pure pipeline (hand poses, object meshes, and object poses in;
+physics-verified LeRobot datasets out).
+
+### Realistic robot/hand physics & contact friction (all 4 hands)
+
+- **RB-Y1 arm impedance plant (`arm_plant=real_impedance`, `configs/rl/arm_plant_rby1.yaml`,
+  `dexengine/rl/tasks/mdp/actions/arm_plant.py`, `arm_plant_kernels.py`, `arm_command_path.py`, `docs/sysid.md`):**
+  - Models the RB-Y1 arm in impedance mode (`Kp = [80×6, 40]`, `d_scale = 1.0`, torque cap `30 N·m`, 30 Hz command
+    hold/latency with `12 rad/s²` acceleration cap, `link_damping = 0.0`, `distal_mass.mode = as_built`) using Rainbow
+    Robotics' official RB-Y1 Model A v1.2 output-shaft motor profiles (`armature`, Coulomb & viscous friction) from
+    `RainbowRobotics/rby1-sim-isaac` (`src/motor_profiles.py`, Apache-2.0).
+  - Runs as fused float32 NVIDIA Warp CUDA kernels by default (+2.2%–2.6% overhead vs ideal PD;
+    `DEXENGINE_ARM_PLANT_BACKEND=torch` restores the PyTorch path).
+  - Auto-enabled on training launches for all four supported hands (`wuji2`, `xhand_pro`, `dg5f_s`, `sharpa_wave`;
+    pass `--set arm_plant=ideal` to restore ideal PD).
+- **Open-loop active-set clamped kinematic IK (`dexengine/rl/tasks/mdp/actions/ik_kinematic_warp.py`,
+  `arm_ik_kinematics.py`, `residual_ik_state.py`):**
+  - Under `arm_plant=real_impedance`, runs a 6-iteration active-set joint-limit-clamped kinematic DLS Warp kernel
+    (with exact float64 PyTorch CPU fallback) seeded open-loop from `q_ref(t + lookahead)`, eliminating out-of-bounds
+    joint commands and wrist-singularity inversions under impedance lag.
+- **Four-hand realistic finger drives (`finger_plant=identified`,
+  `configs/rl/finger_plant_{wuji2,xhand_pro,dg5f_s,sharpa_wave}.yaml`, `dexengine/rl/tasks/scene/finger_plant.py`):**
+  - Applies `dt = 0.01 s`-stable damping (`Kd/Kp = 0.035 s`), rotor armature (`0.0005`), and per-joint Coulomb friction
+    across all four hands (auto-enabled on training launches; `--set finger_plant=nominal` restores legacy defaults).
+- **Opt-in arm-path retiming (`--retime-arm-path`, `dexengine/placement/retime/arm_path.py`, `scripts/stage2_ground.sh`):**
+  - Retimes Stage 2 arm trajectories against the 30 Hz command-path velocity and acceleration caps (`off` by default).
+- **Flat realistic contact friction (`configs/rl/recipe.yaml`, `dexengine/rl/launch/argv.py`,
+  `dexengine/rl/train/{env_build,overrides_scene,overrides_physics}.py`, `dexengine/rl/eval/cfg_overrides.py`):**
+  - Changed default contact friction from `2.0` (with initial `6.0 -> 2.0` decay) to flat `1.0` (`HAND_FRICTION=1.0`,
+    `OBJECT_FRICTION=1.0`, `FRICTION_DECAY=0`) across train, judge, render, and replay, keeping `train_narrow` object
+    friction DR (`0.75–1.25×`). Fixed bimanual `physics_dr_friction_left` and standalone eval DR parity. Pass
+    `--set HAND_FRICTION=2.0 --set OBJECT_FRICTION=2.0 --set FRICTION_DECAY=1` to restore `v0.2.1` friction.
+
+### Stage 1–2 Pre-RL kinematic yield & speed upgrades
+
+- **Stage 1 yield & speed (`dexengine/retarget/scene/compose.py`, `dexengine/retarget/ik/{model,posture,solve,__main__}.py`,
+  `dexengine/retarget/phases/robot.py`, `dexengine/data/mano_glitch_repair.py`, `dexengine/data/segment/gap_trim.py`,
+  `configs/datasets/artic_ranges.json`):**
+  - Unbounded floating-hand root translation slide joints (`*_pos_{x,y,z}`), removing the ±1 m rig clamp (`611` clips
+    recovered across GRAB/HOT3D) while keeping `hand_rig_sha` intact.
+  - Added wrist-local single-finger excursion spike repair (`mano_glitch_repair.py`), pure-GT gap trim/split and
+    non-contact idle lead/trail trim (`gap_trim.py`), and 7 OakInk2 articulated object specs (`artic_ranges.json`).
+  - Accelerated Stage 1 IK (`18.3×` HOT3D IK speedup) via mesh-stripped fast models, vectorized `PosturePrior.forces`,
+    direct frame-0 palm-slide initialization, smart multistart/early-stop settle, and an opt-in batch pool.
+- **Frame-0 & `contact_derive` fixes (`dexengine/retarget/f0/repair_obj_solve.py`,
+  `dexengine/placement/bake/combo_util.py`, `dexengine/data/contact/derive_tree.py`):**
+  - Clipped carried `prev` finger state to the frame finger box, propagated `F0_OBJ_WINDOW.json['sep']` before G2
+    rigidity, and fingerprinted sidecars against pre-`f0_sep` base `qpos`.
+- **Stage 2 placement yield, speed & 4-hand `uni_layout` (`dexengine/placement/repair/wrist_desk*.py`,
+  `dexengine/placement/judge/*.py`, `dexengine/placement/reach_map/batch_ik.py`, `dexengine/placement/gate/f0_pen.py`,
+  `dexengine/placement/collision/core.py`, `dexengine/placement/{fold_rules,search_policy,uni_layout}.py`,
+  `dexengine/core/rules/cards_tail.py`, `scripts/stage2/_ground_lib.sh`):**
+  - Accelerated Step 2e (`203.7×` faster via BLAS sphere-pruned `WDM.Arm.need_depth`), dual-seed `solve_fingers_batch`,
+    z-only `comply_noncontact`, and `WRIST_TILT_MAX_DEG=30.0°`.
+  - Added batched nullspace IK rescue, 360° yaw fallback, fast `pen_cross_guard` rejection, progressive flush
+    (`32/128/512`), batched `gate_multi_g`, wider RB-Y1 static-torso `dz` layers (`-7.5..+2.5` cells), and one-hand
+    `uni_layout` templates for all four hands (`xhand_pro`, `sharpa_wave`, `dg5f_s`, `wuji2`).
+  - Full-corpus 9/9 dataset verification (zero physical threshold loosening): **+10.7%** Stage 1 clips
+    (`12,951 -> 14,337`), **+30.6%** Stage 2 ADOPTED (`6,682 -> 8,726`, zero regressions across all 9 datasets), and
+    **1.85×** faster Stage 2 Judge GPU-h (`2.05×` per clip).
+
+### Stage 3 RL policy recovery, throughput & cluster hardening
+
+- **Arm-plant observation (`arm_plant_obs=1`, `dexengine/rl/tasks/switches.py`, `dexengine/rl/launch/sysid_default.py`,
+  `dexengine/rl/tasks/cfg/task.py`, `dexengine/rl/tasks/mdp/actions/residual_ik_{term,state}.py`,
+  `dexengine/rl/agents/obs_layout.py`):**
+  - Appends a 35-dim per-arm observation token `[q - q_ref, qd, q_path - q, qd_path, q_cmd - q]` exposing joint lag,
+    command-path state, and in-flight target error. Auto-enabled on train/smoke launches whenever
+    `arm_plant=real_impedance` (`--set arm_plant_obs=0` opts out; `before=False` preserves backward compatibility when
+    judging older checkpoints via `--switches-from`).
+- **Cosine LR schedule (`dexengine/rl/train/lr_schedule.py`, `agent_build.py`, `trainer_build.py`):**
+  - Added picklable `CosineAfterHold` (`LambdaLR`), holding `learning_rate` flat for 50% of optimizer epochs
+    (`DEXENGINE_LR_COSINE_HOLD_FRAC=0.5`), then decaying via cosine to 30% (`DEXENGINE_LR_MIN_RATIO=0.3`, e.g.
+    `5.0e-4 -> 1.5e-4`). Preserves the exact LR curve across `--resume_iteration` restarts, writes
+    `<exp_dir>/lr_schedule.json`, and adds validated `DEXENGINE_LEARNING_EPOCHS` / `DEXENGINE_LEARNING_RATE` overrides.
+    Pass `--set DEXENGINE_LR_COSINE_HOLD_FRAC=0` to restore static LR.
+- **Cluster throughput, memory & launch hardening (`dexengine/cluster/runner.py`, `dexengine/rl/launch/{gpu_recipe,cpu_affinity,mps,process,request,plan}.py`, `scripts/stage3_rl.py`):**
+  - Added node-local `DEXENGINE_SLOT_SCRATCH` off NFS/PVC, RL VRAM-tier recipe helper (`gpu_recipe`), GPU-local NUMA
+    CPU affinity & per-GPU RL worker thread caps (`cpu_affinity.py`), MPS startup retry with `control.log` diagnostics,
+    clean `SIGTERM` MPS teardown, `DEXENGINE_MPS_PINNED_GPU` for multi-bundle non-0 GPUs, and strict `--set` key
+    validation (unknown keys exit with code 2).
+  - Updated `USD_MD5_PINS` in `dexengine/robots/usd/derived_usd.py` for `rby1_sharpa_wave` spacer USD parity.
+
+### Stage 4, documentation & pure-pipeline packaging
+
+- **Single-clip per-env collision groups (`dexengine/rl/tasks/scene/collision_groups.py`,
+  `dexengine/rl/env_setup/{supports,extra_slots,objects,dyn_pairs}.py`):**
+  - Added `collision_groups.require_env_groups(cfg)` so Isaac Lab creates `/World/collisions/group<i>` on single-clip
+    unimanual scenes (`replicate_physics=False`) with support discs, extra slots, or static bodies.
+- **Documentation & pure-pipeline packaging:**
+  - Added single-page Stage 1–4 acceleration overview ([`docs/acceleration.md`](docs/acceleration.md)) and four-hand
+    realistic plant guide ([`docs/sysid.md`](docs/sysid.md)).
+  - Packaged as a clean pure-pipeline release (hand poses, object meshes, and object poses in; physics-verified LeRobot
+    datasets out; internal experiment runners and test fixtures removed).
+
 ## v0.2.1 (from v0.1)
 
 v0.2.1 is an acceleration release: all four stages run faster and in less memory, and defects found on the way are

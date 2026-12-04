@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dexengine"
-version = "0.2.1"
+version = "0.4.0"
 requires-python = ">=3.11"
 description = "DexEngine: scaling human hand-object demonstrations into physically executable whole-robot data."
 readme = "README.md"
@@ -69,7 +69,6 @@ isaac = [
     "coacd==1.0.7",
     "pytorch-kinematics==0.10.0",
 ]
-test = ["pytest"]
 
 [tool.setuptools.packages.find]
 include = ["dexengine*"]
@@ -86,8 +85,6 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
-# Bare names are the vulture whitelist format: each line marks one name as used.
-"tools_vulture_whitelist.py" = ["B018"]
 # Byte-pinned: its sha256 is part of the stage-2e input fingerprint (placement/repair/wrist_desk_fresh.input_fp), so a
 # refactor of build_prior_conf would change the fingerprint of every stage-2e output.
 "dexengine/retarget/ik/prior.py" = ["C901"]
@@ -98,13 +95,10 @@ ignore = [
 max-complexity = 15
 
 [tool.ruff.lint.isort]
-known-first-party = ["dexengine", "experiments"]
+known-first-party = ["dexengine"]
 section-order = ["future", "standard-library", "third-party", "omniverse", "isaaclab", "first-party", "local-folder"]
 
 [tool.ruff.lint.isort.sections]
 omniverse = ["isaacsim", "omni", "pxr", "carb", "usdrt"]
 isaaclab = ["isaaclab", "isaaclab_rl", "isaaclab_assets", "isaaclab_tasks"]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["."]

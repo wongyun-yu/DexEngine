@@ -120,7 +120,7 @@ def _render_sessions(prev, eps_plan, stamp, rfp, gone, clip, done, out, plan, ke
             RENDER_ONLY="replay",
             DEXENGINE_EXTRA_SLOTS=extra_slots_of(cell),
         )
-        C.dryrun(a.tree, tok, alias, out / "dryrun.out")
+        C.dryrun(a.tree, tok, alias, out / "dryrun.out", cell["folder"])
         dump = C.ref_dir(a.tree, main_r) / f"{alias}_{clip}_replay_render.log"
         if not dump.is_file():
             raise InputMissingError(f"{MARK} {clip}: no original replay dump {dump}")

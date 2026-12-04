@@ -4,11 +4,17 @@ import os
 
 import skrl
 import torch
-from skrl.agents.torch.ppo import PPO, PPO_DEFAULT_CONFIG
+from skrl.agents.torch.ppo import PPO_DEFAULT_CONFIG
 from skrl.memories.torch import RandomMemory
 from skrl.resources.preprocessors.torch import RunningStandardScaler
 
 from dexengine.rl.agents.models import _build_policy_models
+from dexengine.rl.train.lr_schedule import (
+    CosineAfterHold,
+    build_lr_schedule_record,
+    resolve_lr_schedule,
+    write_lr_schedule_record,
+)
 
 
 def build_agent(*, _dist, exp_dir, exp_name, raw_env, rollouts, wrapped, args_cli, load_agent_yaml):
@@ -90,8 +96,26 @@ def _enable_fused_adam(agent, device, ppo_cfg) -> None:
     opt = torch.optim.Adam(params, lr=ppo_cfg["learning_rate"], fused=True)
     agent.optimizer = opt
     agent.checkpoint_modules["optimizer"] = opt
-    if getattr(agent, "scheduler", None) is not None:
-        agent.scheduler.optimizer = opt
+    sync_lr_scheduler_after_load(agent)
+
+
+def sync_lr_scheduler_after_load(agent) -> None:
+    """Bind ``agent.scheduler`` to the live ``agent.optimizer`` and restore scheduled LR/initial_lr after swap or load.
+
+    Both ``_enable_fused_adam`` (fresh Adam replacement) and ``agent.load()`` (``Optimizer.load_state_dict`` restoring
+    the checkpoint's saved ``param_groups``) can leave ``param_groups[i]["lr"]`` out of sync with a resumed
+    ``LambdaLR`` clock. Re-syncing from ``scheduler.base_lrs`` and ``scheduler.get_last_lr()`` guarantees the very
+    first resumed epoch uses the exact scheduled LR for ``resume_iteration * learning_epochs``.
+    """
+    sched = getattr(agent, "scheduler", None)
+    opt = getattr(agent, "optimizer", None)
+    if sched is None or opt is None:
+        return
+    sched.optimizer = opt
+    if isinstance(sched, torch.optim.lr_scheduler.LambdaLR):
+        for group, base_lr, cur_lr in zip(opt.param_groups, sched.base_lrs, sched.get_last_lr(), strict=True):
+            group["initial_lr"] = base_lr
+            group["lr"] = cur_lr
 
 
 def ensure_fused_adam_after_load(agent) -> None:
@@ -210,6 +234,54 @@ def _build_ppo_cfg(exp_dir, exp_name, rollouts, wrapped, args_cli, _per_side_adv
     return ppo_cfg
 
 
+def _apply_lr_schedule(ppo_cfg: dict, agent_params: dict, args_cli, exp_dir: str) -> None:
+    """Configure LR scheduler: v0.4 defaults to CosineAfterHold (hold 0.5, min_ratio 0.3) when YAML leaves it unset."""
+    resume_iter = max(int(getattr(args_cli, "resume_iteration", 0) or 0), 0)
+    max_iters = int(args_cli.max_iterations)
+    epochs = int(ppo_cfg["learning_epochs"])
+    mode, sched, hold_f, min_r = resolve_lr_schedule(
+        agent_params,
+        max_iterations=max_iters,
+        learning_epochs=epochs,
+        resume_iteration=resume_iter,
+    )
+    record = build_lr_schedule_record(
+        mode=mode,
+        sched=sched,
+        hold_frac=hold_f,
+        min_ratio=min_r,
+        learning_rate=float(ppo_cfg["learning_rate"]),
+        learning_epochs=epochs,
+        max_iterations=max_iters,
+        resume_iteration=resume_iter,
+    )
+    _is_rank0 = not skrl.config.torch.is_distributed or int(skrl.config.torch.rank) == 0
+    if _is_rank0 and os.environ.get("DEXENGINE_FROZEN_REPLAY", "0") != "1":
+        rec_path = write_lr_schedule_record(exp_dir, record)
+        print(f"[train] LR_SCHEDULE_RECORD: {rec_path} (mode={mode})")
+    if mode == "static":
+        print("[train] COSINE LR disabled — static LR")
+        return
+    if mode == "kl_adaptive":
+        ppo_cfg["learning_rate_scheduler"] = skrl.resources.schedulers.torch.KLAdaptiveLR
+        ppo_cfg["learning_rate_scheduler_kwargs"] = agent_params.get(
+            "learning_rate_scheduler_kwargs", {"kl_threshold": 0.008}
+        )
+        return
+    assert isinstance(sched, CosineAfterHold)
+    ppo_cfg["learning_rate_scheduler"] = torch.optim.lr_scheduler.LambdaLR
+    ppo_cfg["learning_rate_scheduler_kwargs"] = {"lr_lambda": sched}
+    print(
+        f"[train] COSINE LR AFTER HOLD: hold_frac={hold_f} ({sched.hold_steps}/{sched.total_steps} ep-steps), "
+        f"min_ratio={min_r} (lr {ppo_cfg['learning_rate']:.2e} -> {ppo_cfg['learning_rate'] * min_r:.2e})"
+    )
+    if sched.step_offset > 0:
+        print(
+            f"[train] COSINE LR resume offset={sched.step_offset} "
+            f"(resume_iteration={resume_iter} x epochs={epochs}, start_lr={record['start_lr']:.2e})"
+        )
+
+
 def _ppo_config_from_yaml(
     exp_dir, exp_name, rollouts, wrapped, args_cli, _per_side_adv, agent_cfg, agent_params, device
 ):
@@ -217,6 +289,12 @@ def _ppo_config_from_yaml(
     ppo_cfg = PPO_DEFAULT_CONFIG.copy()
     ppo_cfg["rollouts"] = rollouts
     ppo_cfg["learning_epochs"] = agent_params.get("learning_epochs", 5)
+    if _ep_env := os.environ.get("DEXENGINE_LEARNING_EPOCHS", "").strip():
+        _ep_val = int(_ep_env)
+        if _ep_val < 1:
+            raise ValueError(f"DEXENGINE_LEARNING_EPOCHS must be >= 1 (got {_ep_val!r})")
+        ppo_cfg["learning_epochs"] = _ep_val
+        print(f"[train] DEXENGINE_LEARNING_EPOCHS override = {_ep_val}")
     ppo_cfg["mini_batches"] = agent_params.get("mini_batches", 4)
     if getattr(args_cli, "mini_batches", None) is not None:
         ppo_cfg["mini_batches"] = int(args_cli.mini_batches)
@@ -236,7 +314,7 @@ def _ppo_config_from_yaml(
     ppo_cfg["random_timesteps"] = agent_params.get("random_timesteps", 0)
     ppo_cfg["learning_starts"] = agent_params.get("learning_starts", 0)
 
-    # CLI overrides (parallel-experiment support)
+    # CLI / env overrides (parallel-experiment support)
     if args_cli.value_loss_scale is not None:
         ppo_cfg["value_loss_scale"] = args_cli.value_loss_scale
         print(f"[train] value_loss_scale override = {args_cli.value_loss_scale}")
@@ -246,6 +324,12 @@ def _ppo_config_from_yaml(
     if args_cli.learning_rate is not None:
         ppo_cfg["learning_rate"] = args_cli.learning_rate
         print(f"[train] learning_rate override = {args_cli.learning_rate}")
+    elif _lr_env := os.environ.get("DEXENGINE_LEARNING_RATE", "").strip():
+        _lr_val = float(_lr_env)
+        if _lr_val <= 0.0:
+            raise ValueError(f"DEXENGINE_LEARNING_RATE must be > 0 (got {_lr_val!r})")
+        ppo_cfg["learning_rate"] = _lr_val
+        print(f"[train] DEXENGINE_LEARNING_RATE override = {_lr_val}")
     if args_cli.kl_threshold is not None:
         ppo_cfg["kl_threshold"] = args_cli.kl_threshold
         print(f"[train] kl_threshold override = {args_cli.kl_threshold}")
@@ -256,19 +340,9 @@ def _ppo_config_from_yaml(
         ppo_cfg["grad_norm_clip"] = args_cli.grad_norm_clip
         print(f"[train] grad_norm_clip override = {args_cli.grad_norm_clip}")
 
-    # Learning rate scheduler: DISABLED for residual training.
-    # ManipTrans uses a short warmup then static LR; we keep it fully static.
-    # KLAdaptiveLR was dropping LR too aggressively when the residual policy
-    # took large early updates, starving the residual of training signal.
-    # (Set learning_rate_scheduler in the yaml to re-enable if desired.)
-    lr_scheduler = agent_params.get("learning_rate_scheduler", None)
-    if lr_scheduler == "KLAdaptiveLR":
-        ppo_cfg["learning_rate_scheduler"] = skrl.resources.schedulers.torch.KLAdaptiveLR
-        ppo_cfg["learning_rate_scheduler_kwargs"] = agent_params.get(
-            "learning_rate_scheduler_kwargs", {"kl_threshold": 0.008}
-        )
+    _apply_lr_schedule(ppo_cfg, agent_params, args_cli, exp_dir)
 
-    # State preprocessor (RunningStandardScaler on 443-dim obs)
+    # State preprocessor (RunningStandardScaler on policy obs)
     ppo_cfg["state_preprocessor"] = RunningStandardScaler
     ppo_cfg["state_preprocessor_kwargs"] = {"size": wrapped.observation_space, "device": device}
     ppo_cfg["value_preprocessor"] = RunningStandardScaler

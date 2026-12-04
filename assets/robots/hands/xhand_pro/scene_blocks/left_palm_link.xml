@@ -1,0 +1,347 @@
+<!-- uni_layout template side=left root=left_hand_link hand_asset_sha256_xml3=b85025c6d68c7e83019e3dcc7f44053cfcc9a4407579b05a110b1163bae2a34c source=data/arctic/base/xhand_pro/bimanual/s01-box_grab_01__0_seg01/scene.xml -->
+<uni_block>
+<meshes>
+    <mesh name="left_hand_link" file="robots/xhand_pro/assets/left/left_hand_link.STL"/>
+    <mesh name="left_hand_ee_link" file="robots/xhand_pro/assets/left/left_hand_ee_link.STL"/>
+    <mesh name="left_hand_light_link" file="robots/xhand_pro/assets/left/left_hand_light_link.STL"/>
+    <mesh name="left_hand_dorsum_link" file="robots/xhand_pro/assets/left/left_hand_dorsum_link.STL"/>
+    <mesh name="left_hand_palm_link" file="robots/xhand_pro/assets/left/left_hand_palm_link.STL"/>
+    <mesh name="left_hand_thumb_mcp0_link" file="robots/xhand_pro/assets/left/left_hand_thumb_mcp0_link.STL"/>
+    <mesh name="left_hand_thumb_mcp1_link" file="robots/xhand_pro/assets/left/left_hand_thumb_mcp1_link.STL"/>
+    <mesh name="left_hand_thumb_mcp1_back_link" file="robots/xhand_pro/assets/left/left_hand_thumb_mcp1_back_link.STL"/>
+    <mesh name="left_hand_thumb_pip_link" file="robots/xhand_pro/assets/left/left_hand_thumb_pip_link.STL"/>
+    <mesh name="left_hand_thumb_pip_back_link" file="robots/xhand_pro/assets/left/left_hand_thumb_pip_back_link.STL"/>
+    <mesh name="left_hand_thumb_dip_link" file="robots/xhand_pro/assets/left/left_hand_thumb_dip_link.STL"/>
+    <mesh name="left_hand_thumb_top_cos_link" file="robots/xhand_pro/assets/left/left_hand_thumb_top_cos_link.STL"/>
+    <mesh name="left_hand_thumb_top_link" file="robots/xhand_pro/assets/left/left_hand_thumb_top_link.STL"/>
+    <mesh name="left_hand_thumb_dip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_thumb_dip_sensor_link.STL"/>
+    <mesh name="left_hand_thumb_pip_cos_link" file="robots/xhand_pro/assets/left/left_hand_thumb_pip_cos_link.STL"/>
+    <mesh name="left_hand_thumb_pip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_thumb_pip_sensor_link.STL"/>
+    <mesh name="left_hand_thumb_mcp1_cos_link" file="robots/xhand_pro/assets/left/left_hand_thumb_mcp1_cos_link.STL"/>
+    <mesh name="left_hand_thumb_mcp1_sensor_link" file="robots/xhand_pro/assets/left/left_hand_thumb_mcp1_sensor_link.STL"/>
+    <mesh name="left_hand_index_mcp0_link" file="robots/xhand_pro/assets/left/left_hand_index_mcp0_link.STL"/>
+    <mesh name="left_hand_index_mcp1_link" file="robots/xhand_pro/assets/left/left_hand_index_mcp1_link.STL"/>
+    <mesh name="left_hand_index_mcp1_back_link" file="robots/xhand_pro/assets/left/left_hand_index_mcp1_back_link.STL"/>
+    <mesh name="left_hand_index_pip_link" file="robots/xhand_pro/assets/left/left_hand_index_pip_link.STL"/>
+    <mesh name="left_hand_index_pip_back_link" file="robots/xhand_pro/assets/left/left_hand_index_pip_back_link.STL"/>
+    <mesh name="left_hand_index_dip_link" file="robots/xhand_pro/assets/left/left_hand_index_dip_link.STL"/>
+    <mesh name="left_hand_index_top_cos_link" file="robots/xhand_pro/assets/left/left_hand_index_top_cos_link.STL"/>
+    <mesh name="left_hand_index_top_link" file="robots/xhand_pro/assets/left/left_hand_index_top_link.STL"/>
+    <mesh name="left_hand_index_dip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_index_dip_sensor_link.STL"/>
+    <mesh name="left_hand_index_pip_cos_link" file="robots/xhand_pro/assets/left/left_hand_index_pip_cos_link.STL"/>
+    <mesh name="left_hand_index_pip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_index_pip_sensor_link.STL"/>
+    <mesh name="left_hand_index_mcp1_cos_link" file="robots/xhand_pro/assets/left/left_hand_index_mcp1_cos_link.STL"/>
+    <mesh name="left_hand_index_mcp1_sensor_link" file="robots/xhand_pro/assets/left/left_hand_index_mcp1_sensor_link.STL"/>
+    <mesh name="left_hand_mid_mcp0_link" file="robots/xhand_pro/assets/left/left_hand_mid_mcp0_link.STL"/>
+    <mesh name="left_hand_mid_mcp1_link" file="robots/xhand_pro/assets/left/left_hand_mid_mcp1_link.STL"/>
+    <mesh name="left_hand_mid_mcp1_back_link" file="robots/xhand_pro/assets/left/left_hand_mid_mcp1_back_link.STL"/>
+    <mesh name="left_hand_mid_pip_link" file="robots/xhand_pro/assets/left/left_hand_mid_pip_link.STL"/>
+    <mesh name="left_hand_mid_pip_back_link" file="robots/xhand_pro/assets/left/left_hand_mid_pip_back_link.STL"/>
+    <mesh name="left_hand_mid_dip_link" file="robots/xhand_pro/assets/left/left_hand_mid_dip_link.STL"/>
+    <mesh name="left_hand_mid_top_cos_link" file="robots/xhand_pro/assets/left/left_hand_mid_top_cos_link.STL"/>
+    <mesh name="left_hand_mid_top_link" file="robots/xhand_pro/assets/left/left_hand_mid_top_link.STL"/>
+    <mesh name="left_hand_mid_dip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_mid_dip_sensor_link.STL"/>
+    <mesh name="left_hand_mid_pip_cos_link" file="robots/xhand_pro/assets/left/left_hand_mid_pip_cos_link.STL"/>
+    <mesh name="left_hand_mid_pip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_mid_pip_sensor_link.STL"/>
+    <mesh name="left_hand_mid_mcp1_cos_link" file="robots/xhand_pro/assets/left/left_hand_mid_mcp1_cos_link.STL"/>
+    <mesh name="left_hand_mid_mcp1_sensor_link" file="robots/xhand_pro/assets/left/left_hand_mid_mcp1_sensor_link.STL"/>
+    <mesh name="left_hand_ring_mcp0_link" file="robots/xhand_pro/assets/left/left_hand_ring_mcp0_link.STL"/>
+    <mesh name="left_hand_ring_mcp1_link" file="robots/xhand_pro/assets/left/left_hand_ring_mcp1_link.STL"/>
+    <mesh name="left_hand_ring_mcp1_back_link" file="robots/xhand_pro/assets/left/left_hand_ring_mcp1_back_link.STL"/>
+    <mesh name="left_hand_ring_pip_link" file="robots/xhand_pro/assets/left/left_hand_ring_pip_link.STL"/>
+    <mesh name="left_hand_ring_pip_back_link" file="robots/xhand_pro/assets/left/left_hand_ring_pip_back_link.STL"/>
+    <mesh name="left_hand_ring_dip_link" file="robots/xhand_pro/assets/left/left_hand_ring_dip_link.STL"/>
+    <mesh name="left_hand_ring_top_cos_link" file="robots/xhand_pro/assets/left/left_hand_ring_top_cos_link.STL"/>
+    <mesh name="left_hand_ring_top_link" file="robots/xhand_pro/assets/left/left_hand_ring_top_link.STL"/>
+    <mesh name="left_hand_ring_dip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_ring_dip_sensor_link.STL"/>
+    <mesh name="left_hand_ring_pip_cos_link" file="robots/xhand_pro/assets/left/left_hand_ring_pip_cos_link.STL"/>
+    <mesh name="left_hand_ring_pip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_ring_pip_sensor_link.STL"/>
+    <mesh name="left_hand_ring_mcp1_cos_link" file="robots/xhand_pro/assets/left/left_hand_ring_mcp1_cos_link.STL"/>
+    <mesh name="left_hand_ring_mcp1_sensor_link" file="robots/xhand_pro/assets/left/left_hand_ring_mcp1_sensor_link.STL"/>
+    <mesh name="left_hand_ltspalm_link" file="robots/xhand_pro/assets/left/left_hand_ltspalm_link.STL"/>
+    <mesh name="left_hand_ltsdorsum_link" file="robots/xhand_pro/assets/left/left_hand_ltsdorsum_link.STL"/>
+    <mesh name="left_hand_pinky_mcp0_link" file="robots/xhand_pro/assets/left/left_hand_pinky_mcp0_link.STL"/>
+    <mesh name="left_hand_pinky_mcp1_link" file="robots/xhand_pro/assets/left/left_hand_pinky_mcp1_link.STL"/>
+    <mesh name="left_hand_pinky_mcp1_back_link" file="robots/xhand_pro/assets/left/left_hand_pinky_mcp1_back_link.STL"/>
+    <mesh name="left_hand_pinky_pip_link" file="robots/xhand_pro/assets/left/left_hand_pinky_pip_link.STL"/>
+    <mesh name="left_hand_pinky_pip_back_link" file="robots/xhand_pro/assets/left/left_hand_pinky_pip_back_link.STL"/>
+    <mesh name="left_hand_pinky_dip_link" file="robots/xhand_pro/assets/left/left_hand_pinky_dip_link.STL"/>
+    <mesh name="left_hand_pinky_top_cos_link" file="robots/xhand_pro/assets/left/left_hand_pinky_top_cos_link.STL"/>
+    <mesh name="left_hand_pinky_top_link" file="robots/xhand_pro/assets/left/left_hand_pinky_top_link.STL"/>
+    <mesh name="left_hand_pinky_dip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_pinky_dip_sensor_link.STL"/>
+    <mesh name="left_hand_pinky_pip_cos_link" file="robots/xhand_pro/assets/left/left_hand_pinky_pip_cos_link.STL"/>
+    <mesh name="left_hand_pinky_pip_sensor_link" file="robots/xhand_pro/assets/left/left_hand_pinky_pip_sensor_link.STL"/>
+    <mesh name="left_hand_pinky_mcp1_cos_link" file="robots/xhand_pro/assets/left/left_hand_pinky_mcp1_cos_link.STL"/>
+    <mesh name="left_hand_pinky_mcp1_sensor_link" file="robots/xhand_pro/assets/left/left_hand_pinky_mcp1_sensor_link.STL"/>
+    <mesh name="left_hand_ltspalm_cos_link" file="robots/xhand_pro/assets/left/left_hand_ltspalm_cos_link.STL"/>
+    <mesh name="left_hand_plam_cos_0_link" file="robots/xhand_pro/assets/left/left_hand_plam_cos_0_link.STL"/>
+    <mesh name="left_hand_plam_cos_1_link" file="robots/xhand_pro/assets/left/left_hand_plam_cos_1_link.STL"/>
+</meshes>
+<body_block>
+    <body name="left_hand_link" quat="0 0 -0.707107 0.707107" gravcomp="1">
+      <joint name="left_pos_x" pos="0 0 0" axis="-1 0 0" type="slide" range="-1 1"/>
+      <joint name="left_pos_y" pos="0 0 0" axis="0 0 -1" type="slide" range="-1 1"/>
+      <joint name="left_pos_z" pos="0 0 0" axis="0 -1 0" type="slide" range="-1 1"/>
+      <joint name="left_rot_x" pos="0 0 0" axis="-1 0 0" range="-6.28 6.28"/>
+      <joint name="left_rot_y" pos="0 0 0" axis="0 0 -1" range="-6.28 6.28"/>
+      <joint name="left_rot_z" pos="0 0 0" axis="0 -1 0" range="-6.28 6.28"/>
+      <geom type="mesh" group="1" density="0" rgba="0.502 0.502 0.502 1" mesh="left_hand_link"/>
+      <geom type="mesh" rgba="0.502 0.502 0.502 1" mesh="left_hand_link"/>
+      <geom pos="0 0 0.055" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ee_link"/>
+      <geom pos="0 0 0.055" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ee_link"/>
+      <geom pos="0 0 0.055" quat="1 0 0 0" type="mesh" group="1" density="0" rgba="0.553 0.671 1 1" mesh="left_hand_light_link"/>
+      <geom pos="0 0 0.055" quat="1 0 0 0" type="mesh" rgba="0.553 0.671 1 1" mesh="left_hand_light_link"/>
+      <geom pos="0 0 0.055" quat="1 0 0 0" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_dorsum_link"/>
+      <geom pos="0 0 0.055" quat="1 0 0 0" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_dorsum_link"/>
+      <geom pos="0 0 0.055" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_palm_link"/>
+      <geom pos="0 0 0.055" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_palm_link"/>
+      <geom pos="0.0228 -0.012 0.0825" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_plam_cos_0_link"/>
+      <geom pos="0.0228 -0.012 0.0825" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_plam_cos_0_link"/>
+      <geom pos="0.0284 0 0.038" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_plam_cos_1_link"/>
+      <geom pos="0.0284 0 0.038" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_plam_cos_1_link"/>
+      <geom name="collision_hand_left_palm_0" size="0.02 0.03 0.05" pos="0.0088 -0.0085 0.0086" type="box" group="3" density="0" rgba="0 1 0 1"/>
+      <site name="left_palm" pos="0.0088 -0.0085 0.0086" size="0.02 0.03 0.04" type="box"/>
+      <camera name="left_track" pos="0 0.4 -0.2" quat="0.525731 0.850651 0 0"/>
+      <body name="left_hand_thumb_mcp0_link" pos="0.020417 -0.028872 0.035928" quat="0.945558 -0.298135 0.0392489 0.124482">
+        <inertial pos="0 -0.0116299 0.00080018" quat="0.592554 0.465163 -0.36116 0.549605" mass="0.00581743" diaginertia="4.4343e-07 4.20372e-07 3.06198e-07"/>
+        <joint name="left_hand_thumb_mcp0_joint" pos="0 0 0" axis="0 0 1" range="0 1.309" actuatorfrcrange="-0.295 0.295"/>
+        <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp0_link"/>
+        <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp0_link"/>
+        <body name="left_hand_thumb_mcp1_link" pos="0 -0.0233 0.0055">
+          <inertial pos="0.000655578 -0.0159242 -0.00451705" quat="0.742396 0.632245 -0.190828 0.112689" mass="0.0832173" diaginertia="2.16679e-05 1.96712e-05 8.00721e-06"/>
+          <joint name="left_hand_thumb_mcp1_joint" pos="0 0 0" axis="-1 0 0" range="0 1.571" actuatorfrcrange="-0.884 0.884"/>
+          <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp1_link"/>
+          <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp1_link"/>
+          <geom pos="0 -0.0345 0" quat="1 0 0 0" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_thumb_mcp1_back_link"/>
+          <geom pos="0 -0.0345 0" quat="1 0 0 0" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_thumb_mcp1_back_link"/>
+          <geom pos="0 -0.017 0.0115" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp1_cos_link"/>
+          <geom pos="0 -0.017 0.0115" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp1_cos_link"/>
+          <geom pos="0 -0.017 0.0115" quat="1 0 0 0" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp1_sensor_link"/>
+          <geom pos="0 -0.017 0.0115" quat="1 0 0 0" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_mcp1_sensor_link"/>
+          <body name="left_hand_thumb_pip_link" pos="0 -0.0345 0">
+            <inertial pos="0.00106381 -0.0208704 -0.00338448" quat="0.658521 0.484786 -0.491397 0.299769" mass="0.0448973" diaginertia="9.65956e-06 8.7778e-06 3.1964e-06"/>
+            <joint name="left_hand_thumb_pip_joint" pos="0 0 0" axis="-1 0 0" range="0 1.571" actuatorfrcrange="-0.302 0.302"/>
+            <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_pip_link"/>
+            <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_pip_link"/>
+            <geom pos="0 -0.0374169 -0.0045" quat="1 0 0 0" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_thumb_pip_back_link"/>
+            <geom pos="0 -0.0374169 -0.0045" quat="1 0 0 0" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_thumb_pip_back_link"/>
+            <geom pos="0 -0.0189169 0.0069" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_pip_cos_link"/>
+            <geom pos="0 -0.0189169 0.0069" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_pip_cos_link"/>
+            <geom pos="0 -0.018917 0.0069" quat="1 0 0 0" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_pip_sensor_link"/>
+            <geom pos="0 -0.018917 0.0069" quat="1 0 0 0" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_pip_sensor_link"/>
+            <body name="left_hand_thumb_dip_link" pos="0 -0.037417 -0.0045">
+              <inertial pos="-1.89371e-06 -0.0181162 0.00122143" quat="0.712567 0.70152 -0.00665995 -0.00860426" mass="0.00950702" diaginertia="8.32732e-07 7.71113e-07 3.71189e-07"/>
+              <joint name="left_hand_thumb_dip_joint" pos="0 0 0" axis="-1 0 0" range="0 1.571" actuatorfrcrange="-0.295 0.295"/>
+              <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_dip_link"/>
+              <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_dip_link"/>
+              <geom pos="0 -0.018173 0.0079111" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_top_cos_link"/>
+              <geom pos="0 -0.018173 0.0079111" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_top_cos_link"/>
+              <geom pos="0 -0.0312513 0" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_top_link"/>
+              <geom pos="0 -0.0312513 0" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_top_link"/>
+              <geom pos="0 -0.018173 0.0079111" quat="1 0 0 0" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_dip_sensor_link"/>
+              <geom pos="0 -0.018173 0.0079111" quat="1 0 0 0" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_thumb_dip_sensor_link"/>
+              <geom name="collision_hand_left_thumb_0" size="0.008 0.0156257" pos="0 -0.0156257 0" quat="0.707107 -0.707107 0 0" type="capsule" group="3" density="0" rgba="0 1 0 1"/>
+              <site name="left_thumb_tip" pos="0 -0.0312513 0"/>
+              <site name="track_hand_left_thumb_tip" pos="0 -0.0312513 0"/>
+              <site name="trace_hand_left_thumb_tip" pos="0 -0.0312513 0"/>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="left_hand_index_mcp0_link" pos="0.0045 -0.032961 0.096293">
+        <inertial pos="0.00080018 0 0.0116299" quat="0.967442 0.00924669 0.236183 -0.0904932" mass="0.00581743" diaginertia="4.66815e-07 4.39749e-07 2.93436e-07"/>
+        <joint name="left_hand_index_mcp0_joint" pos="0 0 0" axis="1 0 0" range="-0.175 1.222" actuatorfrcrange="-0.295 0.295"/>
+        <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp0_link"/>
+        <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp0_link"/>
+        <body name="left_hand_index_mcp1_link" pos="0.0055 0 0.0233">
+          <inertial pos="-0.00449903 2.80533e-06 0.0165824" quat="0.691593 0.0196477 0.0208271 0.72172" mass="0.0832173" diaginertia="1.94465e-05 1.64377e-05 6.50767e-06"/>
+          <joint name="left_hand_index_mcp1_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.884 0.884"/>
+          <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp1_link"/>
+          <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp1_link"/>
+          <geom pos="0 0 0.0345" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_index_mcp1_back_link"/>
+          <geom pos="0 0 0.0345" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_index_mcp1_back_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp1_cos_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp1_cos_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp1_sensor_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_mcp1_sensor_link"/>
+          <body name="left_hand_index_pip_link" pos="0 0 0.0345">
+            <inertial pos="-0.00351522 3.17671e-05 0.022098" quat="0.714586 -0.0227013 -0.0302583 0.698524" mass="0.0448973" diaginertia="6.23178e-06 5.71297e-06 2.22749e-06"/>
+            <joint name="left_hand_index_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.302 0.302"/>
+            <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_pip_link"/>
+            <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_pip_link"/>
+            <geom pos="-0.0045 0 0.0374169" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_index_pip_back_link"/>
+            <geom pos="-0.0045 0 0.0374169" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_index_pip_back_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_pip_cos_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_pip_cos_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_pip_sensor_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_pip_sensor_link"/>
+            <body name="left_hand_index_dip_link" pos="-0.0045 0 0.037417">
+              <inertial pos="0.00122149 1.70329e-06 0.018116" quat="0.708123 -0.00211571 0.0131543 0.705964" mass="0.00950702" diaginertia="8.32735e-07 7.71113e-07 3.71191e-07"/>
+              <joint name="left_hand_index_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.295 0.295"/>
+              <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_dip_link"/>
+              <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_dip_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_top_cos_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_top_cos_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_top_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_top_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_dip_sensor_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_index_dip_sensor_link"/>
+              <geom name="collision_hand_left_index_0" size="0.008 0.0156257" pos="0 0 0.0156257" quat="0 1 0 0" type="capsule" group="3" density="0" rgba="0 1 0 1"/>
+              <site name="left_index_tip" pos="0 0 0.0312513"/>
+              <site name="track_hand_left_index_tip" pos="0 0 0.0312513"/>
+              <site name="trace_hand_left_index_tip" pos="0 0 0.0312513"/>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="left_hand_mid_mcp0_link" pos="0.0045 -0.0086396 0.098793">
+        <inertial pos="0.00080018 0 0.0116299" quat="0.984268 0.0306149 0.157913 -0.0730922" mass="0.00581743" diaginertia="4.43425e-07 4.20378e-07 3.06197e-07"/>
+        <joint name="left_hand_mid_mcp0_joint" pos="0 0 0" axis="1 0 0" range="-0.698 0.175" actuatorfrcrange="-0.295 0.295"/>
+        <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp0_link"/>
+        <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp0_link"/>
+        <body name="left_hand_mid_mcp1_link" pos="0.0055 0 0.0233">
+          <inertial pos="-0.00451682 2.80581e-06 0.0165826" quat="0.691829 0.0192284 0.0204296 0.721516" mass="0.0832173" diaginertia="1.94909e-05 1.64365e-05 6.55349e-06"/>
+          <joint name="left_hand_mid_mcp1_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.884 0.884"/>
+          <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp1_link"/>
+          <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp1_link"/>
+          <geom pos="0 0 0.0345" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_mid_mcp1_back_link"/>
+          <geom pos="0 0 0.0345" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_mid_mcp1_back_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp1_cos_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp1_cos_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp1_sensor_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_mcp1_sensor_link"/>
+          <body name="left_hand_mid_pip_link" pos="0 0 0.0345">
+            <inertial pos="-0.00351522 3.1767e-05 0.022098" quat="0.714586 -0.0227013 -0.0302583 0.698524" mass="0.0448973" diaginertia="6.23178e-06 5.71297e-06 2.22749e-06"/>
+            <joint name="left_hand_mid_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.302 0.302"/>
+            <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_pip_link"/>
+            <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_pip_link"/>
+            <geom pos="-0.0045 0 0.0374169" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_mid_pip_back_link"/>
+            <geom pos="-0.0045 0 0.0374169" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_mid_pip_back_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_pip_cos_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_pip_cos_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_pip_sensor_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_pip_sensor_link"/>
+            <body name="left_hand_mid_dip_link" pos="-0.0045 0 0.037417">
+              <inertial pos="0.00122149 1.70344e-06 0.018116" quat="0.708123 -0.0021157 0.0131543 0.705964" mass="0.00950702" diaginertia="8.32735e-07 7.71113e-07 3.71191e-07"/>
+              <joint name="left_hand_mid_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.295 0.295"/>
+              <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_dip_link"/>
+              <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_dip_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_top_cos_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_top_cos_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_top_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_top_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_dip_sensor_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_mid_dip_sensor_link"/>
+              <geom name="collision_hand_left_middle_0" size="0.008 0.0156257" pos="0 0 0.0156257" quat="0 1 0 0" type="capsule" group="3" density="0" rgba="0 1 0 1"/>
+              <site name="left_middle_tip" pos="0 0 0.0312513"/>
+              <site name="track_hand_left_middle_tip" pos="0 0 0.0312513"/>
+              <site name="trace_hand_left_middle_tip" pos="0 0 0.0312513"/>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="left_hand_ring_mcp0_link" pos="0.0045 0.014087 0.094293">
+        <inertial pos="0.00080018 0 0.0116299" quat="0.984268 0.0306149 0.157913 -0.0730922" mass="0.00581743" diaginertia="4.43425e-07 4.20378e-07 3.06197e-07"/>
+        <joint name="left_hand_ring_mcp0_joint" pos="0 0 0" axis="1 0 0" range="-0.698 0.175" actuatorfrcrange="-0.295 0.295"/>
+        <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp0_link"/>
+        <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp0_link"/>
+        <body name="left_hand_ring_mcp1_link" pos="0.0055 0 0.0233">
+          <inertial pos="-0.00451682 2.80579e-06 0.0165826" quat="0.691829 0.0192284 0.0204296 0.721516" mass="0.0832173" diaginertia="1.94909e-05 1.64365e-05 6.55349e-06"/>
+          <joint name="left_hand_ring_mcp1_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.884 0.884"/>
+          <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp1_link"/>
+          <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp1_link"/>
+          <geom pos="0 0 0.0345" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_ring_mcp1_back_link"/>
+          <geom pos="0 0 0.0345" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_ring_mcp1_back_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp1_cos_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp1_cos_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp1_sensor_link"/>
+          <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_mcp1_sensor_link"/>
+          <body name="left_hand_ring_pip_link" pos="0 0 0.0345">
+            <inertial pos="-0.00351522 3.17673e-05 0.022098" quat="0.714586 -0.0227013 -0.0302583 0.698524" mass="0.0448973" diaginertia="6.23178e-06 5.71297e-06 2.22749e-06"/>
+            <joint name="left_hand_ring_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.302 0.302"/>
+            <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_pip_link"/>
+            <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_pip_link"/>
+            <geom pos="-0.0045 0 0.0374169" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_ring_pip_back_link"/>
+            <geom pos="-0.0045 0 0.0374169" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_ring_pip_back_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_pip_cos_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_pip_cos_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_pip_sensor_link"/>
+            <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_pip_sensor_link"/>
+            <body name="left_hand_ring_dip_link" pos="-0.0045 0 0.037417">
+              <inertial pos="0.00122149 1.70369e-06 0.018116" quat="0.708123 -0.0021157 0.0131543 0.705964" mass="0.00950702" diaginertia="8.32735e-07 7.71113e-07 3.71191e-07"/>
+              <joint name="left_hand_ring_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.295 0.295"/>
+              <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_dip_link"/>
+              <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_dip_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_top_cos_link"/>
+              <geom pos="0.00791114 0 0.0181728" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_top_cos_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_top_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_top_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_dip_sensor_link"/>
+              <geom pos="0 0 0.0312513" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ring_dip_sensor_link"/>
+              <geom name="collision_hand_left_ring_0" size="0.008 0.0156257" pos="0 0 0.0156257" quat="0 1 0 0" type="capsule" group="3" density="0" rgba="0 1 0 1"/>
+              <site name="left_ring_tip" pos="0 0 0.0312513"/>
+              <site name="track_hand_left_ring_tip" pos="0 0 0.0312513"/>
+              <site name="trace_hand_left_ring_tip" pos="0 0 0.0312513"/>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="left_hand_ltspalm_link" pos="0.0115 0.0265 0.041">
+        <inertial pos="-0.00322479 0.0109321 0.0252019" quat="0.613662 -0.0681408 -0.0295749 0.786067" mass="0.0786214" diaginertia="2.64462e-05 2.5849e-05 6.64729e-06"/>
+        <joint name="left_hand_ltspalm_joint" pos="0 0 0" axis="0 0 -1" range="0 0.524" actuatorfrcrange="-0.295 0.295"/>
+        <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ltspalm_link"/>
+        <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ltspalm_link"/>
+        <geom type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_ltsdorsum_link"/>
+        <geom type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_ltsdorsum_link"/>
+        <geom pos="0.0089091 0.0145243 0.0187339" quat="0.99961 0 0 0.0279146" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_ltspalm_cos_link"/>
+        <geom pos="0.0089091 0.0145243 0.0187339" quat="0.99961 0 0 0.0279146" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_ltspalm_cos_link"/>
+        <body name="left_hand_pinky_mcp0_link" pos="-0.007 0.011478 0.044292">
+          <inertial pos="0.00080018 0 0.0116299" quat="0.984268 0.0306149 0.157913 -0.0730922" mass="0.00581743" diaginertia="4.43425e-07 4.20378e-07 3.06197e-07"/>
+          <joint name="left_hand_pinky_mcp0_joint" pos="0 0 0" axis="1 0 0" range="-1.047 0.175" actuatorfrcrange="-0.295 0.295"/>
+          <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp0_link"/>
+          <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp0_link"/>
+          <body name="left_hand_pinky_mcp1_link" pos="0.0055 0 0.0233">
+            <inertial pos="-0.00451682 2.80556e-06 0.0165826" quat="0.691829 0.0192284 0.0204296 0.721516" mass="0.0832173" diaginertia="1.94909e-05 1.64365e-05 6.55349e-06"/>
+            <joint name="left_hand_pinky_mcp1_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.884 0.884"/>
+            <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp1_link"/>
+            <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp1_link"/>
+            <geom pos="0 0 0.0345" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_pinky_mcp1_back_link"/>
+            <geom pos="0 0 0.0345" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_pinky_mcp1_back_link"/>
+            <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp1_cos_link"/>
+            <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp1_cos_link"/>
+            <geom pos="0.0115 0 0.017" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp1_sensor_link"/>
+            <geom pos="0.0115 0 0.017" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_mcp1_sensor_link"/>
+            <body name="left_hand_pinky_pip_link" pos="0 0 0.0345">
+              <inertial pos="-0.00351522 3.17673e-05 0.022098" quat="0.714586 -0.0227013 -0.0302583 0.698524" mass="0.0448973" diaginertia="6.23178e-06 5.71297e-06 2.22749e-06"/>
+              <joint name="left_hand_pinky_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.302 0.302"/>
+              <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_pip_link"/>
+              <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_pip_link"/>
+              <geom pos="-0.0045 0 0.0374169" type="mesh" group="1" density="0" rgba="0.941 0.941 0.941 1" mesh="left_hand_pinky_pip_back_link"/>
+              <geom pos="-0.0045 0 0.0374169" type="mesh" rgba="0.941 0.941 0.941 1" mesh="left_hand_pinky_pip_back_link"/>
+              <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_pip_cos_link"/>
+              <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_pip_cos_link"/>
+              <geom pos="0.0069 0 0.0189169" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_pip_sensor_link"/>
+              <geom pos="0.0069 0 0.0189169" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_pip_sensor_link"/>
+              <body name="left_hand_pinky_dip_link" pos="-0.0045 0 0.037417">
+                <inertial pos="0.00122149 1.70272e-06 0.018116" quat="0.708123 -0.00211573 0.0131543 0.705964" mass="0.00950702" diaginertia="8.32735e-07 7.71113e-07 3.71191e-07"/>
+                <joint name="left_hand_pinky_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.571" actuatorfrcrange="-0.295 0.295"/>
+                <geom type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_dip_link"/>
+                <geom type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_dip_link"/>
+                <geom pos="0.00791114 0 0.0181728" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_top_cos_link"/>
+                <geom pos="0.00791114 0 0.0181728" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_top_cos_link"/>
+                <geom pos="0 0 0.0312513" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_top_link"/>
+                <geom pos="0 0 0.0312513" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_top_link"/>
+                <geom pos="0.00791114 0 0.0181728" type="mesh" group="1" density="0" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_dip_sensor_link"/>
+                <geom pos="0.00791114 0 0.0181728" type="mesh" rgba="0.055 0.055 0.063 1" mesh="left_hand_pinky_dip_sensor_link"/>
+                <geom name="collision_hand_left_pinky_0" size="0.008 0.0156257" pos="0 0 0.0156257" quat="0 1 0 0" type="capsule" group="3" density="0" rgba="0 1 0 1"/>
+                <site name="left_pinky_tip" pos="0 0 0.0312513"/>
+                <site name="track_hand_left_pinky_tip" pos="0 0 0.0312513"/>
+                <site name="trace_hand_left_pinky_tip" pos="0 0 0.0312513"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+</body_block>
+</uni_block>

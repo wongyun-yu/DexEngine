@@ -28,15 +28,36 @@ class ClipMixin:
     def _search(self, ck, masked: bool = False) -> bool:
         """Search of one clip context (ck): desk mask → volume → anchors → exhaustive search. True = run_clip ends
         without the closing count (no volume, or a placement strategy said so). masked = the caller already filled the
-        index and the mask (_search_on_desk)."""
+        index and the mask (_search_on_desk). When the primary yaw hemisphere has zero volume, automatically probes
+        the complementary hemisphere (360° fallback at zero cost on normal clips)."""
         a = self.a
         if not masked:
             self._clip_index_cache(ck)
             self._clip_desk_mask(ck)
         if self._PS is not None:  # --place-strategy plugin (default canon = None)
             return self._PS.search(self, ck)
-        if not self._clip_volume(ck):
-            return True
+        can_yaw_fb = (
+            not masked
+            and (float(a.yaw_hi) - float(a.yaw_lo)) < 359.0
+            and not getattr(ck, "place_none", None)
+        )
+        if not self._clip_volume(ck, emit_no=not can_yaw_fb):
+            if not can_yaw_fb:
+                return True
+            yaws_orig = self.yaws
+            try:
+                comp = (np.linspace(a.yaw_hi, a.yaw_hi + 180.0, a.n_yaw, endpoint=False) + 180.0) % 360.0 - 180.0
+                self.yaws = comp
+                self._clip_index_cache(ck)
+                self._clip_desk_mask(ck)
+                if not self._clip_volume(ck, emit_no=True):
+                    return True
+                self._anchor_search(ck)
+                if a.exhaustive and not ck.got_any:
+                    _Exhaustion(self, ck).run()
+                return False
+            finally:
+                self.yaws = yaws_orig
         self._anchor_search(ck)
         # Exhaustive search: when every anchor path fails, judge the whole volume in descending coverage order. A
         # failure here means "no continuous solution inside this placement family (volume)" — a certificate within
@@ -212,6 +233,8 @@ class ClipMixin:
             )
         self.DXb, self.DYb = VC.desk_bounds_scene_for(tree_dir, shrink_robot=a.desk_shrink_robot)
         self.DESK_XY = VC.desk_bounds_scene_for(tree_dir, margin=0.0)
+        self._TREE_DIR = tree_dir
+        self._F0_GUARD = None
         _fp_sup = json.loads((tree_dir / "task_info.json").read_text()).get("support") or {}
         if _fp_sup.get("desk_footprint_raw"):
             print(

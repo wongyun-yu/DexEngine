@@ -229,6 +229,8 @@ def reset_object_to_trajectory(
     env_ids: torch.Tensor,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object_right"),  # noqa: B008 — Isaac Lab term signature: the default names the scene entity
     side: str = "right",
+    spawn_jitter_m: float = 0.0,
+    spawn_jitter_deg: float = 0.0,
 ) -> None:
     """Reset object to trajectory reference pose at RSI start frame.
 
@@ -248,6 +250,12 @@ def reset_object_to_trajectory(
     from dexengine.rl.tasks.scene.object_pin import pin_pose as _pin_pose
 
     _pp, obj_quat, _, _ = _pin_pose(env, env_ids, start_frames, side, obj, ref)
+    if spawn_jitter_m > 0.0 or spawn_jitter_deg > 0.0:
+        from dexengine.rl.tasks.mdp.events import disturbance as _dist  # noqa: PLC0415
+
+        _pp, obj_quat = _dist.apply_object_spawn_jitter(
+            env, _pp, obj_quat, jitter_m=spawn_jitter_m, jitter_deg=spawn_jitter_deg
+        )
     obj_pos = _pp + env.scene.env_origins[env_ids]
 
     # Combine into root state: (N, 13) = pos(3) + quat(4) + lin_vel(3) + ang_vel(3)

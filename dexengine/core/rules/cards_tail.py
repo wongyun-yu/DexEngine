@@ -325,6 +325,10 @@ RULES_TAIL = [
                 "dexengine/placement/repair/wrist_desk.py:LIFT_WEIGHT_DEG_PER_MM",
             ),
             ("per-frame added wrist speed cap (m/s)", "dexengine/placement/repair/wrist_desk.py:WRIST_JUMP_MAX_MPS"),
+            (
+                "suspected-defect palm depth below tabletop (mm)",
+                "dexengine/placement/repair/wrist_desk.py:PALM_BELOW_MAX_MM",
+            ),
             ("penetration depth to repair (mm)", "dexengine/placement/collision/core.py:DESK_SURF_PEN_MM"),
         ),
     ),

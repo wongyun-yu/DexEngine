@@ -5,8 +5,12 @@ every env's values to the CPU. The privileged observations read them every step,
 reset (some envs reset every step), and Isaac Lab's ``ArticulationData.body_com_pose_b`` repeated the call every new
 physics step: about 20% of the training loop's wall time.
 
-Values change only through this module's :func:`write` (object material and mass). Nothing writes the robot
-articulation's COMs (COM randomisation touches objects only, so the COM cache goes on the robot articulations only).
+Values change only through this module's :func:`write` (object material and mass). COM randomisation touches objects
+only, so the COM cache goes on the robot articulations only. One writer changes a robot articulation's COMs: the
+identified arm plant (switch ``arm_plant = real_impedance``, distal mass ``robot``) writes the last arm link's mass and
+COM once when it binds, mid-step, after the cache has filled. It calls :func:`invalidate_articulation_com` right after
+the write, so the next read refills the cache from PhysX (marker :data:`MARK_REFILL`). A robot COM write without that
+call is caught by the oracle (:data:`MARK_DIE`).
 A cache fills once from PhysX on its first read, and a write updates the same rows of PhysX and the cache with the same
 values, so the cache is bit-identical with PhysX, with **one exception**: the PhysX tensor API shares materials by a
 6-decimal key (:func:`material_key`), so when a material with the same key is alive the earlier float is attached
@@ -37,6 +41,7 @@ MARK = "[PHYSX_CACHE]"
 MARK_MATCH = "oracle match"
 MARK_ALIAS = "material key alias"
 MARK_DIE = "cache ≠ PhysX"
+MARK_REFILL = "COM written · cache refilled from PhysX on the next read"
 
 _GET = {"material": "get_material_properties", "mass": "get_masses"}
 _SET = {"material": "set_material_properties", "mass": "set_masses"}
@@ -213,8 +218,9 @@ def install_articulation_com_cache(env, robots) -> None:
     """Install the COM cache on the **robot** articulations (arm and hand) only: ``data.body_com_pose_b`` is read once
     and kept.
 
-    Isaac Lab re-reads this property with ``get_coms()`` (CPU) every new physics step. Nothing writes the robot COMs,
-    so the value never changes; an oracle with the same period compares it bit for bit with PhysX. Objects
+    Isaac Lab re-reads this property with ``get_coms()`` (CPU) every new physics step. The robot COMs change only
+    through a writer that calls :func:`invalidate_articulation_com` (module doc); an oracle with the same period
+    compares the cache bit for bit with PhysX. Objects
     (articulated ones included) are left out: COM randomisation changes the object COMs at every reset. ``robots`` =
     the robot articulation objects (each once).
     """
@@ -230,6 +236,20 @@ def install_articulation_com_cache(env, robots) -> None:
             f"bit comparison every {ORACLE_EVERY} reads",
             flush=True,
         )
+
+
+def invalidate_articulation_com(art, writer: str) -> None:
+    """The window for a robot COM write (module doc): call it right after writing ``art``'s COMs. The next
+    ``body_com_pose_b`` read takes the COMs from PhysX and keeps them as the cache. Isaac Lab's own buffer is
+    and the world-frame pose derived from it are marked stale too, so a read later in the same physics step does not
+    return the value from before the write.
+    ``writer`` names the caller in the marker. An articulation without the cache only gets its buffer marked stale."""
+    data = art.data
+    data.__dict__.pop("_dexengine_com_cache", None)
+    for buf in ("_body_com_pose_b", "_body_com_pose_w"):  # the world pose is derived from the body-frame one
+        if hasattr(data, buf):
+            getattr(data, buf).timestamp = -1.0
+    print(f"{MARK} robot articulation {art.cfg.prim_path} {MARK_REFILL} · writer: {writer}", flush=True)
 
 
 _COM_CLASSES: dict = {}

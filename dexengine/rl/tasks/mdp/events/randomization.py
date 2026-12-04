@@ -39,6 +39,11 @@ def ramp_object_gravity(
     gravity_magnitude: float = GRAVITY_MPS2,
     object_name: str = "object_right",
     start_fraction: float = 0.0,
+    disturb_force_n: float = 0.0,
+    disturb_torque_nm: float = 0.0,
+    disturb_prob: float = 0.35,
+    disturb_hold_steps: int = 20,
+    disturb_warmup_steps: int = 0,
 ) -> None:
     """Ramp object gravity from start_fraction to full via external force.
 
@@ -89,21 +94,44 @@ def ramp_object_gravity(
             f"{float(object_mass_total.float().mean().item()):.5f} kg (runtime, per-object, current)"
         )
 
-    # F = m * g * progress (downward = negative z)
-    force_z = -object_mass_total * gravity_magnitude * progress
-
-    # World-frame force -> root-body frame with the CURRENT orientation (root_link_quat_w is fresh both after a
-    # pose write at reset and after scene.update). The composer then holds a body-frame force for the next step.
+    # F = m * g * progress (downward = negative z), plus optional GPU disturbance wrench
     f_w = torch.zeros(num_envs, 3, device=env.device)
-    f_w[:, 2] = force_z
-    forces = math_utils.quat_apply_inverse(obj.data.root_link_quat_w, f_w).unsqueeze(1)
-
-    obj.permanent_wrench_composer.set_forces_and_torques(
-        forces=forces,
-        torques=torch.zeros_like(forces),
-        body_ids=[0],
-        is_global=False,
+    f_w[:, 2] = -object_mass_total * gravity_magnitude * progress
+    _write_gravity_and_disturbance(
+        env,
+        obj,
+        object_name,
+        f_w,
+        disturb_force_n,
+        disturb_torque_nm,
+        disturb_prob,
+        disturb_hold_steps,
+        disturb_warmup_steps,
     )
+
+
+def _write_gravity_and_disturbance(
+    env, obj, object_name, f_w, force_n, torque_nm, prob, hold_steps, warmup_steps
+) -> None:
+    """Rotate world-frame gravity (+ optional disturbance) into body frame and write permanent wrench."""
+    t_w = None
+    if force_n > 0.0 or torque_nm > 0.0:
+        from dexengine.rl.tasks.mdp.events import disturbance as _dist  # noqa: PLC0415
+
+        f_w, t_w = _dist.apply_object_disturbance(
+            env,
+            object_name,
+            f_w,
+            force_n=force_n,
+            torque_nm=torque_nm,
+            prob=prob,
+            hold_steps=hold_steps,
+            warmup_steps=warmup_steps,
+        )
+    q_w = obj.data.root_link_quat_w
+    forces = math_utils.quat_apply_inverse(q_w, f_w).unsqueeze(1)
+    torques = math_utils.quat_apply_inverse(q_w, t_w).unsqueeze(1) if t_w is not None else torch.zeros_like(forces)
+    obj.permanent_wrench_composer.set_forces_and_torques(forces=forces, torques=torques, body_ids=[0], is_global=False)
 
 
 def randomize_object_friction(
@@ -117,8 +145,10 @@ def randomize_object_friction(
     final_multiplier: float = 1.0,
     object_name: str = "object_right",
     ramp_stride: int = 16,
+    start_step: int = 0,
+    schedule: str = "linear",
 ) -> None:
-    """Linearly decay object friction from high to nominal.
+    """Decay object friction from ``nominal * initial_multiplier`` to ``nominal * final_multiplier``.
 
     Note: unlike the gravity ramp, friction is a material property written to
     the physx view and PERSISTS across asset resets (Isaac Lab's
@@ -135,23 +165,27 @@ def randomize_object_friction(
     elif done_map:
         return
 
-    step = env.common_step_counter
-    progress = min(step / max(ramp_steps, 1), 1.0)
-    # Throttle CPU PhysX material writes during the ramp; always write step 0
+    from dexengine.rl.tasks.mdp.events import friction_schedule as _fs  # noqa: PLC0415
+
+    step = int(env.common_step_counter)
+    end_step = int(start_step) + max(int(ramp_steps), 0)
+    done = end_step <= int(start_step) or step >= end_step
+    # Throttle CPU PhysX material writes during ramp (measured: -29% wall time on ramp iters); always write step 0
     # and the final step so nominal friction is exact.
     if ramp_stride > 1:
         last_map = getattr(env, "_friction_ramp_last_step", None)
         if not isinstance(last_map, dict):
             last_map = env._friction_ramp_last_step = {}
-        if progress < 1.0:
+        if not done:
             last = last_map.get(object_name)
             if last is not None and 0 <= (step - last) < ramp_stride:
                 return
             last_map[object_name] = step
         else:
             last_map.pop(object_name, None)
-    current_multiplier = initial_multiplier + (final_multiplier - initial_multiplier) * progress
-    current_friction = nominal_friction * current_multiplier
+    start_f = float(nominal_friction) * float(initial_multiplier)
+    end_f = float(nominal_friction) * float(final_multiplier)
+    current_friction = _fs.interp_friction(start_f, end_f, step, int(start_step), end_step, schedule=schedule)
 
     obj = env.scene[object_name]
     num_envs = env.num_envs
@@ -166,9 +200,12 @@ def randomize_object_friction(
     # instead of "the current value".
     if not hasattr(env, "_friction_base"):
         env._friction_base = {}
+    if not hasattr(env, "_friction_target"):
+        env._friction_target = {}
     env._friction_base[object_name] = float(current_friction)
+    env._friction_target[object_name] = float(end_f)
 
-    if progress >= 1.0:
+    if done:
         if not isinstance(getattr(env, "_friction_ramp_done", None), dict):
             env._friction_ramp_done = {}
         env._friction_ramp_done[object_name] = True
@@ -269,24 +306,32 @@ def randomize_object_friction_at_reset(
     object_name: str = "object_right",
     static_friction_scale_range: tuple[float, float] = (0.5, 1.5),
     dynamic_friction_scale_range: tuple[float, float] = (0.5, 1.5),
+    band_mode: str = "scale",
 ) -> None:
     """Absolute-base friction DR at reset; coalesces material PhysX write with paired restitution DR when active."""
+    from dexengine.rl.tasks.mdp.events import friction_schedule as _fs  # noqa: PLC0415
+
     n_reset = len(env_ids)
     env_ids_cpu = _dr_env_ids_cpu(env, env_ids)
 
     mat_props = physx_props.read_buf(env, object_name, "material")
 
-    s_lo, s_hi = static_friction_scale_range
-    d_lo, d_hi = dynamic_friction_scale_range
-    s_scales = torch.empty(n_reset, device="cpu").uniform_(s_lo, s_hi)
-    d_scales = torch.empty(n_reset, device="cpu").uniform_(d_lo, d_hi)
+    _default_f = float(getattr(env, "_default_object_friction", 2.0))
+    _base = float(getattr(env, "_friction_base", {}).get(object_name, _default_f))
+    _target = float(getattr(env, "_friction_target", {}).get(object_name, _default_f))
+    _mode = "scale" if getattr(env, "_eval_freeze_active", False) else band_mode
+    s_vals = _fs.sample_friction_values(
+        n_reset, base=_base, target=_target, scale_range=static_friction_scale_range, band_mode=_mode
+    )
+    d_vals = _fs.sample_friction_values(
+        n_reset, base=_base, target=_target, scale_range=dynamic_friction_scale_range, band_mode=_mode
+    )
 
-    _base = float(getattr(env, "_friction_base", {}).get(object_name, 2.0))
     _cur = mat_props[env_ids_cpu, :, 0]
     _live = _cur > 0
     _zero = torch.zeros_like(_cur)
-    mat_props[env_ids_cpu, :, 0] = torch.where(_live, _base * s_scales.unsqueeze(-1).expand_as(_cur), _zero)
-    mat_props[env_ids_cpu, :, 1] = torch.where(_live, _base * d_scales.unsqueeze(-1).expand_as(_cur), _zero)
+    mat_props[env_ids_cpu, :, 0] = torch.where(_live, s_vals.unsqueeze(-1).expand_as(_cur), _zero)
+    mat_props[env_ids_cpu, :, 1] = torch.where(_live, d_vals.unsqueeze(-1).expand_as(_cur), _zero)
 
     if _has_paired_restitution_term(env, object_name):
         pending = getattr(env, "_dr_pending_mat_write", None)

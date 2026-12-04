@@ -174,12 +174,10 @@ def _build_task_observations_cfg(mdp, bimanual, left_uni):
                         func=_ObjStateV2,
                         params={"side": "left", "object_key": "object_left", "mesh_dir": ""},
                     )
-            # DEXENGINE_ARM_JOINT_RESIDUAL (RL ablation j · default OFF = no term, layout unchanged): the arm-joint
-            # action
-            # observes its own arm joints (minus the frame's reference arm joints) and their velocities. LAST, so every
-            # term above keeps its offset; the name routes it to its hand (perhand_obs_slices /
-            # _token_slices_bimanual).
-            if env_flags.get("DEXENGINE_ARM_JOINT_RESIDUAL") == "1":
+            # DEXENGINE_ARM_JOINT_RESIDUAL / DEXENGINE_ARM_PLANT_OBS: append each hand's arm-joint (or full 35-dim
+            # arm-plant + CommandPath + in-flight target) observation LAST so every term above keeps its offset;
+            # the name routes it to its hand (perhand_obs_slices / _token_slices_bimanual / _token_obs_slices).
+            if env_flags.get("DEXENGINE_ARM_JOINT_RESIDUAL") == "1" or env_flags.get("DEXENGINE_ARM_PLANT_OBS") == "1":
                 arm_joint = ObsTerm(
                     func=_arm_joint_obs,
                     params={"action_key": "left_hand_joint_pos" if left_uni else "right_hand_joint_pos"},

@@ -38,7 +38,7 @@ ROOT = Path(os.path.abspath(__file__)).parents[1]
 sys.path.insert(0, str(ROOT))
 from dexengine.core import config  # noqa: E402
 from dexengine.rl import launch  # noqa: E402
-from dexengine.rl.tasks import switches  # noqa: E402
+from dexengine.rl.launch import request as launch_request  # noqa: E402
 
 FLAG_ENV = {
     "side": "SIDE",
@@ -75,7 +75,7 @@ def parse(argv):
     ap.add_argument(
         "--switches-from",
         metavar="FILE",
-        help="judge/render: the training run's switches record (<run folder>/switches.json)",
+        help="judge/render/replay: the training run's switches record (<run folder>/switches.json)",
     )
     ap.add_argument(
         "--dry-run",
@@ -99,8 +99,10 @@ def main(argv=None) -> int:
         if not sep:
             print(f"[launch] --set needs KEY=VALUE (got {kv!r})", file=sys.stderr)
             return 2
-        if k != k.upper() and k not in switches.FIELDS:
-            print(f"[launch] --set {k}: not a switch (fields: {', '.join(switches.FIELDS)})", file=sys.stderr)
+        try:
+            launch_request.validate_set_key(k)
+        except launch.RecipeError as e:
+            print(f"[launch] {e}", file=sys.stderr)
             return 2
         env[k] = v
     mode_env = {

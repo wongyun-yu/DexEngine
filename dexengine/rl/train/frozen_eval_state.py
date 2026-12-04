@@ -7,8 +7,22 @@ import torch
 from dexengine.rl.judge.snapshot_metrics import _effective_fingertip_thresholds, _fmt_fingertip_thresholds
 
 
+def _stress_dr_eval_active() -> bool:
+    """Opt-in OOD stress-eval mode: keep physics/plant/disturbance DR active during frozen replay."""
+    return (
+        os.environ.get("DEXENGINE_FROZEN_REPLAY", "0") == "1"
+        and os.environ.get("DEXENGINE_EVAL_STRESS_DR", "0") == "1"
+    )
+
+
 def freeze_training_state(*, args_cli, raw_env, traj_mgr):
     """Save the training-time curriculum, randomization, DR and ramp state and pin eval conditions."""
+    stress_dr = _stress_dr_eval_active()
+    raw_env._eval_freeze_active = not stress_dr
+    if stress_dr:
+        print("    [FROZEN EVAL] STRESS DR ACTIVE (DEXENGINE_EVAL_STRESS_DR=1): keeping DR/disturbance enabled")
+    else:
+        _set_eval_runtime_dr_freeze(raw_env, frozen=True)
     (
         saved_class_cfgs,
         saved_progress,
@@ -48,19 +62,28 @@ def _pin_ramp_for_eval(raw_env) -> dict:
     saved_ramp_state["__friction_ramp_done__"] = dict(_prev_fric) if isinstance(_prev_fric, dict) else _prev_fric
     if hasattr(raw_env, "_friction_ramp_done"):
         raw_env._friction_ramp_done = {} if isinstance(_prev_fric, dict) else False
-    for term_cfg_ev in _grav_ramp_term_cfgs(raw_env.event_manager):
+    saved_ramp_state["__hand_friction_ramp_done__"] = getattr(raw_env, "_hand_friction_ramp_done", None)
+    if hasattr(raw_env, "_hand_friction_ramp_done"):
+        raw_env._hand_friction_ramp_done = False
+    for idx, term_cfg_ev in enumerate(_grav_ramp_term_cfgs(raw_env.event_manager)):
         if not (hasattr(term_cfg_ev, "params") and "ramp_steps" in term_cfg_ev.params):
             continue
-        func_name = str(term_cfg_ev.func)
+        key = f"{idx}:{term_cfg_ev.func}"
         saved = {"ramp_steps": term_cfg_ev.params["ramp_steps"]}
         term_cfg_ev.params["ramp_steps"] = 0
+        if "start_step" in term_cfg_ev.params:
+            saved["start_step"] = term_cfg_ev.params["start_step"]
+            term_cfg_ev.params["start_step"] = 0
         if "start_fraction" in term_cfg_ev.params:
             saved["start_fraction"] = term_cfg_ev.params["start_fraction"]
             term_cfg_ev.params["start_fraction"] = 1.0
         if "initial_multiplier" in term_cfg_ev.params and "final_multiplier" in term_cfg_ev.params:
             saved["initial_multiplier"] = term_cfg_ev.params["initial_multiplier"]
             term_cfg_ev.params["initial_multiplier"] = term_cfg_ev.params["final_multiplier"]
-        saved_ramp_state[func_name] = saved
+        if "start_friction" in term_cfg_ev.params and "end_friction" in term_cfg_ev.params:
+            saved["start_friction"] = term_cfg_ev.params["start_friction"]
+            term_cfg_ev.params["start_friction"] = term_cfg_ev.params["end_friction"]
+        saved_ramp_state[key] = saved
     return saved_ramp_state
 
 
@@ -99,17 +122,21 @@ def _disable_reset_physics_dr(
         "dynamic_friction_scale_range": (1.0, 1.0),
         "restitution_scale_range": (1.0, 1.0),
         "com_offset_range_m": (0.0, 0.0),
+        "scale_range": (1.0, 1.0),
+        "stiffness_scale_range": (1.0, 1.0),
+        "damping_scale_range": (1.0, 1.0),
     }
-    for term_cfg_ev in raw_env.event_manager._mode_term_cfgs.get("reset", []):
-        if not hasattr(term_cfg_ev, "params"):
-            continue
-        _saved_dr = {}
-        for _pk, _ident in _DR_IDENTITY.items():
-            if _pk in term_cfg_ev.params:
-                _saved_dr[_pk] = term_cfg_ev.params[_pk]
-                term_cfg_ev.params[_pk] = _ident
-        if _saved_dr:
-            saved_dr_ranges.append((term_cfg_ev, _saved_dr))
+    if not _stress_dr_eval_active():
+        for term_cfg_ev in raw_env.event_manager._mode_term_cfgs.get("reset", []):
+            if not hasattr(term_cfg_ev, "params"):
+                continue
+            _saved_dr = {}
+            for _pk, _ident in _DR_IDENTITY.items():
+                if _pk in term_cfg_ev.params:
+                    _saved_dr[_pk] = term_cfg_ev.params[_pk]
+                    term_cfg_ev.params[_pk] = _ident
+            if _saved_dr:
+                saved_dr_ranges.append((term_cfg_ev, _saved_dr))
 
     # 3. Pin gravity/friction at full magnitude (no ramp curriculum).
     # gravity_ramp: ramp_steps=0, start_fraction=1.0 -> full gravity from step 0
@@ -313,22 +340,33 @@ def _restore_curriculum_and_ramps(
     traj_mgr.schedule_progress = saved_progress
     traj_mgr.rsi_fraction = saved_rsi
 
-    for term_cfg_ev in _grav_ramp_term_cfgs(raw_env.event_manager):
+    for idx, term_cfg_ev in enumerate(_grav_ramp_term_cfgs(raw_env.event_manager)):
         if not (hasattr(term_cfg_ev, "params") and "ramp_steps" in term_cfg_ev.params):
             continue
-        func_name = str(term_cfg_ev.func)
-        if func_name in saved_ramp_state:
-            for k, v in saved_ramp_state[func_name].items():
+        key = f"{idx}:{term_cfg_ev.func}"
+        if key in saved_ramp_state:
+            for k, v in saved_ramp_state[key].items():
                 term_cfg_ev.params[k] = v
-    if "__friction_ramp_done__" in saved_ramp_state:
-        _orig_fric = saved_ramp_state["__friction_ramp_done__"]
-        if _orig_fric is None:
-            if hasattr(raw_env, "_friction_ramp_done"):
-                delattr(raw_env, "_friction_ramp_done")
-        else:
-            raw_env._friction_ramp_done = _orig_fric
-
+    _restore_ramp_done_flags(raw_env, saved_ramp_state)
+    raw_env._eval_freeze_active = False
+    _set_eval_runtime_dr_freeze(raw_env, frozen=False)
     return _restore_randomization_params(_mem_restart_check, iteration, raw_env, saved_randomize_params, wrapped)
+
+
+def _restore_ramp_done_flags(raw_env, saved_ramp_state: dict) -> None:
+    """Restore per-object and hand friction ramp completion flags after frozen eval."""
+    for key, attr in (
+        ("__friction_ramp_done__", "_friction_ramp_done"),
+        ("__hand_friction_ramp_done__", "_hand_friction_ramp_done"),
+    ):
+        if key not in saved_ramp_state:
+            continue
+        orig = saved_ramp_state[key]
+        if orig is None:
+            if hasattr(raw_env, attr):
+                delattr(raw_env, attr)
+        else:
+            setattr(raw_env, attr, orig)
 
 
 def _restore_randomization_params(_mem_restart_check, iteration, raw_env, saved_randomize_params, wrapped):
@@ -367,6 +405,32 @@ def _restore_randomization_params(_mem_restart_check, iteration, raw_env, saved_
     _rc_rank = os.environ.get("LOCAL_RANK", "0")
     _rc_pend = ""
     return _rc_pend, _rc_rank
+
+
+def _set_eval_runtime_dr_freeze(raw_env, *, frozen: bool) -> None:
+    """Freeze/restore runtime GPU DR handles (arm-plant DR, policy obs noise, hand friction base) across eval."""
+    for key in ("_arm_plant", "_arm_plant_right", "_arm_plant_left"):
+        plant = getattr(raw_env, key, None)
+        if plant is not None:
+            plant._dr_frozen = frozen
+    om = getattr(raw_env, "observation_manager", None)
+    if om is not None:
+        if frozen:
+            raw_env._saved_obs_corrupt = dict(getattr(om, "_group_obs_corrupt", {}))
+            if hasattr(om, "_group_obs_corrupt") and "policy" in om._group_obs_corrupt:
+                om._group_obs_corrupt["policy"] = False
+            pol_cfg = getattr(getattr(om, "cfg", None), "policy", None)
+            if pol_cfg is not None:
+                raw_env._saved_obs_corrupt_cfg = getattr(pol_cfg, "enable_corruption", False)
+                pol_cfg.enable_corruption = False
+        else:
+            if hasattr(om, "_group_obs_corrupt") and hasattr(raw_env, "_saved_obs_corrupt"):
+                om._group_obs_corrupt.update(raw_env._saved_obs_corrupt)
+            pol_cfg = getattr(getattr(om, "cfg", None), "policy", None)
+            if pol_cfg is not None and hasattr(raw_env, "_saved_obs_corrupt_cfg"):
+                pol_cfg.enable_corruption = raw_env._saved_obs_corrupt_cfg
+    if frozen and getattr(raw_env, "_default_hand_friction", None) is not None:
+        raw_env._hand_friction_base = float(raw_env._default_hand_friction)
 
 
 def _grav_ramp_term_cfgs(event_manager):

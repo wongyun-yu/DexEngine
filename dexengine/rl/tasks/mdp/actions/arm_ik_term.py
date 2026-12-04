@@ -67,7 +67,7 @@ class ArmIKFingersPositionAction(ArmKinematicsMixin, ArmIKProcessMixin, ActionTe
     cfg: ArmIKFingersPositionActionCfg
     """The configuration of the action term."""
 
-    #: Arm joint count this term expects; the floating hand (``experiments.ablations.floating_hand.action``) overrides
+    #: Arm joint count this term expects; a floating-hand plugin overrides
     #: it with 0. One owner:
     # the class.
     EXPECTED_ARM_JOINTS = 7

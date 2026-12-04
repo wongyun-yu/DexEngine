@@ -86,6 +86,8 @@ abduction_joint_regex: .*_(index_finger|middle_finger|ring_finger|pinky)_mcp_abd
 # All 20 joint ranges contain 0 (thumb cmc_abd [−1.484, 0.698]) → no joint_pos_defaults needed.
 finger_gains: from_effort_cap
 finger_armature: null
+# Coulomb joint friction of the finger joints (N m, static = dynamic): none stated.
+finger_friction: null
 # The vendor URDF `<limit effort>` per joint, as is (thumb cmc 0.6 · thumb mcp/ip 0.3 · finger mcp_flex 2.0 ·
 # mcp_abd 0.2 · pip/dip 0.3 N·m). These round values trip the registry's placeholder test; they are used as stated
 # by the URDF and flagged in the report.

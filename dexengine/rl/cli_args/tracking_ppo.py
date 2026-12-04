@@ -231,6 +231,7 @@ def _add_physics_ramp_args(parser) -> None:
         default=False,
         help="Start at final friction (initial_multiplier=final_multiplier).",
     )
+    _add_friction_and_dr_args(parser)
     parser.add_argument(
         "--perturb_obj_vel",
         type=float,
@@ -253,6 +254,59 @@ def _add_physics_ramp_args(parser) -> None:
         default=None,
         help="Override the linear-schedule anneal_steps fraction-of-total-timesteps factor (default 0.5).",
     )
+
+
+def _add_friction_and_dr_args(parser) -> None:
+    """Friction curriculum schedules, hand friction ramping, and GPU-native sim-to-real DR flags."""
+    parser.add_argument("--friction_initial_mult", type=float, default=None, help="Initial object friction multiplier.")
+    parser.add_argument("--friction_ramp_start_frac", type=float, default=0.0, help="Friction ramp start fraction.")
+    parser.add_argument(
+        "--friction_ramp_end_frac",
+        type=float,
+        default=None,
+        help="Friction ramp end fraction of total timesteps (default: --gravity_ramp_fraction).",
+    )
+    parser.add_argument(
+        "--friction_ramp_schedule",
+        type=str,
+        default="linear",
+        choices=("linear", "cosine", "exp"),
+        help="Friction decay curve shape: linear | cosine | exp.",
+    )
+    parser.add_argument(
+        "--friction_band_mode",
+        type=str,
+        default="scale",
+        choices=("scale", "upper_band"),
+        help="Per-reset object friction DR mode: scale (base*[lo,hi]) | upper_band (curriculum band [target, base]).",
+    )
+    parser.add_argument(
+        "--friction_dr_range",
+        type=str,
+        default=None,
+        help="Override per-reset object friction DR scale range 'lo,hi' (e.g. '0.6,1.4').",
+    )
+    parser.add_argument(
+        "--hand_friction_start",
+        type=float,
+        default=None,
+        help="Ramp robot/hand collision friction from this start value down to --hand_friction.",
+    )
+    parser.add_argument(
+        "--hand_friction_dr_range",
+        type=str,
+        default=None,
+        help="Per-reset robot/hand collision friction DR scale range 'lo,hi' (e.g. '0.8,1.2').",
+    )
+    parser.add_argument("--obj_disturb_force_n", type=float, default=0.0, help="Pre-physics object force DR max (N).")
+    parser.add_argument("--obj_disturb_torque_nm", type=float, default=0.0, help="Pre-physics object torque DR (Nm).")
+    parser.add_argument("--obj_disturb_prob", type=float, default=0.35, help="Active probability of object wrench DR.")
+    parser.add_argument("--obj_spawn_jitter_m", type=float, default=0.0, help="Object reset XY spawn jitter max (m).")
+    parser.add_argument("--obj_spawn_jitter_deg", type=float, default=0.0, help="Object reset yaw jitter max (deg).")
+    parser.add_argument("--arm_plant_dr_scale", type=float, default=0.0, help="Arm plant torque gain DR (+/- frac).")
+    parser.add_argument("--arm_plant_dr_bias_nm", type=float, default=0.0, help="Arm plant gravity-residual bias (Nm).")
+    parser.add_argument("--finger_plant_dr_scale", type=float, default=0.0, help="Finger PD Kp/Kd DR (+/- frac).")
+    parser.add_argument("--obs_noise_scale", type=float, default=0.0, help="Calibrated Gaussian policy obs noise.")
 
 
 def _add_pose_render_args(parser) -> None:

@@ -53,7 +53,16 @@ def _check_finger_penalty_markers(
 
     # Hand friction override (--hand_friction): set robot collision friction (persists across
     # resets; object-only friction DR does not touch it). No-op if not set.
-    apply_hand_friction(raw_env, getattr(args_cli, "hand_friction", None))
+    _hf = getattr(args_cli, "hand_friction", None)
+    _hf_init = _hf
+    if (
+        getattr(args_cli, "hand_friction_start", None) is not None
+        and not getattr(args_cli, "disable_friction_decay", False)
+        and os.environ.get("DEXENGINE_FROZEN_REPLAY", "0") != "1"
+    ):
+        _hf_init = float(args_cli.hand_friction_start)
+    apply_hand_friction(raw_env, _hf_init)
+    _apply_runtime_dr_handles(raw_env, args_cli)
 
     # Verify-before-train smoke (env-var-gated). Runs after train_cfg_overrides (so
     # reference_base/use_trajectory_reference are applied), reports, then hard-exits.
@@ -105,3 +114,49 @@ def _check_finger_penalty_markers(
     print(f"  Eval interval: {args_cli.eval_interval}")
     print(f"  Experiment: {exp_dir}")
     return cfg, env, exp_dir, exp_name, raw_env, wrapped
+
+
+def _apply_runtime_dr_handles(raw_env, args_cli) -> None:
+    """Record nominal hand/object friction fallbacks and attach GPU-native arm-plant DR if requested."""
+    hf = getattr(args_cli, "hand_friction", None)
+    if hf is not None:
+        raw_env._default_hand_friction = float(hf)
+        raw_env._hand_friction_base = float(hf)
+    of = getattr(args_cli, "object_friction", None)
+    if of is not None:
+        raw_env._default_object_friction = float(of)
+        _apply_initial_object_friction(raw_env, float(of))
+    arm_s = float(getattr(args_cli, "arm_plant_dr_scale", 0.0) or 0.0)
+    arm_b = float(getattr(args_cli, "arm_plant_dr_bias_nm", 0.0) or 0.0)
+    if arm_s > 0.0 or arm_b > 0.0:
+        keys = ("_arm_plant", "_arm_plant_right", "_arm_plant_left")
+        plants = [getattr(raw_env, k) for k in keys if getattr(raw_env, k, None) is not None]
+        for p in plants:
+            p.dr_scale = arm_s
+            p.dr_bias_nm = arm_b
+        if plants:
+            print(f"[ARM_PLANT_DR] enabled on {len(plants)} plant(s): scale=+-{arm_s:.2f} bias=+-{arm_b:.2f} Nm")
+
+
+def _apply_initial_object_friction(raw_env, friction: float) -> None:
+    """Write initial static+dynamic friction to scene objects via physx_props so step 0 matches --object_friction."""
+    import torch  # noqa: PLC0415
+
+    from dexengine.rl.tasks.mdp import physx_props  # noqa: PLC0415
+
+    keys = list(raw_env.scene.keys())  # noqa: SIM118
+    applied = []
+    for name in ("object_right", "object_left"):
+        if name not in keys:
+            continue
+        obj = raw_env.scene[name]
+        mat = torch.zeros(raw_env.num_envs, obj.root_physx_view.max_shapes, 3, device="cpu")
+        mat[:, :, 0] = friction
+        mat[:, :, 1] = friction
+        physx_props.write(raw_env, name, "material", mat, torch.arange(raw_env.num_envs, device="cpu"))
+        if not hasattr(raw_env, "_friction_base"):
+            raw_env._friction_base = {}
+        raw_env._friction_base[name] = friction
+        applied.append(name)
+    if applied:
+        print(f"[object_friction] initial object friction set to {friction} on {applied} x {raw_env.num_envs} envs.")

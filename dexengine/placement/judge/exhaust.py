@@ -98,11 +98,30 @@ class _Exhaustion:
         # of key 1 (strict coverage).
         # With --order-nat 1, the 2nd key = **the distance to the natural-pose (elbow 90°)
         # wrist** (ascending) — a search spreading outward from the centre.
-        if a.order_nat == 1:
-            cands.sort(key=lambda t: (-t[0], t[7], -t[6], abs(t[5])))
-        else:
-            cands.sort(key=lambda t: (-t[0], -t[6], abs(t[5]), -t[1]))
-        return cands
+        def _key(t):
+            return (-t[0], t[7], -t[6], abs(t[5])) if a.order_nat == 1 else (-t[0], -t[6], abs(t[5]), -t[1])
+
+        if len(J.DZ) <= 1 or not cands:
+            cands.sort(key=_key)
+            return cands
+        # Multi-dz round-robin interleaving (block 8): _nat (t[7]) shifts with dz, so a global sort lets a single dz
+        # layer monopolise hundreds of ranks and starve alternate static-torso heights within exhaust_max. Interleaving
+        # top-ranked blocks per dz keeps DZ[0] in ranks 0..7 while testing every dz stance inside the first 40 cells.
+        best_cvs = max(t[0] for t in cands)
+        slack = max(1, int(0.02 * best_cvs))
+        dz_ord = {d: i for i, d in enumerate(J.DZ)}
+        by_dz: dict = {}
+        for t in cands:
+            by_dz.setdefault(t[5], []).append(t)
+        tagged = []
+        for dzi, lst in by_dz.items():
+            lst.sort(key=_key)
+            di = dz_ord.get(dzi, len(dz_ord))
+            for r, t in enumerate(lst):
+                tier = 0 if t[0] >= best_cvs - slack else 1
+                tagged.append(((tier, r // 8, di, r), t))
+        tagged.sort(key=lambda x: x[0])
+        return [t for _, t in tagged]
 
     def _adopt_ex(self, yaw_, dcap_, dzi_, q_both, met_=None, nex_=None):
         """One exhaustion adoption — recorded after the final desk check. True = adopted."""
@@ -205,12 +224,20 @@ class _Exhaustion:
                                 self.pruned.add((ky2, kx2 + _dx, kyy2 + _dy, dz2))
         return stop
 
+    def _bq_lim(self) -> int:
+        """Progressive FULL flush size (32 -> 128 -> 512, capped by a.batch_cells): preserves exact candidate order and
+        adoptions, finding early winners (rank < 32) in ~10s while keeping UNPROVEN clips to 3-4 GPU round trips."""
+        return min(int(self.J.a.batch_cells), (32, 128, 512)[min(self._nfl, 2)])
+
+    def _gq_lim(self) -> int:
+        """Progressive gate batch size (64 -> 256 -> 1024, capped by a.gate_batch) paired with _bq_lim."""
+        return min(int(self.J.a.gate_batch), (64, 256, 1024)[min(self._nfl, 2)])
+
     def _drain_gq(self):
         """Judge the gate queue in one go → passes go to the FULL queue (same flow as the
         serial path).
         True = exhaustion ends (enough adoptions)."""
         J, ck = self.J, self.ck
-        a = J.a
         traj = ck.traj
         if not self._gq:
             return False
@@ -230,7 +257,7 @@ class _Exhaustion:
                     "gateq": {s2: r_["gateq"].get(s2) for s2 in J.sides},
                 }
             )
-            if len(self._bq) >= a.batch_cells:
+            if len(self._bq) >= self._bq_lim():
                 self._nfl += 1
                 if self._flush_bq():
                     self._gq.clear()
@@ -277,7 +304,7 @@ class _Exhaustion:
                         "nex": self.n_ex,
                     }
                 )
-                if len(self._gq) >= a.gate_batch and self._drain_gq():
+                if len(self._gq) >= self._gq_lim() and self._drain_gq():
                     break
                 continue
             if a.batch_cells > 1:
@@ -299,7 +326,7 @@ class _Exhaustion:
                             "gateq": {s2: (J.GATEQ[s2].copy() if s2 in J.GATEQ else None) for s2 in J.sides},
                         }
                     )
-                    if len(self._bq) >= a.batch_cells:
+                    if len(self._bq) >= self._bq_lim():
                         self._nfl += 1
                         if self._flush_bq():
                             break

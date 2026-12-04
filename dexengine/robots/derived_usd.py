@@ -110,8 +110,8 @@ USD_MD5_PINS: dict[str, str] = {
     "rby1_wuji2_truncated_armhull": "a78eda2c173990e16ffd9741f0b0e839",
     "rby1_wuji2_truncated_mi": "1b9de6b2cb538496137a08db91242f4a",
     "rby1_wuji2_truncated_mi_armhull": "c04cc619ac9a9cf1f98e2791aa7ef6cb",
-    "rby1_sharpa_wave_mi": "859f07b6d35cf5f92f35fe5ed91b63d6",
-    "rby1_sharpa_wave_mi_armhull": "3dd05bd8ef28a91f7512c3bebd53ed63",
+    "rby1_sharpa_wave_mi": "3dd2ea9471da1c84daf1c4415e2ba3a0",
+    "rby1_sharpa_wave_mi_armhull": "c91f34796cb223c1a502da122eb6f4ce",
     "rby1_dg5f_s_truncated_mi": "c16552190c258ff28bfb3e74c618e149",
     "rby1_dg5f_s_truncated_mi_armhull": "4d46851d6cebaba92ea444753352d5a4",
 }

@@ -58,12 +58,88 @@ class ArmKinematicsMixin:
         smoothed = (self._action_history * masked_weights).sum(dim=0) / weight_sums  # (N, A)
         return smoothed
 
-    def apply_actions(self, lead_dq: torch.Tensor | None = None) -> None:
+    def apply_actions(self, lead_dq: torch.Tensor | None = None, kin_ik: tuple | None = None) -> None:
         """Compute arm IK joint targets and write arm + finger targets."""
-        arm_joint_targets = self._apply_arm(lead_dq=lead_dq) if lead_dq is not None else self._apply_arm()
+        if kin_ik is not None:
+            arm_joint_targets = self._apply_arm(kin_ik=kin_ik)
+        elif lead_dq is not None:
+            arm_joint_targets = self._apply_arm(lead_dq=lead_dq)
+        else:
+            arm_joint_targets = self._apply_arm()
         self._apply_fingers(arm_joint_targets)
 
-    def _apply_arm(self, lead_dq: torch.Tensor | None = None) -> torch.Tensor:
+    def _kinematic_ik_calibration(
+        self, model
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float, float], torch.Tensor, torch.Tensor]:
+        """Calibrate fixed root -> arm-chain-base transform once from PhysX kinematics (verified across all envs)."""
+        cached = getattr(self, "_kin_ik_cal", None)
+        if cached is not None and cached[0] is model:
+            return cached[1]
+        ee_pos_b, ee_quat_b = self._compute_ee_pose_in_root()
+        q_cur = self._asset.data.joint_pos[:, self._arm_joint_ids]
+        origins, _, rots = model.kinematics(q_cur)
+        p_chain = origins[:, 6].to(dtype=torch.float64, device=self.device)
+        r_chain = rots[:, 6].to(dtype=torch.float64, device=self.device)
+        r_ee = math_utils.matrix_from_quat(ee_quat_b).to(torch.float64)
+        r_base = torch.bmm(r_ee, r_chain.transpose(1, 2))
+        r_base0 = r_base[0]
+        p_base0 = ee_pos_b[0].to(torch.float64) - r_base0 @ p_chain[0]
+        # Verify the fixed transform matches PhysX on every env before trusting it for open-loop IK.
+        p_chk = p_base0[None] + torch.matmul(p_chain, r_base0.T)
+        r_chk = torch.matmul(r_base0[None], r_chain)
+        pos_err_m = float((p_chk - ee_pos_b.to(torch.float64)).norm(dim=-1).max().item())
+        tr = (torch.bmm(r_ee, r_chk.transpose(1, 2)).diagonal(dim1=-2, dim2=-1).sum(-1) - 1.0) * 0.5
+        rot_err_deg = float(torch.acos(tr.clamp(-1.0, 1.0)).max().item() * 57.2957795)
+        if pos_err_m > 1e-3 or rot_err_deg > 0.5:
+            raise RuntimeError(
+                f"[ArmIKFingersPositionAction] kinematic IK calibration mismatch on {self._side}: "
+                f"pos_err={pos_err_m * 1000:.3f} mm, rot_err={rot_err_deg:.3f} deg"
+            )
+        from dexengine.rl.tasks.mdp.actions.ik_kinematic_warp import mat33_to_quat_wxyz  # noqa: PLC0415
+
+        q_base0 = mat33_to_quat_wxyz(r_base0)
+        bp = tuple(float(v) for v in p_base0.detach().cpu().tolist())
+        bq = tuple(float(v) for v in q_base0.detach().cpu().tolist())
+        lim = self._asset.data.soft_joint_pos_limits[0, self._arm_joint_ids]
+        q_lo = lim[:, 0].to(dtype=torch.float32, device=self.device).contiguous()
+        q_hi = lim[:, 1].to(dtype=torch.float32, device=self.device).contiguous()
+        val = (bp, bq, q_lo, q_hi)
+        self._kin_ik_cal = (model, val)
+        print(
+            f"[ArmIKFingersPositionAction:{self._side}] open-loop clamped kinematic IK calibrated "
+            f"(pos_err={pos_err_m * 1000:.3f} mm, rot_err={rot_err_deg:.3f} deg, iters=6, active-set limits)",
+            flush=True,
+        )
+        return val
+
+    def _apply_arm_kinematic_ik(self, kin_ik: tuple) -> torch.Tensor:
+        """Open-loop iterative active-set clamped DLS IK in the arm-chain frame (used with identified arm plant)."""
+        from dexengine.rl.tasks.mdp.actions.ik_kinematic_warp import solve_kinematic_ik_7dof  # noqa: PLC0415
+
+        ik = self._ik_controller
+        arm_model, q_seed = kin_ik
+        bp, bq, q_lo, q_hi = self._kinematic_ik_calibration(arm_model)
+        out_buf = getattr(self, "_ik_out_buf", None)
+        if out_buf is None or out_buf.shape[0] != self.num_envs:
+            out_buf = self._ik_out_buf = torch.empty((self.num_envs, 7), dtype=torch.float32, device=self.device)
+        arm_joint_targets = solve_kinematic_ik_7dof(
+            arm_model,
+            bp,
+            bq,
+            ik.ee_pos_des,
+            ik.ee_quat_des,
+            q_seed,
+            q_lo,
+            q_hi,
+            float(ik.cfg.ik_params["lambda_val"]),
+            n_iters=6,
+            out=out_buf,
+        )
+        self._prev_arm_targets[:] = arm_joint_targets
+        self._asset.set_joint_position_target(arm_joint_targets, joint_ids=self._arm_joint_ids)
+        return arm_joint_targets
+
+    def _apply_arm(self, lead_dq: torch.Tensor | None = None, kin_ik: tuple | None = None) -> torch.Tensor:
         """Arm part of ``apply_actions`` — fused Warp 6x6 Cholesky DLS IK -> arm joint position targets."""
         if self._park:
             arm_joint_targets = self._asset.data.default_joint_pos[:, self._arm_joint_ids]
@@ -71,6 +147,15 @@ class ArmKinematicsMixin:
             return arm_joint_targets
 
         ik = self._ik_controller
+        if (
+            kin_ik is not None
+            and self._num_arm_joints == 7
+            and ik.cfg.ik_method == "dls"
+            and ik.cfg.command_type == "pose"
+            and not ik.cfg.use_relative_mode
+        ):
+            return self._apply_arm_kinematic_ik(kin_ik)
+
         if (
             self._num_arm_joints == 7
             and ik.cfg.ik_method == "dls"

@@ -15,6 +15,7 @@ from dexengine.rl.env_setup.objects import (
     _slot_entity,
     build_all_obj_bodies,
 )
+from dexengine.rl.tasks.scene.collision_groups import require_env_groups
 
 
 def build_scene_supports(cfg, args_cli, ctx_label) -> None:
@@ -191,6 +192,7 @@ def _build_disc_slots(cfg, seqs: list, discs_by_seq: dict, tag: str, seq_dir=Non
     if over:
         raise RuntimeError(f"[{tag}] {len(over)} clips above {K} disc slots: {list(over.items())[:3]}")
     cfg.support_disc_collide = want
+    require_env_groups(cfg)
     cfg.support_disc_kinds = (
         dict(_coords.PEDESTAL_COLLIDE) if pedestal else None
     )  # for the marker: collision partners per kind

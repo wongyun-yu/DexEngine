@@ -11,6 +11,7 @@ from dexengine.data.objects import extra_slots as _xs  # owner of the rule and t
 from dexengine.rl.env_setup import extra_slots_plan as XP  # Kit-free plan, shared with the trainer preflight
 from dexengine.rl.env_setup.extra_slots_ledger import _extra_slots_marker, extra_slots_requested
 from dexengine.rl.env_setup.objects import AERIAL_HIDDEN_Z, _render_object_usds, _slot_entity
+from dexengine.rl.tasks.scene.collision_groups import require_env_groups
 
 
 def _extra_slot_assets(_su, _cp, rows: list, k: int, fill: tuple | None) -> list:
@@ -258,6 +259,8 @@ def build_extra_slots(cfg, args_cli, ctx_label) -> None:
             ),
         )
     _extra_slot_statement(cfg, _cp, cells, plan.seqs, Ks, fills, axis)
+    if Ks:
+        require_env_groups(cfg)
     from dexengine.rl.env_setup import extra_carry as _xc  # S-carried: the statement when a carried row exists
 
     _xc.carry_statement(cfg, cells, Ks)

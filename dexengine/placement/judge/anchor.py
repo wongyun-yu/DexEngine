@@ -34,7 +34,8 @@ class AnchorMixin:
             self._anchor_adopt(ck, ai_, picked)
 
     def _anchor_ray_cells(self, ck, ax_c, ay_c):
-        """Volume cells on one anchor's ray (within 3 cells of a ray point) x dz layers, in search order."""
+        """Volume cells on one anchor's ray (within 3 cells of a ray point), walking the full ray per dz layer so a
+        multi-dz policy searches the primary dz ray completely before trying alternate static-torso heights."""
         V = ck.V
         sb = self.rz.apply(np.array([ax_c, ay_c, 0.0]))
         axy = np.array([sb[0] / self.step + self.Wx, sb[1] / self.step + self.Wy])  # anchor (window coordinates)
@@ -42,14 +43,15 @@ class AnchorMixin:
         ray = ctr - axy
         L = np.linalg.norm(ray)
         steps = max(1, int(L))
+        ts = np.linspace(0, 1, steps + 1)
         cand = []
         seenc = set()
-        for t in np.linspace(0, 1, steps + 1):
-            px = axy + ray * t
-            for dzi in self.DZ:
-                ky, kx, kyy = np.nonzero(V[dzi])
-                if not len(ky):
-                    continue
+        for dzi in self.DZ:
+            ky, kx, kyy = np.nonzero(V[dzi])
+            if not len(ky):
+                continue
+            for t in ts:
+                px = axy + ray * t
                 d2 = (kx - px[0]) ** 2 + (kyy - px[1]) ** 2
                 j = int(d2.argmin())
                 if d2[j] > 3.0**2:  # more than 3 cells from the ray point means there is none here
@@ -61,6 +63,11 @@ class AnchorMixin:
                 cand.append(key)
         return cand
 
+    def _dz_check_cap(self, dzi) -> int:
+        """Per-dz check allowance on an anchor ray: full max_checks on the primary dz, half on alternate dz layers."""
+        mc = int(self.a.max_checks)
+        return mc if (not self.DZ or dzi == self.DZ[0]) else max(2, mc // 2)
+
     def _anchor_pick_batched(self, ck, cand):
         """Batched anchor: the gate runs in place, one by one; the FULL of the passers is one track_full_multi batch.
         Returns (picked | None, checks)."""
@@ -68,23 +75,22 @@ class AnchorMixin:
         traj, cpiv = ck.traj, ck.cpiv
         picked = None
         checks = 0
+        dz_chk: dict = {}
         # Anchor batching: the gate runs in order, on the spot (same materials, same
         # rejections); only the FULL (track) of gate-passing candidates goes through
         # track_full_multi as one batch. Adoption is the first pass in candidate order — the
         # same answer as serial, with serial FULL time (≤12×6s) replaced by 1 batch (~10s).
         _aq = []
+        _g_items = []
         for ky_, kx_, kyy_, dzi in cand:
-            if checks >= a.max_checks:
-                break
+            if dz_chk.get(dzi, 0) >= self._dz_check_cap(dzi):
+                continue
             yaw = float(self.yaws[ky_])
             dcap = self._cell_dcap(ck, kx_, kyy_)
+            dz_chk[dzi] = dz_chk.get(dzi, 0) + 1
             checks += 1
             self.n_chk += 1
-            okg, metg = self.dp_confirm(traj, cpiv, yaw, dcap, dzi * self.step, step_mult=float(a.stride * a.dp_stride))
-            if not okg:
-                self._tally("sparse", metg)
-                continue
-            _aq.append(
+            _g_items.append(
                 {
                     "piv": cpiv,
                     "yaw": yaw,
@@ -92,9 +98,28 @@ class AnchorMixin:
                     "dzm": dzi * self.step,
                     "dzi": dzi,
                     "chk": checks,
-                    "gateq": {s2: (self.GATEQ[s2].copy() if s2 in self.GATEQ else None) for s2 in self.sides},
                 }
             )
+        if _g_items and getattr(a, "gate_batch", 0) > 0 and hasattr(self, "gate_multi_g"):
+            for it_, r_ in zip(_g_items, self.gate_multi_g(_g_items, traj), strict=True):
+                if not r_["ok"]:
+                    self._tally("sparse", r_["met"])
+                    continue
+                _aq.append({**it_, "gateq": {s2: r_["gateq"].get(s2) for s2 in self.sides}})
+        else:
+            for it_ in _g_items:
+                okg, metg = self.dp_confirm(
+                    traj, it_["piv"], it_["yaw"], it_["dcap"], it_["dzm"], step_mult=float(a.stride * a.dp_stride)
+                )
+                if not okg:
+                    self._tally("sparse", metg)
+                    continue
+                _aq.append(
+                    {
+                        **it_,
+                        "gateq": {s2: (self.GATEQ[s2].copy() if s2 in self.GATEQ else None) for s2 in self.sides},
+                    }
+                )
         if _aq:
             _res = list(zip(_aq, self.track_full_multi(_aq), strict=True))
             _gj = [(it_["dzm"], q_, _cand_place(it_)) for it_, (ok_, _m, q_, _e) in _res if ok_ and q_ is not None]
@@ -139,15 +164,16 @@ class AnchorMixin:
     def _anchor_pick_serial(self, ck, cand):
         """Serial anchor: dp_accept (gate → FULL) per candidate, stop at the first pass. Returns (picked | None,
         checks)."""
-        a = self.a
         traj, cpiv = ck.traj, ck.cpiv
         picked = None
         checks = 0
+        dz_chk: dict = {}
         for ky_, kx_, kyy_, dzi in cand:
-            if checks >= a.max_checks:
-                break
+            if dz_chk.get(dzi, 0) >= self._dz_check_cap(dzi):
+                continue
             yaw = float(self.yaws[ky_])
             dcap = self._cell_dcap(ck, kx_, kyy_)
+            dz_chk[dzi] = dz_chk.get(dzi, 0) + 1
             checks += 1
             self.n_chk += 1
             okd, met = self.dp_accept(traj, cpiv, yaw, dcap, dzi * self.step)

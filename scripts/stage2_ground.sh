@@ -31,6 +31,8 @@
 #                              owed it is not judged or baked without it (place_check --carry-guard)
 #   --retime-safety F          retiming safety factor (retime --safety, default 1.15; the judge's dp_safety stays)
 #   --retime-max-stretch F     retiming total stretch cap (retime --max-stretch, default 3.0)
+#   --retime-arm-path X        off (default) | plant:<tol rad>: also retime until the identified arm's command path
+#                              follows the arm reference within tol (retime --arm-path · placement/retime/arm_path.py)
 #   --cross-repair 0|1         cross-repair after IK (default canon_env.sh CANON_CROSS_REPAIR = 1); a residual (rc 3)
 #                              is recorded in the status ledger, not filtered
 #   --active-sides both|auto   one-hand rule (default auto): auto judges only the active arm of a one-side clip
@@ -64,7 +66,7 @@ for _v in "${STAGE2_REFUSED_ENV[@]}"; do
 done
 CLIPS=""; TAG="VAL_$(date +%m%d_%H%M)"; VARIANT=""; OUT=""; F0ROOT=""; DRY_RUN=0; SANDBOX=""; FOLD=0
 SKIP_F0=0; SKIP_JUDGE=0; JUDGE_ONLY=0; F0_ONLY=0; RESUME_NO_RUN_ENV=0; ALLOW_NONCAND=0; ALLOW_TAG=0
-BAKE_NPAR=16; BAKE_CPU=0; XREPAIR=""; RETIME_SAFETY=""; RETIME_MAX_STRETCH=""; JUDGE_EXTRA=""; ACTIVE_SIDES=""; SCENE=""; PLACE_RESELECT=""; RETRY_REC=""; EXH_RESUME=""
+BAKE_NPAR=16; BAKE_CPU=0; XREPAIR=""; RETIME_SAFETY=""; RETIME_MAX_STRETCH=""; RETIME_ARM_PATH=""; JUDGE_EXTRA=""; ACTIVE_SIDES=""; SCENE=""; PLACE_RESELECT=""; RETRY_REC=""; EXH_RESUME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --clips) CLIPS=$2; shift ;;
@@ -77,6 +79,7 @@ while [ $# -gt 0 ]; do
     --sandbox) SANDBOX=$2; shift ;;
     --retime-safety) RETIME_SAFETY=$2; shift ;;
     --retime-max-stretch) RETIME_MAX_STRETCH=$2; shift ;;
+    --retime-arm-path) RETIME_ARM_PATH=$2; shift ;;
     --judge-extra) JUDGE_EXTRA=$2; shift ;;
     --retry-budget) RETRY_REC=$2; shift ;;
     --exhaust-resume) EXH_RESUME=$2; shift ;;
@@ -98,7 +101,7 @@ while [ $# -gt 0 ]; do
   esac; shift
 done
 # Retiming defaults are applied after option parsing (the environment is not read for them).
-RETIME_SAFETY=${RETIME_SAFETY:-1.15}; RETIME_MAX_STRETCH=${RETIME_MAX_STRETCH:-3.0}
+RETIME_SAFETY=${RETIME_SAFETY:-1.15}; RETIME_MAX_STRETCH=${RETIME_MAX_STRETCH:-3.0}; RETIME_ARM_PATH=${RETIME_ARM_PATH:-off}
 # Marker on every path (also the early --dry-run exit): the lane count actually applied.
 echo "[NPAR] bake=$BAKE_NPAR (stage2_ground.sh --bake-npar · f0 runs on the GPU engine — [F0_ENGINE] in f0.log names the device)"
 [ -n "$CLIPS" ] || [ "$DRY_RUN" = 1 ] || { echo "[stage2] --clips <list> is required" >&2; exit 2; }
@@ -153,6 +156,10 @@ HAND_DIR=$(paths --what hand-spec-dir --hand "$HAND") || exit 2   # f0 shadow su
 if [ "$EMB" != bimanual ] && [ "$JUDGE_ONLY" != 1 ] && [ "$DRY_RUN" != 1 ]; then
   python3 -m dexengine.placement.uni_layout --check "$HAND" \
     || { echo "[stage2] ✗ no one-hand scene template — not starting the bake" >&2; exit 2; }
+fi
+# Fail fast on --retime-arm-path plant:<tol> syntax or wrong hand via the single owner (arm_path.check_option).
+if [ "$RETIME_ARM_PATH" != off ] && [ "$JUDGE_ONLY" != 1 ] && [ "$F0_ONLY" != 1 ]; then
+  python3 -m dexengine.placement.retime.arm_path --check "$RETIME_ARM_PATH" --arm "$ARM" --hand "$HAND" || exit 2
 fi
 POOL=$(paths --what pool_root) || exit 2   # canonical reach map root (env DEXENGINE_POOL_ROOT wins)
 # Default output = this hand's chunk folder (paths.run_path run_chunk), not /tmp (the judge ledger must survive).
@@ -215,7 +222,7 @@ fi
 XR_LEDGER=$OUT/cross_repair_ledger.tsv
 ground_retry_inputs || exit 2; ground_run_env; ground_retry_run_env
 ground_place_reselect || exit 2
-echo "[stage2] tag=$TAG combo=$COMBO_V clips=$NCLIP out=$OUT pool=$POOL bake_npar=$BAKE_NPAR gpu=$GPU skip_f0=$SKIP_F0 skip_judge=$SKIP_JUDGE f0_root=$F0ROOT retime_safety=$RETIME_SAFETY retime_max_stretch=$RETIME_MAX_STRETCH judge_extra=[$JUDGE_EXTRA] cross_repair=$XREPAIR active_sides=$ACTIVE_SIDES scene=$SCENE place_reselect=${PLACE_RESELECT:-none}"
+echo "[stage2] tag=$TAG combo=$COMBO_V clips=$NCLIP out=$OUT pool=$POOL bake_npar=$BAKE_NPAR gpu=$GPU skip_f0=$SKIP_F0 skip_judge=$SKIP_JUDGE f0_root=$F0ROOT retime_safety=$RETIME_SAFETY retime_max_stretch=$RETIME_MAX_STRETCH retime_arm_path=$RETIME_ARM_PATH judge_extra=[$JUDGE_EXTRA] cross_repair=$XREPAIR active_sides=$ACTIVE_SIDES scene=$SCENE place_reselect=${PLACE_RESELECT:-none}"
 S0=$(date +%s)
 
 # ── 1) f0 shadow (one pass before judging, cached per clip) ──────────────────────────────────────────────────────
@@ -415,7 +422,7 @@ fi
 
 # ── 3) Bake (placement + f0 reuse + judge IK reuse + retime + final guard), CPU ─────────────────────────────────
 ground_carry_guard "$OUT/passed.txt" || exit 2
-LEDGER=$OUT/bake_ledger.tsv LOG=$OUT/bake_logs CUDA_VISIBLE_DEVICES=$GPU RETIME_SAFETY=$RETIME_SAFETY RETIME_MAX_STRETCH=$RETIME_MAX_STRETCH \
+LEDGER=$OUT/bake_ledger.tsv LOG=$OUT/bake_logs CUDA_VISIBLE_DEVICES=$GPU RETIME_SAFETY=$RETIME_SAFETY RETIME_MAX_STRETCH=$RETIME_MAX_STRETCH RETIME_ARM_PATH=$RETIME_ARM_PATH \
   DEXENGINE_REUSE_IK=$OUT/ikc DEXENGINE_F0_STAGE=$F0 DEXENGINE_MAIN_ROOT=$DEXENGINE_MAIN_ROOT PYS=$RETARGET_PY \
   DEXENGINE_CROSS_REPAIR=$XREPAIR DEXENGINE_XR_LEDGER=$XR_LEDGER \
   DEXENGINE_DATASET=$DATASET DEXENGINE_EMBODIMENT=$EMB DEXENGINE_SRC_LAYER=$SRC_LAYER \
@@ -475,7 +482,7 @@ comm -23 <(canon "$DATASET" < "$CLIPS" | sort -u) <(f0_not_judged | cat "$OUT/pa
 {
   echo "[stage2] $TAG combo=$COMBO_V clips=$NCLIP"
   echo "  f0 $((S1-S0))s · judge $NJ/$NCLIP ($((S2-S1))s) · bake OK $NB ($((S3-S2))s) · gate PASS $GP/$GT sides ($((S4-S3))s)"
-  echo "  retiming: safety $RETIME_SAFETY · max_stretch $RETIME_MAX_STRETCH (judge --dp-safety is the canonical one)"
+  echo "  retiming: safety $RETIME_SAFETY · max_stretch $RETIME_MAX_STRETCH · arm path $RETIME_ARM_PATH (judge --dp-safety is the canonical one)"
   echo "  f0 failed clips $NF0 (recorded only, not judged): $(paste -sd' ' "$OUT/f0_failed.txt" 2>/dev/null | cut -c1-300)"
   echo "  f0 held clips $NHELD (object repair refused, not judged, re-solved by the next f0): $(cut -f1 "$OUT/f0_held.txt" 2>/dev/null | paste -sd' ' | cut -c1-300)"
   echo "  failed (judge, f0 failures and held clips excluded): $(paste -sd' ' "$OUT/fails.txt" 2>/dev/null | cut -c1-300)"

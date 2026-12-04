@@ -189,6 +189,8 @@ def restrict_actuators_to_side(art_cfg, view_side: str) -> list[str]:
             "velocity_limit_sim",
             "effort_limit",
             "velocity_limit",
+            "friction",
+            "dynamic_friction",
         ):
             if hasattr(g, fld):
                 setattr(g, fld, _filter_value(view_side, getattr(g, fld)))

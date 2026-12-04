@@ -126,6 +126,9 @@ def _finger_gain_overrides(args_cli, cfg):
     _fg_vel = getattr(args_cli, "finger_velocity", None)
     _fg_kd = getattr(args_cli, "finger_kd", None)
     _fg_kp = getattr(args_cli, "finger_kp", None)
+    from dexengine.rl.tasks.scene import finger_plant
+
+    finger_plant.refuse_scalar_gains(_fg_kp, _fg_kd, "train_cfg_overrides")  # identified finger drive: no scalar gains
     if any(v is not None for v in (_fg_eff, _fg_vel, _fg_kd, _fg_kp)) and hasattr(cfg, "scene"):
         _fg_applied = False
         _fg_seen = {}

@@ -121,6 +121,8 @@ finger_kd:
   .*_pinky_CMC: 0.8
 finger_armature: null
 # finger_armature: omitted, equal to the shared default (kp/kd above are kept because they match the vendor caps).
+# Coulomb joint friction of the finger joints (N m, static = dynamic): none stated.
+finger_friction: null
 # Vendor URDF effort caps (Nm), grouped by joint class. Patterns are
 # mutually exclusive over the 22 joints (Isaac fullmatch semantics).
 # ".*_MCP_.*": 1.864 — all MCP_FE / MCP_AA incl. thumb

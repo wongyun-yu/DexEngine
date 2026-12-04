@@ -48,8 +48,7 @@ python -m dexengine.record.looks.look_d --mirror   # each user downloads it from
 ```
 
 Look D is part of every scene, so training and judging read the look D materials and props from the mirror as well
-(unless the RL switch `look_train_lite` is on, which leaves them out of training and judge processes; the shipped
-recipe `configs/rl/recipe.yaml` sets it on, so a recipe launch trains and judges without them).
+(unless the RL switch `look_train_lite` is on, which leaves them out of training and judge processes).
 
 The files land in the look mirror under the data root (`dexengine.record.looks.look_assets.MIRROR_REL`). The code
 pins their sha256 (`look_assets.WILLOW_SHA256`). A missing or changed file stops the run with a `ConfigError` that
@@ -75,9 +74,8 @@ both hands. It also has a `launcher` table of launcher-only defaults. Keys that 
 the Isaac Lab trainer process as environment variables. Every other key becomes part of the trainer's argv. Values a
 caller gives with `--set` win when they are non-empty. Per-hand settings come from
 `dexengine.core.hands.HAND_RL_RECIPES`, and the launch prints them as `[HAND_RECIPE]`. The switch `look_train_lite`
-(`--set look_train_lite=1`; default off, and on in the shipped recipe) builds training and judge scenes without look
-D's visual-only parts (`dexengine.record.looks.look_d.TRAIN_LITE_DROP`) and the visual desk mesh; physics is the
-same, and the trainer prints
+(`--set look_train_lite=1`, default off) builds training and judge scenes without look D's visual-only parts
+(`dexengine.record.looks.look_d.TRAIN_LITE_DROP`); physics is the same, and the trainer prints
 `[SCENE_LOOK] mode=…`. Replay, record and render processes always build the full look and die with the switch on.
 
 **Shell stages.** `configs/pipeline.env` accepts only the keys in `PIPELINE_CONFIG_KEYS` (`scripts/_lib.sh`). Any
@@ -114,8 +112,7 @@ Every stage entry point takes `--data-root DIR`:
 
 They declare it with `config.add_data_root_arg` and apply it with `config.apply_data_root` right after parsing, which
 exports it as `DEXENGINE_MAIN_ROOT` for the process and its children. A dispatcher that hands its command line on
-uses `config.take_data_root`. No entry module reads the data root at import time, so the value reaches every reader
-(`tests/core/test_data_root_cli.py`).
+uses `config.take_data_root`. No entry module reads the data root at import time, so the value reaches every reader.
 
 Other commands the docs name take no `--data-root` and read `DEXENGINE_MAIN_ROOT` (else `configs/layout.yaml:
 data_root`, else the checkout), so export it when the data root is not the checkout:
@@ -185,7 +182,7 @@ gym entry point, at import time, where no command line reaches.
 | `DENSE_PLACE_REF_DIR` | rendering with place markers on (`DENSE_PLACE_MARKER`; a figure option) | folder of a frozen place-marker source that this repository does not ship (md5 checked by `record.render.markers_geom`); no default — a marker render dies without it |
 | `ANTHROPIC_API_KEY` | `stage4_record.py text` | language-annotation requests (or the key file named in `dexengine/record/text/api.py`) |
 | `DEXENGINE_POOL_ROOT` | placement judge, bake | reach-map root other than the canonical one (experiments only) |
-| `DEXENGINE_PLUGINS` | RL tasks | comma-separated modules that register task hooks (`dexengine.rl.tasks.hooks`; used by `experiments/`) |
+| `DEXENGINE_PLUGINS` | RL tasks | comma-separated external modules that register task hooks (`dexengine.rl.tasks.hooks`) |
 
 **Set by the launchers.** Users do not set these:
 

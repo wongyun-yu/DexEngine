@@ -167,10 +167,11 @@ def make_side(tree: Path, loaded: tuple, ds: str, hand: str, arm: str, side: str
     from dexengine.core import hands as HS  # noqa: PLC0415
     from dexengine.core import paths as P  # noqa: PLC0415
     from dexengine.placement import arm_ik as AIP  # noqa: PLC0415
+    from dexengine.placement.repair import wrist_desk_kin as WDK  # noqa: PLC0415
 
     ti, q0, lay, m, d = loaded
     H = WDS.Hand(m, lay, ti, side, hand)
-    desk_xy, z_off = WDS.desk_of(tree)
+    desk_xy, z_off, poly_xy = WDK.capture_desk_of(tree)
     A = WDS.Arm(arm, hand, side, desk_xy)
     spec_h = HS.HAND_REGISTRY[hand]
     palm = mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, spec_h.palm_fk_body_right.replace("right_", f"{side}_", 1))
@@ -187,6 +188,7 @@ def make_side(tree: Path, loaded: tuple, ds: str, hand: str, arm: str, side: str
         AIP.palm_frame_offset(hand),
         _contact(ds, tree, ti, q0, side, P.hand_spec_dir(hand), H.tip_names),
         frame_dt(tree),
+        poly_xy=poly_xy,
         **kw,
     )
 

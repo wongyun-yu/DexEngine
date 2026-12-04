@@ -1,2 +1,0 @@
-run	seq	ne	mi	joint_rate	<host>
-RUN	dir:bi2	4096	1600	SIDECAR	<host>	JUDGE=sidecar

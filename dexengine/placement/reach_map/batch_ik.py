@@ -33,6 +33,8 @@ class ArmIK:
     def __init__(self, side, model, urdf, ee, joint_names):
         import pytorch_kinematics as pk  # noqa: PLC0415 — only here, so importers (judge.core) need not have it
 
+        self.side = str(side)
+        self._torso_y_sign = -1.0 if self.side == "right" else 1.0
         with open(urdf, "rb") as fh:
             self.chain = pk.build_serial_chain_from_urdf(fh.read(), ee).to(dtype=DT, device=DEV)
         self.n = len(self.chain.get_joint_parameter_names())
@@ -126,6 +128,178 @@ class ArmIK:
         red = torch.rad2deg(torch.linalg.norm(log3_batch(torch.bmm(tgt_R, T[:, :3, :3].transpose(1, 2))), dim=-1))
         margin = (torch.minimum(q - self.lo, self.hi - q) / self.rng_).min(dim=-1).values
         return q, pe, red, margin
+
+    def _elbow_meta(self):
+        """Cached revolute frame indices and local joint axes for analytical elbow/forearm z-gradient."""
+        meta = self.__dict__.get("_el_meta")
+        if meta is None:
+            ch = self.chain
+            rev = [i for i, f in enumerate(ch._serial_frames) if f.joint.joint_type == "revolute"]
+            axes = torch.stack([ch._serial_frames[i].joint.axis.to(dtype=DT, device=DEV) for i in rev])
+            meta = self._el_meta = (rev, axes)
+        return meta
+
+    def _nullspace_grad(
+        self,
+        allT,
+        rev,
+        axes,
+        q_shape,
+        *,
+        z_safe=None,
+        torso_repel: bool = False,
+        elbow_alpha: float = 0.55,
+        torso_alpha: float = 0.50,
+    ):
+        """Analytical multi-objective 7-DoF elbow/forearm gradient in the chain base frame:
+          1) desk elbow-up (+z on elbow & forearm when near z_safe),
+          2) torso outward-repulsion (+x forward and outward ±y away from torso box x<0.25, |y|<0.29)."""
+        n_el = min(3, len(rev) - 1)
+        n_fa = min(4, len(rev) - 1)
+        p_el, p_fa = allT[rev[n_el]][:, :3, 3], allT[rev[n_fa]][:, :3, 3]
+        f_el = torch.zeros_like(p_el)
+        f_fa = torch.zeros_like(p_fa)
+        if z_safe is not None:
+            z_cur = 0.5 * (p_el[:, 2] + p_fa[:, 2])
+            w_el = (0.5 * elbow_alpha) * torch.clamp((z_safe - z_cur) / 0.18, 0.0, 1.0)
+            f_el[:, 2] = f_el[:, 2] + w_el
+            f_fa[:, 2] = f_fa[:, 2] + w_el
+        if torso_repel:
+            sy = float(getattr(self, "_torso_y_sign", -1.0))
+            for pk, fk in ((p_el, f_el), (p_fa, f_fa)):
+                wx = torch.clamp((0.25 - pk[:, 0]) / 0.18, 0.0, 1.0)
+                wy = torch.clamp((0.29 - sy * pk[:, 1]) / 0.18, 0.0, 1.0)
+                wz = (pk[:, 2] < 1.42).to(DT)
+                wt = (0.5 * torso_alpha) * wx * wy * wz
+                fk[:, 0] = fk[:, 0] + 0.65 * wt
+                fk[:, 1] = fk[:, 1] + sy * wt
+        g = torch.zeros(q_shape, dtype=DT, device=DEV)
+        for j in range(n_fa + 1):
+            Tj = allT[rev[j]]
+            pj = Tj[:, :3, 3]
+            wj = torch.matmul(Tj[:, :3, :3], axes[j])
+            val = (torch.cross(wj, p_fa - pj, dim=-1) * f_fa).sum(-1)
+            if j <= n_el:
+                val = val + (torch.cross(wj, p_el - pj, dim=-1) * f_el).sum(-1)
+            g[:, j] = val
+        return g
+
+    def polish_nullspace_rows(
+        self,
+        T_tgt,
+        q0,
+        *,
+        z_safe=None,
+        torso_repel: bool = True,
+        iters: int = 6,
+        lam: float = 1e-2,
+        elbow_alpha: float = 0.55,
+        torso_alpha: float = 0.50,
+    ):
+        """Per-pose 7-DoF nullspace projection (desk elbow-up + torso outward-repulsion) on (M, n) rows.
+        Used in the sparse gate when pure 6-DoF DLS drifted the elbow into desk or torso while wrist pose was valid."""
+        Tf = T_tgt.to(dtype=DT, device=DEV)
+        q = q0.to(dtype=DT, device=DEV).clone()
+        tgt_p, tgt_R = Tf[:, :3, 3], Tf[:, :3, :3]
+        W, eye = self._dls_consts(lam)
+        ch = self.chain
+        ee = ch._serial_eef_frame_idx
+        rev, axes = self._elbow_meta()
+        zs = None if z_safe is None else torch.as_tensor(z_safe, dtype=DT, device=DEV).reshape(-1)
+        if len(rev) >= 5:
+            for _ in range(iters):
+                allT = ch.forward_kinematics_tensor(q)
+                Te = allT[ee]
+                e6 = torch.cat(
+                    [tgt_p - Te[:, :3, 3], log3_batch(torch.bmm(tgt_R, Te[:, :3, :3].transpose(1, 2)))], -1
+                ).unsqueeze(-1)
+                J = ch.jacobian_tensor(q, all_transforms=allT)
+                JT = J.transpose(1, 2)
+                A = torch.bmm(J, JT) + W
+                dq = torch.bmm(JT, torch.linalg.solve_ex(A, e6, check_errors=False)[0])
+                g = self._nullspace_grad(
+                    allT,
+                    rev,
+                    axes,
+                    q.shape,
+                    z_safe=zs,
+                    torso_repel=torso_repel,
+                    elbow_alpha=elbow_alpha,
+                    torso_alpha=torso_alpha,
+                )
+                Nproj = eye - torch.bmm(JT, torch.linalg.solve_ex(A, J, check_errors=False)[0])
+                dq = dq + torch.bmm(Nproj, g.unsqueeze(-1))
+                q = torch.clamp(q + dq.squeeze(-1), self.lo, self.hi)
+        return self._dls_body(Tf, 3, lam, 0.0, q, W, eye)
+
+    def polish_nullspace(
+        self,
+        T_tgt,
+        q_seq,
+        z_safe=None,
+        *,
+        torso_repel: bool = True,
+        rounds: int = 3,
+        smooth_passes: int = 3,
+        iters: int = 3,
+        lam: float = 1e-2,
+        elbow_alpha: float = 0.55,
+        torso_alpha: float = 0.50,
+        smooth_alpha: float = 0.35,
+    ):
+        """Bidirectional C² joint smoothing + 7-DoF nullspace (desk elbow-up + torso repulsion + swivel smoothness)
+        re-projection on (B, T, n) sequences. Leaves `_dls` and `_dls_fast` untouched.
+        Returns (q_pol (B, T, n), pe (B, T), red (B, T))."""
+        B, T, nj = q_seq.shape
+        q = q_seq.to(dtype=DT, device=DEV).clone()
+        Tf = T_tgt.to(dtype=DT, device=DEV).reshape(B * T, 4, 4)
+        tgt_p, tgt_R = Tf[:, :3, 3], Tf[:, :3, :3]
+        W, eye = self._dls_consts(lam)
+        ch = self.chain
+        ee = ch._serial_eef_frame_idx
+        rev, axes = self._elbow_meta()
+        zs = (
+            None
+            if z_safe is None
+            else torch.as_tensor(z_safe, dtype=DT, device=DEV).view(-1, 1).expand(B, T).reshape(-1)
+        )
+        for _ in range(rounds):
+            if T > 2:
+                for _ in range(smooth_passes):
+                    sm = q.clone()
+                    sm[:, 1:-1] = 0.5 * q[:, 1:-1] + 0.25 * (q[:, :-2] + q[:, 2:])
+                    q = torch.clamp(sm, self.lo, self.hi)
+            q_ref = q.reshape(B * T, nj)
+            qf = q_ref.clone()
+            for _ in range(iters):
+                allT = ch.forward_kinematics_tensor(qf)
+                Te = allT[ee]
+                e6 = torch.cat(
+                    [tgt_p - Te[:, :3, 3], log3_batch(torch.bmm(tgt_R, Te[:, :3, :3].transpose(1, 2)))], -1
+                ).unsqueeze(-1)
+                J = ch.jacobian_tensor(qf, all_transforms=allT)
+                JT = J.transpose(1, 2)
+                A = torch.bmm(J, JT) + W
+                dq = torch.bmm(JT, torch.linalg.solve_ex(A, e6, check_errors=False)[0])
+                if len(rev) >= 5:
+                    g = self._nullspace_grad(
+                        allT,
+                        rev,
+                        axes,
+                        qf.shape,
+                        z_safe=zs,
+                        torso_repel=torso_repel,
+                        elbow_alpha=elbow_alpha,
+                        torso_alpha=torso_alpha,
+                    )
+                    if T > 2 and smooth_alpha > 0.0:
+                        g = g + smooth_alpha * (q_ref - qf)
+                    Nproj = eye - torch.bmm(JT, torch.linalg.solve_ex(A, J, check_errors=False)[0])
+                    dq = dq + torch.bmm(Nproj, g.unsqueeze(-1))
+                qf = torch.clamp(qf + dq.squeeze(-1), self.lo, self.hi)
+            q = qf.view(B, T, nj)
+        qf, pe, red, _ = self._dls_body(Tf, 4, lam, 0.0, q.reshape(B * T, nj), W, eye)
+        return qf.view(B, T, nj), pe.view(B, T), red.view(B, T)
 
     GRAPH_MIN_HITS = 3  # capture a shape on its 3rd use (warm-up + capture ≈ 3 eager passes)
     GRAPH_MAX = 64  # LRU cap on cached graphs per IK (each graph exec also holds driver memory outside torch)

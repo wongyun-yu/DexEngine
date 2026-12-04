@@ -139,10 +139,16 @@ def ref_dir(tree: Path, main: Path | None = None) -> Path:
     return records.log_dir(True, P.run_root_of(main if main is not None else P.data_root_of(tree), tree))
 
 
-def dryrun(tree: Path, tokens: list[str], alias: str, log: Path, launch_args=()) -> None:
+def dryrun(tree: Path, tokens: list[str], alias: str, log: Path, run_folder: Path, launch_args=()) -> None:
     """Dump launch of the canonical entry (DUMP_ONLY=1: the trainer argv + env dumps a record session replays, no
-    preflight, nothing started); `launch_args` follow the run name (e.g. `--set field=value`)."""
-    cmd = ["env", *tokens, "DUMP_ONLY=1", "bash", "scripts/stage3_rl.sh", alias, *launch_args]
+    preflight, nothing started). `run_folder` = the trained run's folder (the checkpoints' parent): its switches come
+    first (dexengine.rl.cell_session.record_switch_args — the training's record, as the judge's); `launch_args` follow.
+    A `--set` of a switch in them must equal the record's value (the launcher dies otherwise: a checkpoint runs under
+    the switches it was trained with); what a record session changes goes through the call's context switches."""
+    from dexengine.rl import cell_session as CR  # noqa: PLC0415 — lazy: rl imports site modules at load
+
+    cmd = ["env", *tokens, "DUMP_ONLY=1", "bash", "scripts/stage3_rl.sh", alias]
+    cmd += [*CR.record_switch_args(run_folder), *launch_args]
     with open(log, "w") as f:
         f.write("# " + shlex.join(cmd) + "\n")
         f.flush()
@@ -185,7 +191,7 @@ def stage1(a, cell: dict, clips: list[str], level: int) -> Path:
         FROZEN_REPLAY_ITER=cell["iter"],
         DEXENGINE_TRAJ_RECORD=d / "rollouts.npz",
     )
-    dryrun(a.tree, tok, alias, d / "dryrun.out")
+    dryrun(a.tree, tok, alias, d / "dryrun.out", cell["folder"])
     dump = ref_dir(a.tree, a.main) / f"{alias}_frozenreplay_train.log"
     CLA.session(a.tree, a.gpu, ["--stage", "record", "--dump", str(dump)], d / "session.log", "[TRAJ_REC] DONE")
     TK.require_mark(d / "session.log")

@@ -105,6 +105,11 @@ def _stale_judge_reason(
 ) -> str | None:
     """The reason (string) when a rejection row was judged on an old judge input, else None. Not called for
     ADOPTED."""
+    t23, st23, _ = JUDGE_INPUT_EVENTS["D23_f0"]
+    if status in ("HELD", "SOURCE_DEFECT"):
+        if status == st23 and t_led < t23:
+            return "stale_judge:D23(before the f0 layout)"
+        return None
     dzj = dz_judged if dz_judged is not None else "-5.5"  # no marker = the single default layer before D17
     if dzj != dz_policy:
         return f"stale_judge:dz({dzj}≠{dz_policy})"
@@ -118,9 +123,6 @@ def _stale_judge_reason(
     t22, sc22, _ = JUDGE_INPUT_EVENTS["D22"]
     if scene == sc22 and t_led < t22:
         return "stale_judge:D22(before the desk box)"
-    t23, st23, _ = JUDGE_INPUT_EVENTS["D23_f0"]
-    if status == st23 and t_led < t23:
-        return "stale_judge:D23(before the f0 layout)"
     return None
 
 

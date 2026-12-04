@@ -79,15 +79,6 @@ CC BY-NC 4.0) and the tracking rewards (terms and weights), terminations and PPO
 ([`ManipTrans/ManipTrans`](https://github.com/ManipTrans/ManipTrans), GPL-3.0). No code of either project is in this
 repository: the implementation here is written independently from the published methods.
 
-### Baselines and policy tools (`experiments/`)
-
-| Item | Upstream | Terms | In this repository |
-|---|---|---|---|
-| DexMachina baseline | [`MandiZhao/dexmachina`](https://github.com/MandiZhao/dexmachina) and its simulator [`Genesis`](https://github.com/Genesis-Embodied-AI/Genesis) | MIT; Apache-2.0 | patch files (`experiments/baselines/dexmachina/patches/`) whose context lines are upstream code; the baseline runs from its own checkout |
-| ManipTrans, SPIDER, FDR, CHORD baselines | their own repositories | their own licences | wrappers and input preparation only; each baseline runs from its own checkout |
-| Weight EMA of the diffusion policy (`experiments/policies/dp/train_ema.py`) | [`real-stanford/diffusion_policy`](https://github.com/real-stanford/diffusion_policy) `EMAModel` | MIT | the same update rule and defaults, written for LeRobot |
-| Policy-server wire format (`experiments/policies/dp/server.py`) | [`NVIDIA/Isaac-GR00T`](https://github.com/NVIDIA/Isaac-GR00T) policy server | Apache-2.0 | the message format only; no Isaac-GR00T code is imported |
-
 ## 2. Robot, hand and scene assets
 
 A file the manufacturer publishes is not in this repository. `python -m dexengine.robots.vendor fetch` downloads it
@@ -100,14 +91,14 @@ the arm and hand they combine.
 | Asset | Source | In this repository | Terms |
 |---|---|---|---|
 | RB-Y1 arm and body URDF and meshes | Rainbow Robotics [`rby1-sdk`](https://github.com/RainbowRobotics/rby1-sdk) `models/rby1a/urdf/`, commit `60a97d6c` | no (fetched) | Apache-2.0 |
+| RB-Y1 arm joint motor profiles (public plant armature and Coulomb/viscous friction) | Rainbow Robotics [`rby1-sim-isaac`](https://github.com/RainbowRobotics/rby1-sim-isaac) `src/motor_profiles.py` | yes (values in `configs/rl/arm_plant_rby1.yaml`) | Apache-2.0 |
 | Sharpa Wave hand URDF, MJCF and meshes | Sharpa [`sharpa-urdf-usd-xml`](https://github.com/sharpa-robotics/sharpa-urdf-usd-xml) `wave_01/`, commit `6eea427e` | no (fetched, with that repository's `LICENSE.txt` and `NOTICE.txt`) | Apache-2.0 |
 | Tesollo DG-5F-S hand URDF and meshes | Tesollo [`dg5f_s_ros2`](https://github.com/tesollodelto/dg5f_s_ros2) `dg5f_s_description/`, commit `284501f7` | no (fetched) | BSD-3-Clause |
 | Wuji Hand 2 hand meshes | Wuji Technology [`wuji-description`](https://github.com/wuji-technology/wuji-description) `hand2/hand2_beta2/body/`, release v2026.8.14 (`06e5f14c`) | no (fetched) | MIT |
-| Wuji Hand 2 URDFs as mounted on RB-Y1, the adapter parts between the arm flange and the hand (wrist adapter, mount flange), and the wrist frames | hand kinematics and inertia from `wuji-description`; the wrist adapter and the mount flange correspond to the Hand 2 attachment parts Wuji publishes under MIT (`wuji-description` `hand2/hand2_2/attachment/`) and are credited to Wuji; the mount placement and the wrist frames from the hardware setup | yes, `assets/robots/vendor/wuji2/`, with `wuji-description`'s MIT notice in `assets/robots/vendor/wuji2/LICENSE` | MIT for the vendor hand data (kinematics, inertia, meshes) and the adapter parts; repository licence for the wrist frames and the mount placement |
+| Wuji Hand 2 URDFs as mounted on RB-Y1, the adapter parts between the arm flange and the hand, and the wrist frames | the hardware setup; hand kinematics and inertia from `wuji-description` | yes, `assets/robots/vendor/wuji2/`, with `wuji-description`'s MIT notice in `assets/robots/vendor/wuji2/LICENSE` | MIT for the vendor hand data (kinematics, inertia, meshes); repository licence for the adapter parts, the wrist frames and the mount |
 | XHand Pro hand URDF and meshes | a third-party public repository, [`lixiaolong04/rotate_dexgen`](https://github.com/lixiaolong04/rotate_dexgen) `assets/xhand_green/`, commit `28a7a242` (not the maker's release; byte-identical to the files this project used) | no (fetched) | no separate notice for these files; the repository `LICENSE` at that commit applies: Apache-2.0, Copyright 2025 Sharpa Group (sha256 `ecb5a318c68e023cc889f11232c43c1e3a865cfd29a4359043229f47a1392c2b`) |
 | ZED Mini camera mesh (head camera of every robot body and of the render body) | Stereolabs [`zed-ros2-description`](https://github.com/stereolabs/zed-ros2-description) `meshes/zedm.stl`, commit `449eef95` | no (fetched) | Apache-2.0 |
-| Hand scene blocks of the DG-5F-S and the Wuji Hand 2 (`assets/robots/hands/{dg5f_s,wuji2}/scene_blocks/`: the hand body tree with its joints, inertia and mesh references) | built by this project from the vendor URDFs above (Tesollo `dg5f_s_ros2`; `wuji-description` and the mounted Wuji Hand 2 URDFs) | yes, each folder with its vendor's notice in `scene_blocks/LICENSE` (Tesollo's BSD-3-Clause for the DG-5F-S, Wuji's MIT for the Wuji Hand 2) | BSD-3-Clause (DG-5F-S blocks); MIT (Wuji Hand 2 blocks) |
-| Arm collision proxies, rig placements (`retarget_prior.yaml`), the head camera link (`assets/robots/head_cameras/zed_camera_link.xml`: placement, and the ZED Mini datasheet mass) | this project | yes | repository licence |
+| Arm collision proxies, scene blocks, rig placements (`retarget_prior.yaml`), the head camera link (`assets/robots/head_cameras/zed_camera_link.xml`: placement, and the ZED Mini datasheet mass) | this project | yes | repository licence |
 | Willow desk | not in the repository: `python -m dexengine.robots.vendor fetch` (the same as `python -m dexengine.record.looks.look_d --mirror`) downloads `Assets/ArchVis/Commercial/Tables/Willow.usd` and its 7 textures from NVIDIA's S3 into the local look mirror; the code pins their sha256 (`dexengine.record.looks.look_assets.WILLOW_SHA256`) | no | **NVIDIA terms: not redistributed — each user downloads it from NVIDIA under NVIDIA's terms.** Every scene uses it; a missing or changed file stops the run (`look_assets.willow_usd`) |
 
 ## 3. Assets fetched at run time (not in the repository)
@@ -126,7 +117,6 @@ dataset-derived files, each under the terms of its dataset:
 
 | File | Derived from | Content |
 |---|---|---|
-| `tests/data/golden/carry_cases.npz` | HOT3D, OakInk2 | six clips' object poses over the carry interval and the objects' convex parts (test fixture) |
 | `configs/datasets/hot3d_up_level.tsv` | HOT3D | per-recording table-plane fit (two slopes, tilt, residuals) |
 | `configs/datasets/oakink2_lever_rigid.tsv`, `configs/datasets/artic_ranges.json` | OakInk2 | per-clip part offsets and measured articulation ranges |
 | `dexengine/data/oakink2/part_kinds.py` | OakInk2 | the part ids of the objects and their parent parts (a table in code) |
@@ -142,8 +132,8 @@ dataset-derived files, each under the terms of its dataset:
 | TACO | CC BY 4.0 (TACO README, github.com/Satorinal/TACO); attribution: TACO, Liu et al., CVPR 2024. The release ships three TACO-derived inputs the public code cannot rebuild (`configs/release/shipped_inputs.tsv`): `taco_source` — object trajectories and grasp assignment from an earlier processing of the official `Object_Poses` (world frame lowered to the table per capture session, resampled to the 50 Hz output grid; at the same timestamps they differ from the official tracks by p99 12.2 mm, and that processing is not recoverable), `taco_convex` — convex parts of the object meshes (CoACD), `taco_meshes` — the object meshes in metres |
 | OakInk2 | CC BY-SA 4.0 (the licence field of the authors' dataset card on Hugging Face, `kelvin34501/OakInk-v2`; the project site and the GitHub repository state none) |
 | HO-Cap | CC BY 4.0 |
-| HRDexDB | CC BY-NC 4.0 (dataset card, `HRDexDB/HRDexDB`) |
-| DexCanvas | ODbL 1.0 (dataset card, `Dex-GEM/DexCanvas`): a derived database is shared under the same licence |
+| HRDexDB | CC BY-NC 4.0 (dataset card, `JongbinLim/HRDexDB`) |
+| DexCanvas | ODbL 1.0 (dataset card, `DEXROBOT/DexCanvas`): a derived database is shared under the same licence |
 | MANO hand model (`MANO_RIGHT.pkl`, `MANO_LEFT.pkl`) | MANO licence ([mano.is.tue.mpg.de](https://mano.is.tue.mpg.de)): non-commercial research use, not redistributable — each user downloads it; place it in `<data root>/data/body_models/mano/` |
 
 ## 5. Runtime dependencies

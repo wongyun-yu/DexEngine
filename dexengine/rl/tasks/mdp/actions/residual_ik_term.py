@@ -10,6 +10,7 @@ import isaaclab.utils.math as math_utils
 from isaaclab.managers.action_manager import ActionTerm
 
 from dexengine.rl.tasks import env_flags, hooks
+from dexengine.rl.tasks.mdp.actions import arm_plant
 from dexengine.rl.tasks.mdp.actions.arm_ik import (
     ArmIKFingersPositionAction,
     ArmIKFingersPositionActionCfg,
@@ -284,6 +285,11 @@ class ResidualArmIKAction(
                 flush=True,
             )
             self._arm_ff = False
+        # Identified arm plant (switch arm_plant, arm_plant.py): None with the default (ideal) plant, and then nothing
+        # in the feed-forward below changes.
+        self._arm_plant = arm_plant.for_term(self._env, self._side_rb, self._arm_ff)
+        self._arm_plant_obs = env_flags.get("DEXENGINE_ARM_PLANT_OBS") == "1"
+        self._arm_plant_obs_reset_seen = False
         self._ff_arm_all_ids = None  # all 14 arm joint ids (gravity comp)
         self._ff_vel_ids = None  # THIS side's 7 arm ids, ordered to match the IK cache columns
         self._ff_warned = False  # one-shot: FF enabled but prerequisites missing

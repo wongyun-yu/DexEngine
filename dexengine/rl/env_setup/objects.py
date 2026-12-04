@@ -11,6 +11,7 @@ from dexengine.placement.coords import (
 )  # home of the empty-slot hidden z (imports without Isaac; the same value as the collection form)
 from dexengine.rl.env_setup.object_mass import object_collision_props, object_rigid_props
 from dexengine.rl.tasks import env_flags
+from dexengine.rl.tasks.scene.collision_groups import require_env_groups
 
 
 def abspath_multi(p):
@@ -195,6 +196,8 @@ def _stand_static_bodies(cfg, ctx_label, RigidObjectCfg, _cp, _exv, _oh, _su, se
         )
         rows.append({"name": r["name"], "obj_id": r["obj_id"], "source": r["source"], "usd": usd})
     cfg.all_obj_bodies = rows
+    if rows:
+        require_env_groups(cfg)
     print(f"{_cp.ALL_OBJ_TAG} static bodies stood {len(rows)} · {ctx_label}", flush=True)
 
 

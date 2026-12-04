@@ -7,7 +7,7 @@ A launch is one run name plus a side (right|left = one hand, both = bimanual), t
   smoke   64-env 1-iteration boot check
   judge   fresh-process judge of one checkpoint (the paper's clip acceptance; `dexengine.rl.judge`)
   render  dump only: the frozen point of finished bimanual checkpoints (`render_ckpts`, read from `render_rundir`)
-          for a record session (the E5 closed-loop evaluation, experiments.sim_eval)
+          for a record session (or external closed-loop evaluation plugin)
   replay  dump only: the kinematic replay scene of each clip for the record render (scripts/stage4_record.py)
 The RL launcher starts no drawing process: render, replay and the one-hand judge's FROZEN_RENDER_OUT write dumps
 (DUMP_ONLY=1 or DRYRUN=1) that a record session replays (DRAW_MODES_DUMP_ONLY); started for real they die. Removed
@@ -36,9 +36,63 @@ MODES = ("train", "smoke", "judge", "render", "replay")
 OUT_SUFFIX = {"train": "", "smoke": "_smoke", "judge": "_frozenreplay", "render": "_render", "replay": "_replay"}
 #: Environment keys that select a mode in a recorded launch line (one at most).
 _MODE_KEYS = ("SMOKE", "FROZEN_REPLAY_CKPT", "RENDER_ONLY")
+
+#: Non-recipe, non-DEXENGINE_* uppercase keys accepted from a launch environment or `--set KEY=VALUE`.
+LAUNCH_INPUT_KEYS = frozenset(
+    {
+        "SIDE",
+        "GPU",
+        "ARM",
+        "HAND",
+        "SEQ_DIR",
+        "EXTRA",
+        "SMOKE",
+        "FROZEN_REPLAY_CKPT",
+        "FROZEN_REPLAY_NE",
+        "FROZEN_REPLAY_EVALS_PER_CLIP",
+        "FROZEN_REPLAY_ITER",
+        "RENDER_ONLY",
+        "RENDER_RUNDIR",
+        "RENDER_OUT_DIR",
+        "FROZEN_RENDER_OUT",
+        "WANDB_GROUP",
+        "DRYRUN",
+        "DUMP_ONLY",
+        "BI_NEED_MIB",
+        "BI_RENDER_NEED_MIB",
+        "MPS_WORKERS",
+    }
+)
+
+
+def validate_set_key(key: str) -> None:
+    """Reject unknown `--set KEY=VALUE` names (both lowercase switches and uppercase recipe/launch keys)."""
+    from dexengine.rl.launch.recipe import columns
+    from dexengine.rl.tasks import switches
+
+    if not key:
+        raise RecipeError("--set needs a non-empty key")
+    if key != key.upper():
+        if key not in switches.FIELDS:
+            raise RecipeError(f"--set {key}: not a switch (fields: {', '.join(switches.FIELDS)})")
+        return
+    if key.startswith("DEXENGINE_"):
+        return
+    knobs = set().union(*columns().values())
+    if key in knobs or key in LAUNCH_INPUT_KEYS:
+        return
+    if key.lower() in switches.FIELDS:
+        raise RecipeError(f"--set {key}: switches are lowercase — use --set {key.lower()}=…")
+    raise RecipeError(
+        f"--set {key}: unknown launch key "
+        "(not a recipe knob in configs/rl/recipe.yaml, DEXENGINE_* env, or launch input)"
+    )
 #: Modes whose trainer process is a training or judging entry: their dry run (DRYRUN=1) also starts each trainer
 #: process once in its preflight mode (`process.preflight`). A render or replay dry run writes its dumps only.
 PREFLIGHT_MODES = ("train", "smoke", "judge")
+#: Modes that relaunch a finished run (its judges, the record render and the replay dumps): they take the training
+#: run's switches record (--switches-from, dexengine.rl.cell_session.record_switch_args). Every mode but training.
+RECORD_MODES = ("judge", "render", "replay")
 #: Inputs only the judge mode consumes (the trajectory record hook of the judge loop, the frozen-render dump).
 _JUDGE_ONLY_ENV = ("DEXENGINE_TRAJ_RECORD", "FROZEN_RENDER_OUT")
 #: Why a drawing mode is dump-only (the error of a real launch).
@@ -86,7 +140,7 @@ class Request:
     mps_workers: int | None = None  # None -> DEFAULT_TRAIN_MPS_WORKERS for single-GPU train, else 1
     mps_workers_explicit: bool = False  # True when caller explicitly passed MPS_WORKERS / --mps-workers
     mps_workers_resolved: bool = False  # True once live VRAM / manifest W selection is locked for this run
-    switches_from: str = ""  # judge/render: the training run's switches record
+    switches_from: str = ""  # judge/render/replay (a relaunch of a finished run): the training run's switches record
     root: Path = REPO_ROOT  # code tree the trainer runs from (its logs/ and overfit/ live here)
 
     def __post_init__(self):
@@ -120,8 +174,11 @@ class Request:
             raise RecipeError("render mode is bimanual only (one-hand judged rollouts render with frozen_render_out)")
         if self.mode == "render" and not self.render_ckpts:
             raise RecipeError("render mode needs checkpoint names (RENDER_ONLY=<agent_N.pt …>)")
-        if self.switches_from and self.mode not in ("judge", "render"):
-            raise RecipeError("switches_from (--switches-from) is a judge or render input: the training run's switches")
+        if self.switches_from and self.mode not in RECORD_MODES:
+            raise RecipeError(
+                f"switches_from (--switches-from) is an input of a relaunch of a finished run {RECORD_MODES}: the "
+                f"training run's switches (mode {self.mode!r})"
+            )
         if self.render_rundir and self.mode != "render":
             raise RecipeError("render_rundir (RENDER_RUNDIR) is only read by the render mode")
         if self.frozen_render_out and (self.path != "uni" or self.mode != "judge"):

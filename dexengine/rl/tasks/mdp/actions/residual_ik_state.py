@@ -155,10 +155,57 @@ class ResidualStateMixin:
         f = torch.minimum(tm._abs_frames(frame_steps), cache_len_t[clip_ids] - 1).clamp(min=0)
         return cache_all[clip_ids, f]
 
+    def _arm_plant_obs_tensor(self) -> torch.Tensor:
+        """(N, 5·na) arm plant state under DEXENGINE_ARM_PLANT_OBS: [q-q_ref, qd, q_path-q, qd_path, q_cmd-q].
+
+        Returns zeros only during the pre-reset ObservationManager shape probe (before reset_arm loads the IK cache).
+        After reset or on any cache-width mismatch, raises RuntimeError rather than training on a dead zero token.
+        """
+        N = self.num_envs
+        na = len(self._inner._arm_joint_ids)
+        side = self._side_rb
+        cache_all = getattr(self._env, f"_arm_ik_cache_all_{side}", None)
+        cache_len = getattr(self._env, f"_arm_ik_cache_all_len_{side}", None)
+        if cache_all is None or cache_len is None:
+            if not getattr(self, "_arm_plant_obs_reset_seen", False) and not hasattr(
+                self._env, f"_arm_ik_cache_{side}"
+            ):
+                return torch.zeros(N, 5 * na, device=self.device)
+            raise RuntimeError(
+                f"[ARM_PLANT_OBS] side={side} missing all-frame arm IK cache after env reset "
+                f"(_arm_ik_cache_all_{side}={None if cache_all is None else tuple(cache_all.shape)}, "
+                f"len={cache_len is not None}, expected width {na})"
+            )
+        if cache_all.shape[-1] != na:
+            raise RuntimeError(
+                f"[ARM_PLANT_OBS] side={side} arm IK cache width {cache_all.shape[-1]} != arm joints {na} "
+                f"(_arm_ik_cache_all_{side} shape={tuple(cache_all.shape)})"
+            )
+        robot = self._inner._asset
+        arm_ids = self._inner._arm_joint_ids
+        q = robot.data.joint_pos[:, arm_ids]
+        qd = robot.data.joint_vel[:, arm_ids]
+        q_cmd = robot.data.joint_pos_target[:, arm_ids]
+        tm = self._traj_mgr
+        elen = self._env.episode_length_buf
+        f = tm.side_abs_frames(side, elen, clamp=True) if hasattr(tm, "side_abs_frames") else tm._abs_frames(elen)
+        cids = tm.clip_ids
+        f = torch.minimum(f, cache_len[cids] - 1).clamp(min=0)
+        q_ref = cache_all[cids, f]
+        plant = getattr(self, "_arm_plant", None)
+        if plant is not None and side in plant.path and plant.path[side].started:
+            q_path = plant.path[side].p
+            qd_path = plant.path[side].v
+        else:
+            q_path = q
+            qd_path = torch.zeros_like(qd)
+        return torch.cat([q - q_ref, qd, q_path - q, qd_path, q_cmd - q], dim=-1)
+
     def arm_joint_obs(self) -> torch.Tensor:
-        """(N, 2·nw) policy observation under DEXENGINE_ARM_JOINT_RESIDUAL: arm joints minus the reference arm joints of
-        the current frame, then arm joint velocities. Zeros before the arm cache exists (observation-manager shape probe
-        at env construction); after the first action step a missing cache dies in _arm_ref_q."""
+        """(N, 2·nw) policy observation under DEXENGINE_ARM_JOINT_RESIDUAL, or (N, 5·na) full arm + CommandPath +
+        in-flight target state under DEXENGINE_ARM_PLANT_OBS."""
+        if getattr(self, "_arm_plant_obs", False):
+            return self._arm_plant_obs_tensor()
         N = self.num_envs
         ids = getattr(self._env, f"_arm_ik_joint_ids_{self._side_rb}", None)
         if self._arm_q_target is None and (
@@ -213,6 +260,29 @@ class ResidualStateMixin:
         ref = tm.get_wrist_pos_w(torch.zeros_like(self._env.episode_length_buf), side=self._side_rb)
         return pos[ids] - ref[ids] - self._env.scene.env_origins[ids]
 
+    def _kinematic_ik_seed(self) -> torch.Tensor:
+        """Open-loop IK seed q_ref(t + lookahead) from the all-frame arm IK cache (fallback: previous arm target)."""
+        side = self._side_rb
+        cache_all = getattr(self._env, f"_arm_ik_cache_all_{side}", None)
+        cache_len = getattr(self._env, f"_arm_ik_cache_all_len_{side}", None)
+        if (
+            cache_all is None
+            or cache_len is None
+            or cache_all.shape[-1] != 7
+            or getattr(self, "_traj_mgr", None) is None
+        ):
+            return self._inner._prev_arm_targets
+        tm = self._traj_mgr
+        frame_ids = self._wrist_frame_ids()
+        f = (
+            tm.side_abs_frames(side, frame_ids, clamp=True)
+            if hasattr(tm, "side_abs_frames")
+            else tm._abs_frames(frame_ids)
+        )
+        cids = tm.clip_ids
+        f = torch.minimum(f, cache_len[cids] - 1).clamp(min=0)
+        return cache_all[cids, f]
+
     def apply_actions(self) -> None:
         """Delegate to inner action term for simulation writes (fusing lead FF into arm IK when active)."""
         lead_dq = None
@@ -221,9 +291,21 @@ class ResidualStateMixin:
             and self._ff_mode in ("lead", "lead2")
             and not self._arm_joint_res
             and not getattr(self._inner, "_park", False)
+            and getattr(self, "_arm_plant", None) is None  # the plant reads its command from this target: no lead
         ):
             lead_dq = self._compute_fused_lead_dq()
-        if lead_dq is not None:
+        plant = getattr(self, "_arm_plant", None)
+        if (
+            plant is not None
+            and not self._arm_joint_res
+            and not getattr(self._inner, "_park", False)
+            and self._side_rb in plant.model
+        ):
+            # Identified compliant arm plant: solve clamped open-loop kinematic IK from q_ref(t + lookahead) rather
+            # than 1-step DLS linearized at the lagging physical joint state q_actual (which blows up OOB/singularity
+            # errors under 150-350 ms impedance lag).
+            self._inner.apply_actions(kin_ik=(plant.model[self._side_rb], self._kinematic_ik_seed()))
+        elif lead_dq is not None:
             self._inner.apply_actions(lead_dq=lead_dq)
         else:
             self._inner.apply_actions()
@@ -237,8 +319,11 @@ class ResidualStateMixin:
 
     def reset(self, env_ids: Sequence[int] | None = None) -> None:
         """Reset action buffers and delegate to inner action term."""
+        self._arm_plant_obs_reset_seen = True
         # Reset inner action term (handles arm targets, finger targets)
         self._inner.reset(env_ids)
+        if getattr(self, "_arm_plant", None) is not None:  # identified arm plant: reference at the reset target
+            self._arm_plant.reset(self._inner._asset, env_ids)
 
         # Reset our own buffers
         if env_ids is None:

@@ -182,7 +182,7 @@ def _parser():
         "--bake-from",
         type=Path,
         default=None,
-        help="v4 only: instead of baking, the bake files of this v2 shadow as they are (experiments.real_kit.v4.bake; "
+        help="v4 only: instead of baking, reuse the bake files of this v2 shadow as they are ("
         "required with AUG_V4=1)",
     )
     return ap

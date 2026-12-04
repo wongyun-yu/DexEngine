@@ -4,7 +4,7 @@
 # Environment names stage 2 refuses (rc 2, even when empty): inputs that became options (--help). The one list — stage 2
 # checks it before parsing, and a caller's guard checks the same list
 # before they launch anything.
-STAGE2_REFUSED_ENV=(DEXENGINE_BAKE_NPAR DEXENGINE_BAKE_CPU DEXENGINE_CROSS_REPAIR RETIME_SAFETY RETIME_MAX_STRETCH
+STAGE2_REFUSED_ENV=(DEXENGINE_BAKE_NPAR DEXENGINE_BAKE_CPU DEXENGINE_CROSS_REPAIR RETIME_SAFETY RETIME_MAX_STRETCH RETIME_ARM_PATH
                     JUDGE_EXTRA DEXENGINE_ACTIVE_SIDES CLIPS_ALLOW_NONCANDIDATE LEDGER_KEY_ALLOW_MISMATCH
                     STAGE2_RESUME_NO_RUN_ENV DEXENGINE_PLACE_RESELECT)
 
@@ -250,6 +250,7 @@ ground_retry_run_env() {
 # (max_rounds 1): still UNPROVEN at the larger budget stays UNPROVEN (terminal, ledger_states). Marker on every run that
 # reaches the status ledger: [RETRY_BUDGET] r1 exhaust_max=<budget> n=<targets> (n=0 included). Uses _S2_ARGV OUT TAG.
 ground_d37_round() {
+  [ "${DEXENGINE_SKIP_D37_RETRY:-0}" = 1 ] && return 0
   local d=$OUT/d37 n rtag x skip=0 rc a=()
   python3 -m dexengine.placement.judge.retry plan --chunk "$OUT" --tag "$TAG" --out-dir "$d" | tee -a "$OUT/summary.txt"
   [ "${PIPESTATUS[0]}" = 0 ] || { echo "[RETRY_BUDGET] ✗ D37 targets of $OUT could not be read" >&2; return 2; }
@@ -264,7 +265,7 @@ ground_d37_round() {
     esac
   done
   echo "[RETRY_BUDGET] round: $n clips → chunk $rtag (log $OUT/d37_round.log)"
-  bash "$_S2_REPO/scripts/stage2_ground.sh" "${a[@]}" --clips "$d/targets.txt" --tag "$rtag" \
+  bash "$_S2_REPO/scripts/stage2_ground.sh" "${a[@]}" --skip-f0 --clips "$d/targets.txt" --tag "$rtag" \
     --retry-budget "$d/retry.json" --exhaust-resume "$d/resume.tsv" > "$OUT/d37_round.log" 2>&1
   rc=$?
   grep -a '^\[RETRY_BUDGET\]\|^  \[status\] \[JUDGE_BUDGET\]' "$OUT/d37_round.log" | tail -n 3 | sed 's/^/  [d37] /'

@@ -1,0 +1,31 @@
+# Realistic public finger-drive parameters for Sharpa Wave (approximated from wuji2 dimensionless ratios):
+# used when finger_plant = identified (dexengine/rl/tasks/scene/finger_plant.py).
+#
+# Scales kd/kp = 0.035 s, armature = 0.0005 kg m^2, and friction_nm ~= 0.004 * kp (~0.23 deg deadband)
+# across each joint's nominal hand stiffness. Units: N m, rad, s, kg m^2 (RIGHT joint names; mirrored to left).
+physics_dt: 0.01
+kd_over_kp_s: 0.035
+armature: 0.0005
+joints:
+  right_thumb_CMC_FE: {kp: 13.0, friction_nm: 0.052}
+  right_thumb_CMC_AA: {kp: 13.0, friction_nm: 0.052}
+  right_thumb_MCP_FE: {kp: 8.0, friction_nm: 0.032}
+  right_thumb_MCP_AA: {kp: 8.0, friction_nm: 0.032}
+  right_thumb_IP: {kp: 3.0, friction_nm: 0.012}
+  right_index_MCP_FE: {kp: 8.0, friction_nm: 0.032}
+  right_index_MCP_AA: {kp: 8.0, friction_nm: 0.032}
+  right_index_PIP: {kp: 3.0, friction_nm: 0.012}
+  right_index_DIP: {kp: 1.5, friction_nm: 0.006}
+  right_middle_MCP_FE: {kp: 8.0, friction_nm: 0.032}
+  right_middle_MCP_AA: {kp: 8.0, friction_nm: 0.032}
+  right_middle_PIP: {kp: 3.0, friction_nm: 0.012}
+  right_middle_DIP: {kp: 1.5, friction_nm: 0.006}
+  right_ring_MCP_FE: {kp: 8.0, friction_nm: 0.032}
+  right_ring_MCP_AA: {kp: 8.0, friction_nm: 0.032}
+  right_ring_PIP: {kp: 3.0, friction_nm: 0.012}
+  right_ring_DIP: {kp: 1.5, friction_nm: 0.006}
+  right_pinky_CMC: {kp: 3.0, friction_nm: 0.012}
+  right_pinky_MCP_FE: {kp: 8.0, friction_nm: 0.032}
+  right_pinky_MCP_AA: {kp: 8.0, friction_nm: 0.032}
+  right_pinky_PIP: {kp: 3.0, friction_nm: 0.012}
+  right_pinky_DIP: {kp: 1.5, friction_nm: 0.006}

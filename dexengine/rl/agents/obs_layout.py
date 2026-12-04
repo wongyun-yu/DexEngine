@@ -65,7 +65,7 @@ def _structured_obs_slices(raw_env):
             pp = 18 + 2 * n_fing
             pa += rng[:pp]  # q(9+F) + dq(6+F) + gravity(3)
             tr += rng[pp:]  # wrist tracking(21) + tip tracking(9T)
-        elif name in ("last_base_action", "actions"):
+        elif name in ("last_base_action", "actions", "arm_joint"):
             pa += rng
         elif name == "object_state":
             assert n_tips is not None, "[STRUCTURED] object_state precedes hand term"
@@ -237,6 +237,10 @@ def _token_obs_slices(raw_env):
         n_tips=n_tips,
         n_obj_extra=_oe,
     )
+    if "arm_joint" in starts:
+        _a0, _an = starts["arm_joint"]
+        toks["arm_joint"] = list(range(_a0, _a0 + _an))
+        print(f"  [TOKEN] arm_joint: arm-joint token {_an} dims", flush=True)
     covered = sorted(sum(toks.values(), []))
     assert covered == list(range(total)), "[TOKEN] token slices do not exactly cover the obs"
     print(

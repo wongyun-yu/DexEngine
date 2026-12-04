@@ -108,6 +108,16 @@ class RewardPower(_BimanualRewardBase):
     Penalizes excessive actuation effort across all joints.
     """
 
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedEnv):
+        from dexengine.rl.tasks.mdp.actions import arm_plant as _AP
+
+        if _AP.enabled() and float(getattr(cfg, "weight", 0.0)) != 0.0:
+            raise ValueError(
+                "[RewardPower] incompatible with DEXENGINE_ARM_PLANT=real_impedance: applied_torque reflects "
+                "synthetic PD + explicit effort targets; strip power/power_left (--strip_power_reward 1)"
+            )
+        super().__init__(cfg, env)
+
     def __call__(self, env: ManagerBasedEnv, k: float = 10.0, side: str = "both") -> torch.Tensor:
         def _side_power(s: str) -> torch.Tensor:
             hand = env.scene[f"{s}_hand"]

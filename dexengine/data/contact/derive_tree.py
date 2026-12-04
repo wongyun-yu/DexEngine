@@ -104,6 +104,63 @@ class _MapInputs(NamedTuple):
     P: int
     place: object
     base_place: object
+    qb_raw: np.ndarray
+
+
+def _apply_f0_sep(tree: Path, base_tree: Path, ti: dict, base_ti: dict, qb: np.ndarray) -> np.ndarray:
+    """Apply declared f0 Rule 1d (`repair_sep`) object separation moves to `qb` so G2 rigidity compares against the
+    exact f0-separated reference that bake consumed. Never loosens RESID_MAX_MM and never double-applies if
+    `base_tree` already carries `F0_OBJ_WINDOW.json["sep"]`."""
+    from dexengine.placement.judge.f0_key import OBJ_WINDOW_MARKER  # noqa: PLC0415
+    from dexengine.retarget.f0 import repair_sep as RSEP  # noqa: PLC0415
+
+    # Guard: if base_tree itself already carries the written sep move, do not apply a second time.
+    base_mk = base_tree / OBJ_WINDOW_MARKER
+    if base_mk.is_file():
+        try:
+            if RSEP.SEP_FIELD in json.loads(base_mk.read_text()):
+                return qb
+        except (OSError, ValueError):
+            pass
+
+    mk = tree / OBJ_WINDOW_MARKER
+    if not mk.is_file():
+        bf = ti.get("baked_from")
+        if bf:
+            cand = Path(str(bf)) / OBJ_WINDOW_MARKER
+            if cand.is_file():
+                mk = cand
+    if not mk.is_file():
+        return qb
+    try:
+        sep = json.loads(mk.read_text()).get(RSEP.SEP_FIELD)
+    except (OSError, ValueError):
+        return qb
+    if not isinstance(sep, dict) or not sep:
+        return qb
+
+    obj_starts = {
+        str(o["name"]): int(o["qpos_start"])
+        for o in (base_ti.get("objects") or [])
+        if o.get("name") and o.get("qpos_start") is not None
+    }
+    w = RSEP.weights(len(qb))
+    out = np.array(qb, dtype=np.float64, copy=True)
+    for name, info in sep.items():
+        qs = obj_starts.get(str(name))
+        if qs is None or not isinstance(info, dict):
+            continue
+        F = min(int(info.get("frames", 0)), len(w), len(out))
+        if F <= 0:
+            continue
+        move_m = float(info.get("move_mm", 0.0)) * 1e-3
+        dvec = np.asarray(info.get("dir") or (0.0, 0.0, 0.0), dtype=np.float64)
+        nrm = float(np.linalg.norm(dvec))
+        if move_m <= 0.0 or nrm < 1e-9:
+            continue
+        u = dvec / nrm
+        out[:F, qs : qs + 3] += w[:F, None] * (move_m * u)[None, :]
+    return out
 
 
 def _map_inputs(tree: Path, base: str) -> _MapInputs:
@@ -146,8 +203,11 @@ def _map_inputs(tree: Path, base: str) -> _MapInputs:
     if not 0 <= trimmed <= 2:
         raise MapFail(f"trimmed_tail_frames={trimmed} (contract is 0..2)")
     place = _placement(ti)
-    base_place = _placement(json.loads((base_tree / "task_info.json").read_text()))
-    return _MapInputs(ti, qb, qt, T_base, T_fin, hqd, ob_off, starts_t, tail, P, place, base_place)
+    base_ti = json.loads((base_tree / "task_info.json").read_text())
+    base_place = _placement(base_ti)
+    qb_raw = qb
+    qb = _apply_f0_sep(tree, base_tree, ti, base_ti, qb_raw)
+    return _MapInputs(ti, qb, qt, T_base, T_fin, hqd, ob_off, starts_t, tail, P, place, base_place, qb_raw)
 
 
 def _xr_gates(name, order, T_pre, tau, m: _MapInputs, xr_p: Path, pre_rt_p: Path, tried, undeclared):
@@ -192,7 +252,7 @@ def _xr_gates(name, order, T_pre, tau, m: _MapInputs, xr_p: Path, pre_rt_p: Path
 
 def _map_info(tree: Path, name, order, T_pre, p_base, m: _MapInputs, resid, discrim) -> dict:
     """The accepted map's record: strategy, axes, residuals, weak-gate flag and the src_idx watch value."""
-    ti, qb, qt, T_base, T_fin, hqd, ob_off, _, tail, P, place, base_place = m
+    ti, qb, qt, T_base, T_fin, hqd, ob_off, _, tail, P, place, base_place, qb_raw = m
     # Watch only: difference (frames) between the recorded src_idx and the map we used. Not an adoption criterion.
     si = _stored_src_idx(tree)
     if si is not None and len(si) == T_fin:
@@ -215,6 +275,7 @@ def _map_info(tree: Path, name, order, T_pre, p_base, m: _MapInputs, resid, disc
         "discrim": discrim,
         "ti": ti,
         "qb": qb,
+        "qb_raw": qb_raw,
         "qt": qt,
         "weak": (discrim < DISCRIM_MIN_MM),
         "srcidx_dev": sdev,
@@ -281,7 +342,9 @@ def _canon_expected(base: str, info: dict, side: str) -> dict:
     if "base_ti" not in info:
         info["base_ti"] = json.loads((bt / "task_info.json").read_text())
     if "base_tin" not in info:
-        info["base_tin"] = SF.TreeInputs(main_root(), DATASET, base, info["base_ti"], info["qb"], HAND)
+        # Compare sidecar fingerprint against raw base qpos (before f0_sep shift used only for G2 time-mapping).
+        qb_ref = info.get("qb_raw", info["qb"])
+        info["base_tin"] = SF.TreeInputs(main_root(), DATASET, base, info["base_ti"], qb_ref, HAND)
     return info["base_tin"].expected(SF.LAYER_BASE, side)
 
 

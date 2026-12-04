@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -119,6 +120,22 @@ def _done(log_dir: Path, name: str) -> bool:
     return f.is_file() and f.read_text().strip() == "0"
 
 
+def _gpu_cpu_partitions(gpus: list[str]) -> tuple[dict[str, str], int | None]:
+    """Disjoint NUMA-local cpulists and per-GPU CPU budget when managing ``len(gpus) > 1`` GPUs."""
+    if len(gpus) <= 1:
+        return {}, None
+    from dexengine.core import capacity as C  # noqa: PLC0415
+    from dexengine.rl.launch import cpu_affinity as CA  # noqa: PLC0415
+
+    per_gpu_cpus = None
+    with contextlib.suppress(Exception):
+        per_gpu_cpus = max(1, int(C.cpu_limit()[0]) // len(gpus))
+    cpulists = CA.partition_gpu_cpus(gpus)
+    for g, cl in cpulists.items():
+        print(f"[cluster] GPU{g} CPU partition: {cl} ({len(CA.parse_cpulist(cl))} cores)", flush=True)
+    return cpulists, per_gpu_cpus
+
+
 def _slot_env(
     gpu: str,
     slot_idx: int,
@@ -127,20 +144,32 @@ def _slot_env(
     daemon: tuple[str, str, bool] | None,
     *,
     gpu_mode: str = "throughput",
+    slot_scratch: Path | None = None,
+    gpu_cpus: int | None = None,
+    gpu_cpulist: str | None = None,
 ) -> dict[str, str]:
     """Per-slot isolation env for concurrent jobs sharing one physical GPU (and explicit single-mode marker)."""
+    from dexengine.rl.launch import cpu_affinity as CA  # noqa: PLC0415
+    from dexengine.rl.launch import gpu_recipe  # noqa: PLC0415
+
+    base = dict(gpu_recipe.rl_slot_env(gpu_mode, slots))
+    if gpu_cpus is not None and gpu_cpus >= 1:
+        base[CA.CPU_BUDGET_ENV] = str(int(gpu_cpus))
+    if gpu_cpulist:
+        base[CA.CPU_LIST_ENV] = gpu_cpulist
     if slots <= 1:
-        return {"DEXENGINE_GPU_MODE": "single", "DEXENGINE_GPU_SLOTS": "1"} if gpu_mode == "single" else {}
-    sdir = log_dir / "_slots" / f"gpu{gpu}_s{slot_idx}"
+        return base
+    # Keep per-slot TMPDIR and Triton/Inductor JIT caches on local scratch (never inside a possibly network-backed
+    # --log-dir PVC/NFS, where Triton's atomic os.replace hits FileNotFoundError races under concurrent compiles).
+    scratch_root = slot_scratch or Path(os.environ.get("DEXENGINE_SLOT_SCRATCH") or tempfile.gettempdir())
+    sdir = scratch_root / f"g{gpu}_s{slot_idx}"
     (sdir / "tmp").mkdir(parents=True, exist_ok=True)
     (sdir / "jit").mkdir(parents=True, exist_ok=True)
     env = {
-        "DEXENGINE_GPU_MODE": gpu_mode,
-        "DEXENGINE_GPU_SLOTS": str(slots),
+        **base,
         "BI_NEED_MIB": "0",
         "TMPDIR": str(sdir / "tmp"),
         "DEXENGINE_JIT_CACHE_DIR": str(sdir / "jit"),
-        "TORCHINDUCTOR_COMPILE_THREADS": "1",
     }
     if daemon:
         env["CUDA_MPS_PIPE_DIRECTORY"], env["CUDA_MPS_LOG_DIRECTORY"] = daemon[0], daemon[1]
@@ -183,16 +212,43 @@ def _pick_gpu_tokens(
 
 
 def _launch_ready(
-    ready, free, slot_counts, last_start, slot_stagger_s, log, daemons, running, gpu_mode="throughput"
+    ready,
+    free,
+    slot_counts,
+    last_start,
+    slot_stagger_s,
+    log,
+    daemons,
+    running,
+    gpu_mode="throughput",
+    slot_scratch: Path | None = None,
+    gpu_cpulists: dict[str, str] | None = None,
+    per_gpu_cpus: int | None = None,
 ) -> None:
     while ready and (mine := _pick_gpu_tokens(ready[0], free, slot_counts, last_start, slot_stagger_s)) is not None:
         job = ready.pop(0)
         for tok in mine:
             free.remove(tok)
         my_gpus = list(dict.fromkeys(g for g, _ in mine))
+        my_cl = (gpu_cpulists or {}).get(my_gpus[0]) if len(my_gpus) == 1 else None
+        my_cpus = per_gpu_cpus
+        if my_cl:
+            from dexengine.rl.launch import cpu_affinity as CA  # noqa: PLC0415
+
+            share = sum(1 for v in (gpu_cpulists or {}).values() if v == my_cl)
+            sliced = max(1, len(CA.parse_cpulist(my_cl)) // max(1, share))
+            my_cpus = min(sliced, per_gpu_cpus) if per_gpu_cpus is not None else sliced
         extra = (
             _slot_env(
-                my_gpus[0], mine[0][1], slot_counts[my_gpus[0]], log, daemons.get(my_gpus[0]), gpu_mode=gpu_mode
+                my_gpus[0],
+                mine[0][1],
+                slot_counts[my_gpus[0]],
+                log,
+                daemons.get(my_gpus[0]),
+                gpu_mode=gpu_mode,
+                slot_scratch=slot_scratch,
+                gpu_cpus=my_cpus,
+                gpu_cpulist=my_cl,
             )
             if len(my_gpus) == 1
             else {}
@@ -248,7 +304,15 @@ def run_local(
     todo = [j for j in jobs if not _done(log, j.name)]
     rcs = {j.name: 0 for j in jobs if j not in todo}
     slot_counts = _resolve_slots(gpus, slots_per_gpu, gpu_mode=gpu_mode)
+    gpu_cpulists, per_gpu_cpus = _gpu_cpu_partitions(gpus)
     daemons = _start_gpu_mps(gpus, slot_counts)
+    slot_scratch: Path | None = None
+    if any(s > 1 for s in slot_counts.values()):
+        base_scratch = os.environ.get("DEXENGINE_SLOT_SCRATCH") or None
+        if base_scratch:
+            Path(base_scratch).mkdir(parents=True, exist_ok=True)
+        slot_scratch = Path(tempfile.mkdtemp(prefix=f"dex_slots_{os.getpid()}_", dir=base_scratch))
+        print(f"[SLOT_SCRATCH] {slot_scratch}", flush=True)
     free: list[tuple[str, int]] = [
         (g, s) for s in range(max(slot_counts.values(), default=0)) for g in gpus if s < slot_counts[g]
     ]
@@ -263,7 +327,20 @@ def run_local(
     try:
         while (todo or prepping or ready or running) and not stop:
             _poll_step(jobs, todo, prepping, ready, running, free, ahead, log, end)
-            _launch_ready(ready, free, slot_counts, last_start, slot_stagger_s, log, daemons, running, gpu_mode)
+            _launch_ready(
+                ready,
+                free,
+                slot_counts,
+                last_start,
+                slot_stagger_s,
+                log,
+                daemons,
+                running,
+                gpu_mode,
+                slot_scratch,
+                gpu_cpulists,
+                per_gpu_cpus,
+            )
             time.sleep(poll_s if running or prepping or ready else 0)
     finally:
         for proc, fh, _ in (*running.values(), *prepping.values()):
@@ -271,6 +348,8 @@ def run_local(
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGTERM)
         _stop_gpu_mps(daemons)
+        if slot_scratch is not None:
+            shutil.rmtree(slot_scratch, ignore_errors=True)
         for s, h in old.items():
             signal.signal(s, h)
     return rcs

@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 from dexengine.placement.collision import core as SCL
 from dexengine.placement.collision import core_torch as SCT
 from dexengine.placement.judge import clip_time as _CT  # [CLIP_T] per-clip stage seconds
+from dexengine.placement.judge.common import _cand_place
 from dexengine.placement.reach_map import batch_ik as OPG
 from dexengine.placement.retime import stretch as VST
 
@@ -79,8 +80,8 @@ class TrackMixin:
                 r_err=r_err,
             )
             Tt_all, qdp_all = self._tfm_targets(tk, S, P0t, R0t)
-            if a.arm_flip:
-                tk.Tt_all = Tt_all  # the arm-flip rule in _tfm_select reads the candidates' all-frame targets
+            tk.S = S
+            tk.Tt_all = Tt_all  # read by the arm-flip rule and nullspace trajectory rescue in _tfm_select
             seeds = self._tfm_seeds(tk, Tt_all, qdp_all, DDl)
             E, QQ, alive = self._tfm_track(tk, Tt_all, qdp_all, seeds)
             _vs_pre, _pen_pre = self._tfm_post_pen(tk, E, QQ, alive)
@@ -288,7 +289,7 @@ class TrackMixin:
                 ]
             )
             order_m = np.argsort(vs)
-            tries = [int(m_) for m_ in order_m if vs[m_] <= a.dp_err_mm][:4] or [int(order_m[0])]
+            tries = [int(m_) for m_ in order_m if vs[m_] <= a.dp_err_mm] or [int(order_m[0])]
             _vs_pre[bi] = (vs, order_m, tries)
         _items = [(bi, m_) for bi in _vs_pre for m_ in _vs_pre[bi][2] if _vs_pre[bi][0][m_] <= a.dp_err_mm]
         if _items:
@@ -306,75 +307,92 @@ class TrackMixin:
             _pen_pre = dict(zip(_items, _res))
         return _vs_pre, _pen_pre
 
+    def _f0_seed_ok(self, f0g, side: str, q0, b: int, plc) -> tuple[bool, str]:
+        """Frame-0 arm-object check for one candidate seed when the pre-bake guard is bound."""
+        if f0g is None:
+            return True, ""
+        return f0g.side_arm_ok(side, q0, float(plc[b]["dzm"]), _cand_place(plc[b]))
+
+    def _tfm_eval_seed(self, tk, bi: int, b: int, m_: int, qf2, ep99: float, _pen_pre, f0g):
+        """Evaluate one tracked seed through error → stretch → jump → arm_flip → desk/torso → swivel → f0_pen."""
+        a, side, budF, plc = self.a, tk.side, tk.budF, tk.plc
+        if ep99 > a.dp_err_mm:
+            return None, f"error_p99={ep99:.0f}mm"
+        stretch = VST.total_stretch(qf2, budF, a.dp_safety, floor=self._ff(1, len(qf2)))
+        if stretch > a.dp_max_stretch:
+            return None, f"stretch_x{stretch:.1f}(max_speed_ratio{VST.raw_ratio_max(qf2, budF):.0f})"
+        jm_ = float(np.linalg.norm(np.diff(qf2, axis=0), axis=1).max()) if len(qf2) > 1 else 0.0
+        if a.jump_max > 0 and jm_ > a.jump_max:
+            return None, f"jump{jm_:.1f}rad"
+        _afp = None
+        if a.arm_flip:
+            qf2, _afe, _afw = self._arm_flip_check(side, tk._ik, tk.Tt_all[bi], qf2, budF)
+            if _afw:
+                return None, _afw
+            if _afe is not None:
+                ep99 = _afe
+                stretch = VST.total_stretch(qf2, budF, a.dp_safety, floor=self._ff(1, len(qf2)))
+                jm_ = float(np.linalg.norm(np.diff(qf2, axis=0), axis=1).max())
+                with SCL.AP.mesh_ruler():
+                    _afp = SCT.desk_penetration_t(
+                        self._TCD[side],
+                        torch.tensor(qf2[None], dtype=torch.float64, device=DEV),
+                        z_off=torch.tensor([float(plc[b]["dzm"])], dtype=torch.float64, device=DEV),
+                        desk_xy=self.DESK_XY,
+                    )[0]
+        pen_, _pf, _plk = _pen_pre[(bi, m_)] if _afp is None else _afp
+        if pen_ * 1000.0 > SCL.DESK_SURF_PEN_MM:
+            return None, f"{'torso_pen' if _plk == SCL.TORSO_LINK else 'desk_pen'}{pen_ * 1000:.0f}mm"
+        sw_seed = self._swivel_win(side, qf2)
+        if sw_seed > a.swivel_max_deg:
+            return None, f"swivel{sw_seed:.0f}°>{a.swivel_max_deg:.0f}°"
+        _f0ok, _f0w = self._f0_seed_ok(f0g, side, qf2[0], b, plc)
+        if not _f0ok:
+            return None, _f0w
+        return (sw_seed, qf2, ep99, stretch, pen_, jm_), None
+
     def _tfm_select(self, tk, QQ, alive, _vs_pre, _pen_pre):
-        """Check each candidate's tried seeds (error → stretch → jump → penetration → swivel) and adopt the passer with
-        the smallest swivel. Results go to tk.r_ok / r_met / r_q / r_err; returns the candidate indices for the next
-        side (new_act)."""
-        a = self.a
-        side, budF, act, plc = tk.side, tk.budF, tk.act, tk.plc
+        """Check each candidate's tried seeds (error → stretch → jump → penetration → swivel → f0_pen) and adopt the
+        passer with the smallest swivel. Failed rescue-eligible candidates are polished in ONE batched GPU + collision
+        pass (zero serial per-candidate round trips). Returns candidate indices for the next side (new_act)."""
+        side, act = tk.side, tk.act
         r_ok, r_met, r_q, r_err = tk.r_ok, tk.r_met, tk.r_q, tk.r_err
+        f0g = self._ensure_f0_guard() if hasattr(self, "_ensure_f0_guard") else None
         new_act = []
+        need_rescue = []  # (bi, b, vs, order_m, tries, fail_met)
         for bi, b in enumerate(act):
             if not alive[bi]:
                 continue
-            # ── Design: among passing seeds adopt the **minimum swivel** one.
-            # Checking only the seed with the smallest weighted p99 would (1) throw the placement away
-            # if that seed died on stretch or penetration, even when another passing seed exists, and
-            # (2) ship seeds whose elbow sweeps a large arc even when they pass (measured p90
-            # 194°/0.5s after the bake). So the top ≤4 by ascending p99 (within the threshold) go
-            # through every check and the minimum-swivel passer is adopted — the passing set only
-            # grows versus checking the p99-best seed alone, and only the adopted trajectory improves.
             vs, order_m, tries = _vs_pre[bi]
             fail_met = None
             passing = []
             for m_ in tries:
-                qf2 = QQ[bi, m_].astype(np.float64)
-                ep99 = float(vs[m_])
-                if ep99 > a.dp_err_mm:
-                    fail_met = fail_met or {side: f"error_p99={ep99:.0f}mm"}
+                ok_tup, why = self._tfm_eval_seed(
+                    tk, bi, b, m_, QQ[bi, m_].astype(np.float64), float(vs[m_]), _pen_pre, f0g
+                )
+                if ok_tup is None:
+                    fail_met = fail_met or {side: why}
                     continue
-                stretch = VST.total_stretch(qf2, budF, a.dp_safety, floor=self._ff(1, len(qf2)))
-                if stretch > a.dp_max_stretch:
-                    mx = VST.raw_ratio_max(qf2, budF)
-                    fail_met = fail_met or {side: f"stretch_x{stretch:.1f}(max_speed_ratio{mx:.0f})"}
-                    continue
-                jm_ = float(np.linalg.norm(np.diff(qf2, axis=0), axis=1).max()) if len(qf2) > 1 else 0.0  # jump guard
-                if a.jump_max > 0 and jm_ > a.jump_max:
-                    fail_met = fail_met or {side: f"jump{jm_:.1f}rad"}
-                    continue
-                _afp = None
-                if a.arm_flip:
-                    qf2, _afe, _afw = self._arm_flip_check(side, tk._ik, tk.Tt_all[bi], qf2, budF)
-                    if _afw:
-                        fail_met = fail_met or {side: _afw}
-                        continue
-                    if _afe is not None:  # replaced by a continuous solution: score and penetration on it
-                        ep99 = _afe
-                        stretch = VST.total_stretch(qf2, budF, a.dp_safety, floor=self._ff(1, len(qf2)))
-                        jm_ = float(np.linalg.norm(np.diff(qf2, axis=0), axis=1).max())
-                        with SCL.AP.mesh_ruler():
-                            _afp = SCT.desk_penetration_t(
-                                self._TCD[side],
-                                torch.tensor(qf2[None], dtype=torch.float64, device=DEV),
-                                z_off=torch.tensor([float(plc[b]["dzm"])], dtype=torch.float64, device=DEV),
-                                desk_xy=self.DESK_XY,
-                            )[0]
-                # KeyError here = the ep99 guard above changed
-                pen_, _pf, _plk = _pen_pre[(bi, m_)] if _afp is None else _afp
-                if pen_ * 1000.0 > SCL.DESK_SURF_PEN_MM:
-                    fail_met = fail_met or {
-                        side: f"{'torso_pen' if _plk == SCL.TORSO_LINK else 'desk_pen'}{pen_ * 1000:.0f}mm"
-                    }
-                    continue
-                sw_seed = self._swivel_win(side, qf2)
-                # If the elbow sweeps the arc by more than --swivel-max-deg within a 0.5 s window it is a motion no
-                # human made: reject it, even when it is the minimum-swivel passer.
-                if sw_seed > a.swivel_max_deg:
-                    fail_met = fail_met or {side: f"swivel{sw_seed:.0f}°>{a.swivel_max_deg:.0f}°"}
-                    continue
-                passing.append((sw_seed, qf2, ep99, stretch, pen_, jm_))
-            r_err[b][side] = float(vs[order_m[0]])
+                passing.append(ok_tup)
+            if passing:
+                sw_, qf2, ep99, stretch, pen_, jm2_ = min(passing, key=lambda t: t[0])
+                r_err[b][side] = ep99
+                r_met[b][side] = (
+                    f"stretch{stretch:.2f}x/{ep99:.0f}mm/pen{pen_ * 1000:+.0f}mm/swivel{sw_:.0f}°/jump{jm2_:.1f}"
+                )
+                r_q[b][side] = qf2
+                new_act.append(b)
+            else:
+                need_rescue.append((bi, b, vs, order_m, tries, fail_met))
+
+        rescued_map = {}
+        if need_rescue and not self._ABL:
+            rescued_map = self._tfm_nullspace_rescue_batch(tk, need_rescue, QQ, _pen_pre, f0g)
+
+        for bi, b, vs, order_m, _tries, fail_met in need_rescue:
+            passing = rescued_map.get(bi) or []
             if not passing:
+                r_err[b][side] = float(vs[order_m[0]])
                 r_ok[b] = False
                 r_met[b] = fail_met or {side: f"error_p99={float(vs[order_m[0]]):.0f}mm"}
                 continue
@@ -386,3 +404,119 @@ class TrackMixin:
             r_q[b][side] = qf2
             new_act.append(b)
         return new_act
+
+    def _tfm_nullspace_pick_cands(self, tk, need_rescue: list, QQ, _pen_pre):
+        """Select up to 8 nullspace-recoverable (best seed per cell) candidates and pack their batch arrays."""
+        a = self.a
+        elig = []
+        for bi, b, vs, _order_m, tries, _fail_met in need_rescue:
+            cands = [
+                m_
+                for m_ in tries
+                if vs[m_] <= a.dp_err_mm
+                and ((bi, m_) not in _pen_pre or _pen_pre[(bi, m_)][0] * 1000.0 <= 40.0)
+            ]
+            if not cands:
+                continue
+            m_best = min(cands, key=lambda m_: (_pen_pre[(bi, m_)][0] if (bi, m_) in _pen_pre else 0.0, vs[m_]))
+            best_pen = _pen_pre[(bi, m_best)][0] if (bi, m_best) in _pen_pre else 0.0
+            elig.append(((best_pen, float(vs[m_best])), bi, b, [m_best]))
+        if not elig:
+            return None
+        elig.sort(key=lambda x: x[0])
+        q_list, T_idx, z_safe_list, dzm_list, meta = [], [], [], [], []
+        for _sc, bi, b, cands in elig[:8]:
+            dzm = float(tk.plc[b]["dzm"])
+            zs = (float(tk.S["desk_rel"]) - dzm + 0.18) if self._SCENE == "table" else None
+            for m_ in cands:
+                q_list.append(QQ[bi, m_])
+                T_idx.append(bi)
+                dzm_list.append(dzm)
+                if zs is not None:
+                    z_safe_list.append(zs)
+                meta.append((bi, b))
+        return q_list, T_idx, z_safe_list, dzm_list, meta
+
+    def _tfm_nullspace_accept(self, tk, pre_ok, pens, dzm_list, f0g, ffl) -> dict[int, list]:
+        """Run arm-flip check, swivel bound, and f0 seed guard on pre-filtered nullspace candidates."""
+        a, side, budF = self.a, tk.side, tk.budF
+        out: dict[int, list] = {}
+        for k, (i, bi, b, qf2, ep99, stretch, jm_) in enumerate(pre_ok):
+            pen_, _pf, _plk = pens[k]
+            if pen_ * 1000.0 > SCL.DESK_SURF_PEN_MM:
+                continue
+            if a.arm_flip:
+                qf2, _afe, _afw = self._arm_flip_check(side, tk._ik, tk.Tt_all[bi], qf2, budF)
+                if _afw:
+                    continue
+                if _afe is not None:
+                    ep99 = _afe
+                    stretch = VST.total_stretch(qf2, budF, a.dp_safety, floor=ffl)
+                    jm_ = float(np.linalg.norm(np.diff(qf2, axis=0), axis=1).max())
+                    if ep99 > a.dp_err_mm or stretch > a.dp_max_stretch or (a.jump_max > 0 and jm_ > a.jump_max):
+                        continue
+                    with SCL.AP.mesh_ruler():
+                        pen_, _pf, _plk = SCT.desk_penetration_t(
+                            self._TCD[side],
+                            torch.tensor(qf2[None], dtype=torch.float64, device=DEV),
+                            z_off=torch.tensor([dzm_list[i]], dtype=torch.float64, device=DEV),
+                            desk_xy=self.DESK_XY,
+                        )[0]
+            if pen_ * 1000.0 > SCL.DESK_SURF_PEN_MM:
+                continue
+            sw_seed = self._swivel_win(side, qf2)
+            if sw_seed > a.swivel_max_deg or not self._f0_seed_ok(f0g, side, qf2[0], b, tk.plc)[0]:
+                continue
+            out.setdefault(bi, []).append((sw_seed, qf2, ep99, stretch, pen_, jm_))
+        return out
+
+    def _tfm_nullspace_rescue_batch(self, tk, need_rescue: list, QQ, _pen_pre, f0g=None) -> dict[int, list]:
+        """Batched C² + 7-DoF nullspace (elbow-up + torso repulsion + swivel smoothing) rescue across all failed
+        rescue-eligible candidates of a `track_full_multi` call in ONE GPU call + ONE batched collision check."""
+        a, side, budF, T2 = self.a, tk.side, tk.budF, tk.T2
+        if T2 <= 2 or not hasattr(tk._ik, "polish_nullspace"):
+            return {}
+        packed = self._tfm_nullspace_pick_cands(tk, need_rescue, QQ, _pen_pre)
+        if packed is None:
+            return {}
+        q_list, T_idx, z_safe_list, dzm_list, meta = packed
+
+        N = len(q_list)
+        q_in = torch.tensor(np.stack(q_list), dtype=DT, device=DEV)
+        T_in = tk.Tt_all[torch.tensor(T_idx, dtype=torch.long, device=DEV)]
+        z_safe_arr = np.asarray(z_safe_list, dtype=np.float64) if z_safe_list else None
+        CH = max(1, 24576 // max(1, T2))
+        q_outs, e_outs = [], []
+        for c0 in range(0, N, CH):
+            c1 = min(N, c0 + CH)
+            zs_c = None if z_safe_arr is None else z_safe_arr[c0:c1]
+            qp_c, pe_c, _ = tk._ik.polish_nullspace(T_in[c0:c1], q_in[c0:c1], z_safe=zs_c, torso_repel=True)
+            q_outs.append(qp_c.detach().cpu().numpy().astype(np.float64))
+            e_outs.append(pe_c.detach().cpu().numpy().astype(np.float64) * 1000.0)
+        q_np, e_np = np.concatenate(q_outs, axis=0), np.concatenate(e_outs, axis=0)
+
+        ffl = self._ff(1, T2)
+        pre_ok = []
+        for i in range(N):
+            qf2 = q_np[i]
+            ep99 = VST.weighted_p99(e_np[i], qf2, budF, a.dp_safety, floor=ffl)
+            if ep99 > a.dp_err_mm:
+                continue
+            stretch = VST.total_stretch(qf2, budF, a.dp_safety, floor=ffl)
+            if stretch > a.dp_max_stretch:
+                continue
+            jm_ = float(np.linalg.norm(np.diff(qf2, axis=0), axis=1).max())
+            if a.jump_max > 0 and jm_ > a.jump_max:
+                continue
+            pre_ok.append((i, meta[i][0], meta[i][1], qf2, ep99, stretch, jm_))
+        if not pre_ok:
+            return {}
+
+        with SCL.AP.mesh_ruler():
+            pens = SCT.desk_penetration_t(
+                self._TCD[side],
+                torch.tensor(np.stack([x[3] for x in pre_ok]), dtype=torch.float64, device=DEV),
+                z_off=torch.tensor([dzm_list[x[0]] for x in pre_ok], dtype=torch.float64, device=DEV),
+                desk_xy=self.DESK_XY,
+            )
+        return self._tfm_nullspace_accept(tk, pre_ok, pens, dzm_list, f0g, ffl)

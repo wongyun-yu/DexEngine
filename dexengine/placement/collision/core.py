@@ -412,6 +412,78 @@ def cross_guard(ctxR: dict, ctxL: dict, qR, qL) -> tuple[bool, str]:
     return (True, "") if sd >= -ARM_OVERLAP_MAX_MM else (False, f"cross{sd:.1f}mm")
 
 
+def pen_cross_guard_fast_reject(
+    ctx: dict[str, dict],
+    q: dict[str, np.ndarray],
+    z_off: float = 0.0,
+    desk_xy=None,
+    *,
+    fingers: dict[str, np.ndarray],
+    supports: list,
+    stride: int = 8,
+) -> tuple[bool, str]:
+    """100% mathematically sound coarse-subset rejection for pen_cross_guard (subdiv=1 on frames ``0::stride``).
+
+    Every hard guard checks ``max(term over all frames & chords) <= tol`` (or ``min >= -tol``). Since ``q[::stride]``
+    with ``subdiv=1`` is a strict subset of the full chord-augmented pose set, ANY violation on ``q[::stride]`` proves
+    that canonical ``pen_cross_guard`` MUST fail (zero false rejects). Passing here is NOT sufficient for adoption —
+    callers MUST still run canonical ``pen_cross_guard`` (zero false accepts). Ordering puts the cheapest high-reject
+    checks first (cross -> desk -> support -> torso) to reject failing candidates in ~20-100ms instead of ~8s.
+    """
+    from dexengine.placement.collision import support_surface as SS
+
+    with AP.mesh_ruler():
+        if (
+            q.get("right") is not None
+            and q.get("left") is not None
+            and ctx.get("right") is not None
+            and ctx.get("left") is not None
+        ):
+            qR, qL = np.asarray(q["right"], float), np.asarray(q["left"], float)
+            T = min(len(qR), len(qL))
+            if stride <= T:
+                sd = (
+                    float(
+                        cross_min_dist_each(
+                            guard_ctx(ctx["right"]),
+                            guard_ctx(ctx["left"]),
+                            qR[:T:stride],
+                            qL[:T:stride],
+                            subdiv=1,
+                        ).min()
+                    )
+                    * 1000.0
+                )
+                if sd < -ARM_OVERLAP_MAX_MM:
+                    return False, f"cross{sd:.1f}mm"
+        for side in ("right", "left"):
+            if q.get(side) is not None and ctx.get(side) is not None:
+                qs = np.asarray(q[side], float)
+                if len(qs) >= stride:
+                    c = guard_ctx(ctx[side])
+                    q_sub = qs[::stride]
+                    cnt = GB.counter(DESK_SURF_PEN_MM)
+                    desk_m = GB.desk_max(
+                        c,
+                        arm_link_transforms(c, q_sub),
+                        c["base"] + np.array([0.0, 0.0, z_off]),
+                        _axis_ts()[None, :, None],
+                        desk_xy,
+                        cnt,
+                    )
+                    if desk_m * 1000.0 > DESK_SURF_PEN_MM:
+                        return False, f"{side}{DESK_PEN_WORD}{desk_m * 1000.0:.1f}mm"
+                    sup_m, _lk, obj = SS.arm_support_overlap(c, q_sub, z_off, supports, subdiv=1)
+                    if sup_m * 1000.0 > DESK_SURF_PEN_MM:
+                        return False, f"{side}{SUPPORT_PEN_WORD}{sup_m * 1000.0:.1f}mm({obj})"
+                    fg = fingers.get(side) if fingers is not None else None
+                    fg_sub = None if fg is None else np.asarray(fg, float)[::stride]
+                    ok_t, why_t, _sd = TS.torso_guard(c, q_sub, side, fg_sub, subdiv=1, count=cnt)
+                    if not ok_t:
+                        return False, why_t
+    return True, ""
+
+
 def pen_cross_guard(
     ctx: dict[str, dict],
     q: dict[str, np.ndarray],

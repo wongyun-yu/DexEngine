@@ -103,6 +103,8 @@ abduction_joint_regex: ''
 # The vendor's bring-up PID gain 1.5 is not used.
 finger_gains: from_effort_cap
 finger_armature: null
+# Coulomb joint friction of the finger joints (N m, static = dynamic): none stated.
+finger_friction: null
 # Manual stall (peak) torque, N·m, every joint (the same actuator in all 20) — the URDF's 7.5 is a placeholder.
 # The cap is the actuator's MAXIMUM, the convention every other hand follows (their vendor URDF effort limits);
 # the manual's 0.11 N·m rated torque is a continuous (thermal) budget, not a hard limit — capping at it made the

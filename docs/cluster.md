@@ -55,14 +55,47 @@ python -m dexengine.cluster run --jobs jobs.jsonl --gpus 0,1,2,3 --log-dir logs/
 - **Resume.** A rerun skips every job whose `.rc` already holds `0`.
 - **Stopping.** SIGTERM or SIGINT stops the running jobs, signalling each job's whole session.
 - **Exit code.** 0 when every job exited 0, else 1.
-- **Bundles per GPU (`--gpu-mode`, `--slots-per-gpu`).** They apply to every job that asks for one GPU.
-  - `--gpu-mode throughput` (default) with `--slots-per-gpu auto` (default): a GPU runs two bundles when 90 % of its
-    total memory holds two times 20,500 MiB and 85 % of the host memory per GPU holds two times 28 GiB, otherwise
-    one. Two bundles share one CUDA MPS daemon that the runner starts for the GPU, start `--slot-stagger-s` seconds
-    apart (default 45), and each has its own JIT cache and `TMPDIR`. `--slots-per-gpu N` states the count.
-  - `--gpu-mode single`: one bundle per GPU.
-  - The number of worker processes of each training (`W`, `--mps-workers`) is chosen by the training launch from
-    the GPU memory free for it, not by the runner: [`docs/pipeline.md`](pipeline.md), stage 3, *Workers*.
+- **GPU concurrency modes (`--gpu-mode`).**
+  - `throughput` (default for `dexengine.cluster run --slots-per-gpu auto`): maximizes multi-bundle campaign throughput
+    by packing concurrent bundles per GPU under a shared CUDA MPS daemon when VRAM and host RAM fit (`2×W=2` on
+    `>= 48 GiB` GPUs with `>= 66 GiB RAM/GPU`; falls back to `1×W=4` on `32 GiB` or RAM-tight hosts, `1×W=2` on
+    `24 GiB`).
+  - `single` (default for direct `scripts/stage3_rl.py` runs, or `--gpu-mode single`): dedicates one GPU to one bundle
+    for lowest single-bundle wall time (`1×W=2` on `24 GiB`, `1×W=4` on `>= 32 GiB` including `48 / 80 / 96+ GiB`; on
+    `>= 48 GiB` GPUs with `>= 48 GiB` RAM, direct final-judge invocations can overlap `it1400 || it1600` concurrently).
+    All sizing branches purely on live VRAM, host RAM, and usable vCPUs.
+  - Inspect the live Stage 3 RL per-VRAM-tier recipe (`single` vs `throughput`) with:
+    ```bash
+    python -m dexengine.rl.launch.gpu_recipe --table
+    python -m dexengine.rl.launch.gpu_recipe --gpu 0 --mode single
+    ```
+  - **Measured per-VRAM-tier pipeline recipes** (Stage 3 RL auto-resolved by `gpu_recipe.py` / `mps.py`; Stage 2 MPS
+    lanes bounded by `mps_lane.py`'s 13,056 MiB floor; Stage 4 `--cpu-tail on` and persistent Kit sessions in
+    `dexengine.record.driver`):
+
+    | VRAM Tier | Mode | Stage 3 RL (auto) | Stage 3 Final Judge | Stage 2 Placement MPS | Stage 4 Record |
+    |---|---|---|---|---|---|
+    | `24 GiB` | `single` / `throughput` | `1×W=2` | 1× serial | 1 lane | 1w persist (`--cpu-tail on` in batch) |
+    | `32 GiB` | `single` / `throughput` | `1×W=4` | 1× serial | 2 lanes | 1w persist (`--cpu-tail on` in batch) |
+    | `48 GiB` | `single` | `1×W=4` | 2× parallel (`it1400 \|\| it1600`) | 3 lanes | 1w persist |
+    | `48 GiB` | `throughput` | `2×W=2` (`>= 66 GiB` RAM) | 1× per sidecar | 3 lanes | 1–2w + `--cpu-tail on` |
+    | `80 / 96+ GiB` | `single` | `1×W=4` | 2× parallel (`it1400 \|\| it1600`) | up to 6 lanes | 1w persist |
+    | `80 / 96+ GiB` | `throughput` | `2×W=2` (safe default) | 1× per sidecar | up to 6 lanes | 2–3w + `--cpu-tail on` |
+
+  - **Slot scratch directory (`DEXENGINE_SLOT_SCRATCH`):** when `--slots-per-gpu` packs `>= 2` concurrent bundles on
+    one GPU, `dexengine.cluster.runner` creates a run-scoped temporary directory (`[SLOT_SCRATCH] <path>`) for per-slot
+    `TMPDIR` and Triton/Inductor JIT caches and removes it on runner exit. Set `DEXENGINE_SLOT_SCRATCH` to a node-local
+    filesystem (never NFS or a shared PVC) if the host's default `TMPDIR` points at network storage.
+  - **GPU-local CPU affinity & per-GPU thread caps (`dexengine/rl/launch/cpu_affinity.py`):** on multi-GPU bare-metal
+    hosts with homogeneous CPU cores, `dexengine.cluster.runner` partitions allowed CPUs into disjoint NUMA-local core
+    sets per GPU (`DEXENGINE_GPU_CPULIST`, `DEXENGINE_GPU_CPUS`) and caps RL worker BLAS/OpenMP (`<= 2`) and USD TBB
+    (`<= 8`) threads to avoid cross-socket traffic and thread oversubscription. On heterogeneous/hybrid P+E desktop CPUs
+    (distinct `cpuinfo_max_freq`), intra-socket contiguous slicing is skipped so the OS scheduler balances fast cores
+    fairly while per-GPU thread caps remain active. Standalone bare-metal launches on multi-NUMA hosts automatically
+    bind to their GPU's local NUMA socket while cgroup/Slurm-isolated pods keep their scheduler affinity unchanged.
+    GPU indices follow `nvidia-smi` PCI bus order (matching `CUDA_VISIBLE_DEVICES` under `CUDA_DEVICE_ORDER=PCI_BUS_ID`
+    or on homogeneous multi-GPU hosts). Set `DEXENGINE_CPU_AFFINITY=0` to opt out of `sched_setaffinity`, and
+    `DEXENGINE_RL_THREADS=0` to opt out of RL worker thread-pool caps.
 
 ## Slurm: `slurm`
 

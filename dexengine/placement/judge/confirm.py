@@ -279,6 +279,10 @@ class ConfirmMixin:
             _pen, _pf, _plk, _pdk, _ptr = SCL.desk_penetration(
                 self.DESK_CTX[side], qf2, z_off=dzm, want_components=True, desk_xy=self.DESK_XY
             )
+        if _pen * 1000.0 > SCL.DESK_SURF_PEN_MM and step_mult == 1.0 and T2 > 2:
+            resc = self._dpc_nullspace_rescue(ws, qf2, _bud_s, _ffl, dzm)
+            if resc is not None:
+                qf2, ep99, stretch, jm_, _pen, _pf, _plk, _pdk, _ptr = resc
         if _pen * 1000.0 > SCL.DESK_SURF_PEN_MM:
             return False, {side: f"{'torso_pen' if _plk == SCL.TORSO_LINK else 'desk_pen'}{_pen * 1000:.0f}mm"}
         # met fields (data, parsed downstream): pen = desk penetration · torso = torso overlap (own ruler)
@@ -286,3 +290,27 @@ class ConfirmMixin:
             f"stretch{stretch:.2f}x/{ep99:.0f}mm/pen{_pdk * 1000:+.0f}mm/torso{_ptr * 1000:+.0f}mm/jump{jm_:.1f}"
         )
         return None
+
+    def _dpc_nullspace_rescue(self, ws, qf2, _bud_s, _ffl, dzm):
+        """Nullspace upward-elbow polish on serial confirm when only desk/torso penetration failed."""
+        if not hasattr(ws.S["ik"], "polish_nullspace"):
+            return None
+        a, side = self.a, ws.side
+        z_safe = (float(ws.S["desk_rel"]) - float(dzm) + 0.18) if self._SCENE == "table" else None
+        qp, pep, _ = ws.S["ik"].polish_nullspace(ws.Tt[None], torch.tensor(qf2[None], dtype=DT, device=DEV), z_safe)
+        qf_p = qp[0].detach().cpu().numpy().astype(np.float64)
+        ep_p = VST.weighted_p99(pep[0].detach().cpu().numpy() * 1000.0, qf_p, _bud_s, a.dp_safety, floor=_ffl)
+        st_p = VST.total_stretch(qf_p, _bud_s, a.dp_safety, floor=_ffl)
+        jm_p = float(np.linalg.norm(np.diff(qf_p, axis=0), axis=1).max())
+        if ep_p > a.dp_err_mm or st_p > a.dp_max_stretch or (a.jump_max > 0 and jm_p > a.jump_max):
+            return None
+        with SCL.AP.mesh_ruler():
+            pen_p, _pfp, _plkp, _pdkp, _ptrp = SCL.desk_penetration(
+                self.DESK_CTX[side], qf_p, z_off=dzm, want_components=True, desk_xy=self.DESK_XY
+            )
+        if pen_p * 1000.0 > SCL.DESK_SURF_PEN_MM:
+            return None
+        ws.qf2 = qf_p
+        self.TMPQ[side] = qf_p
+        self.LASTERR[side] = ep_p
+        return qf_p, ep_p, st_p, jm_p, pen_p, _pfp, _plkp, _pdkp, _ptrp

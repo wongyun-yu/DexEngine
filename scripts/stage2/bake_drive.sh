@@ -11,8 +11,9 @@
 # Env read (set by stage2_ground.sh):
 #   DEXENGINE_DATASET / DEXENGINE_EMBODIMENT (required) · DEXENGINE_SRC_LAYER (empty = paths.default_src_layer)
 #   LEDGER (bake ledger) · LOG (log folder) · PYS / PYDP (interpreters; resolved by their owners when unset)
-#   RETIME_SAFETY / RETIME_MAX_STRETCH (retiming, passed to chain_fast.sh) · DEXENGINE_ACTIVE_SIDES (auto = derive
-#   the idle side of an old two-arm plan) · DEXENGINE_BAKE_CPU=1 (bake without a GPU) · CUDA_VISIBLE_DEVICES (lanes)
+#   RETIME_SAFETY / RETIME_MAX_STRETCH / RETIME_ARM_PATH (retiming, passed to chain_fast.sh)
+#   DEXENGINE_ACTIVE_SIDES (auto = derive the idle side of an old two-arm plan) · DEXENGINE_BAKE_CPU=1 (bake without a
+#   GPU) · CUDA_VISIBLE_DEVICES (lanes)
 #   and, passed through to chain_fast.sh: DEXENGINE_F0_STAGE · DEXENGINE_REUSE_IK · DEXENGINE_CROSS_REPAIR ·
 #   DEXENGINE_XR_LEDGER · DEXENGINE_MAIN_ROOT.
 # The values the chain needs (arm, hand, layer roots, suffixes, IK pool, source layer, the three placement-record
@@ -183,7 +184,7 @@ PYA
       "$COMBO" "$C" "${RETIME_SAFETY:-1.15}" "${RETIME_MAX_STRETCH:-3.0}" \
       --arm "$ARM" --hand "$HAND" --troot "$TROOT" --w2 "$W2" --ik-sfx "$IK_SFX" --tree-sfx "$TREE_SFX" \
       --ik-pool "$POOL" --assets "$ASSETS_ROOT" --src-layer "$SRC_LAYER" --zoff "$ZOFF" --anchor "$ANC" --idle "$IDLE" \
-      --cand "$((i + 1))/$N" >> "$LOG/chain_${C// /_}.log" 2>&1
+      --cand "$((i + 1))/$N" --arm-path "${RETIME_ARM_PATH:-off}" >> "$LOG/chain_${C// /_}.log" 2>&1
     RC=$?
     if [ "$RC" -eq 0 ]; then
       printf '%s\tOK\t%s\tattempt%d\n' "$C" "$ANC" "$((i + 1))" >> "$LEDGER"

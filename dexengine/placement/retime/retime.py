@@ -102,6 +102,12 @@ def _parse_args():
     ap.add_argument("--ik-left", required=True)
     ap.add_argument("--safety", type=float, default=1.15)
     ap.add_argument("--max-stretch", type=float, default=3.0, help="cap on the total stretch — above it the clip fails")
+    ap.add_argument(
+        "--arm-path",
+        default="off",
+        help="off (default) | plant:<tol rad> — also stretch until the identified arm's command path follows the arm "
+        "reference within tol at the 99th percentile (dexengine.placement.retime.arm_path)",
+    )
     a = ap.parse_args()
     return a
 
@@ -153,7 +159,34 @@ def _stretch_profile(AS, a, DT, HSF, tree, qpos, T, Q, VST):
     return BUD, fq, ff, s, rmax0, n_ff, stretch
 
 
-def _resample_tree(T_new, DT, MCV, z, tau, s, hqd, _lay_pass, tree, a, T):
+def _arm_path(a, Q, s, stretch, DT):
+    """retime --arm-path: off leaves s as it is; plant:<tol> lengthens it until the identified arm's command path
+    follows both arm references within tol (placement/retime/arm_path.py). Returns (tol or None, s, stretch, ok)."""
+    from dexengine.placement.retime import arm_path as APR  # noqa: PLC0415
+
+    path_tol = APR.parse(a.arm_path)
+    if path_tol is None:
+        print(f"{APR.MARK} off", flush=True)
+        return None, s, stretch, True
+    s_v = stretch
+    s, rep = APR.stretch({sd: q for sd, (q, _) in Q.items()}, s, DT, a.arm, a.hand, path_tol, a.max_stretch)
+    stretch = float(np.mean(s))
+    print(
+        f"{APR.MARK} plant tol {path_tol} rad (p{APR.QUANTILE:.0f}) · deviation {rep['dev_before']:.3f} -> "
+        f"{rep['dev_after']:.3f} (max {rep['dev_max']:.3f}) · stretch {s_v:.3f} -> {stretch:.3f} · rounds "
+        f"{rep['rounds']} · lag {rep['lag_s']}",
+        flush=True,
+    )
+    if not rep["ok"]:
+        print(
+            f"[v5retime] arm path deviation p{APR.QUANTILE:.0f} {rep['dev_after']:.3f} > tol {path_tol} after "
+            f"{rep['rounds']} rounds (stretch {stretch:.2f}x) — failed",
+            flush=True,
+        )
+    return path_tol, s, stretch, bool(rep["ok"])
+
+
+def _resample_tree(T_new, DT, MCV, z, tau, s, hqd, _lay_pass, tree, a, T, path_tol):
     """Resample the tree on the time map tau and store the map in the npz (retime_s, retime_tau, retime_dt,
     retime_safety, retime_src_idx)."""
     new_t = np.arange(T_new) * DT
@@ -168,12 +201,15 @@ def _resample_tree(T_new, DT, MCV, z, tau, s, hqd, _lay_pass, tree, a, T):
     #   retime_src_idx  (T_new,) float32  tree frame k -> original (pre_rt) fractional index
     #                                     = interp(k*dt, tau, arange(T))
     #   retime_safety   scalar   float64  the safety factor that produced s
+    #   retime_arm_path_tol  scalar float64  with --arm-path plant:<tol> only: the command-path tolerance used
     # Contact derivation uses p_pre = retime_src_idx, p_base = p_pre - P (P = the f0 pad).
     out["retime_s"] = s.astype(np.float64)
     out[TAU_KEY] = tau.astype(np.float64)
     out["retime_dt"] = np.float64(DT)
     out["retime_safety"] = np.float64(a.safety)
     out["retime_src_idx"] = np.interp(new_t, tau, np.arange(T, dtype=np.float64)).astype(np.float32)
+    if path_tol is not None:  # the tolerance _arm_path used (one parse of --arm-path)
+        out["retime_arm_path_tol"] = np.float64(path_tol)
     return new_t, out
 
 
@@ -261,10 +297,9 @@ def main() -> int:
     z = dict(np.load(kin_p))
     qpos = z["qpos"]
     T = len(qpos)
-    # The hand qpos width comes from the qpos_layout reader (task_info.hand_qpos_dim), never from (D - 14) // 2, which
-    # assumes two objects and would pick the quaternion slots off by one on 1-object or 3+-object trees. The tree must
-    # be this hand's (stated width and identity): an unknown hand or another hand's tree dies before anything is
-    # written.
+    # The hand qpos width comes from the qpos_layout reader (task_info.hand_qpos_dim), never from (D - 14) // 2 (off by
+    # one slot on 1-object or 3+-object trees). The tree must be this hand's (stated width and identity): an unknown
+    # hand or another hand's tree dies before anything is written.
     _spec = HS.HAND_REGISTRY.get(a.hand)
     if _spec is None:
         print(f"[v5retime] hand {a.hand!r} is not in HandSpec — finger limits unknown · failed", flush=True)
@@ -282,6 +317,9 @@ def main() -> int:
             return 3
         Q[side] = (q, zz)
     BUD, fq, ff, s, rmax0, n_ff, stretch = _stretch_profile(AS, a, DT, HSF, tree, qpos, T, Q, VST)
+    path_tol, s, stretch, path_ok = _arm_path(a, Q, s, stretch, DT)
+    if not path_ok:
+        return 3
     if stretch > a.max_stretch:
         print(
             f"[v5retime] stretch {stretch:.2f}x > cap {a.max_stretch} — failed"
@@ -299,7 +337,7 @@ def main() -> int:
     assert float(s.min()) >= 1.0, f"[v5retime] s<1 (speed-up) — {float(s.min()):.4f}"
     tau = np.concatenate([[0.0], np.cumsum(s * DT)])
     T_new = int(np.floor(tau[-1] / DT + 1e-9)) + 1  # floating-point correction (same as resample_all)
-    new_t, out = _resample_tree(T_new, DT, MCV, z, tau, s, hqd, _lay_pass, tree, a, T)
+    new_t, out = _resample_tree(T_new, DT, MCV, z, tau, s, hqd, _lay_pass, tree, a, T, path_tol)
     # 2) Resample the joints with the same tau. Linear interpolation, so the speed becomes exactly 1/s.
     newQ, worst, worst_f = _resample_arms(Q, T_new, new_t, tau, VST, BUD, HSF, tree, a, out)
     # A violated guarantee is a failure, not a warning: nothing is written — the same rc 3 as the stretch cap.

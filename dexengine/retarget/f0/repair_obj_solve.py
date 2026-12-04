@@ -381,7 +381,7 @@ def obj_solve_window(rep: dict, pose0, problems, verify_retries: int, ctr: list,
             return RO.refuse(rep, why)
         if dq is None:
             carried.append(f)
-            dq = prev
+            dq = prob["proj"].clip(prev) if hasattr(prob["proj"], "clip") else prev
             sat = prob["sat_fn"](dq)
             s = round(sat[0] * 1000.0, 2)
         if f == 0:

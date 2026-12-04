@@ -78,6 +78,39 @@ class RLSwitches:
     arm_ff: bool = _sw(True, "DEXENGINE_ARM_FF", "arm feed-forward (gravity compensation + reference velocity lead)")
     arm_ff_mode: str = _sw("lead", "DEXENGINE_ARM_FF_MODE", "feed-forward channel: lead | vel | torque | both")
     arm_ff_vel_scale: float = _sw(1.0, "DEXENGINE_ARM_FF_VEL_SCALE", "scale of the reference velocity fed forward")
+    arm_plant: str = _sw(
+        "ideal",
+        "DEXENGINE_ARM_PLANT",
+        "arm plant: ideal (PD drive on the joint target) | real_impedance (identified arm, "
+        "configs/rl/arm_plant_<arm>.yaml)",
+        before="ideal",
+    )
+    arm_plant_backend: str = _sw(
+        "",
+        "DEXENGINE_ARM_PLANT_BACKEND",
+        "arm plant compute backend: '' (auto: warp on CUDA, torch on CPU) | warp | torch",
+        before="",
+    )
+    arm_plant_obs: bool = _sw(
+        False,
+        "DEXENGINE_ARM_PLANT_OBS",
+        "append 35-dim arm joint + CommandPath + in-flight target state as arm_joint token "
+        "(default on in v0.4 training launches when arm_plant=real_impedance)",
+        before=False,
+    )
+    plant_profile: str = _sw(
+        "",
+        "DEXENGINE_PLANT_PROFILE",
+        "plant config profile: '' (default configs/rl/) | 'public' (same configs/rl/ four-hand plant configs)",
+        before="",
+    )
+    finger_plant: str = _sw(
+        "nominal",
+        "DEXENGINE_FINGER_PLANT",
+        "finger drive: nominal (the hand file's gains and armature) | identified (damping, armature and joint "
+        "friction fitted to the real hand, configs/rl/finger_plant_<hand>.yaml)",
+        before="nominal",
+    )
     arm_joint_residual: bool = _sw(
         False,
         "DEXENGINE_ARM_JOINT_RESIDUAL",
@@ -153,6 +186,8 @@ _DEFAULTS = {f.name: f.default for f in dataclasses.fields(RLSwitches)}
 #: field -> environment name, and back.
 ENV_NAME: dict[str, str] = {k: m["env"] for k, m in _META.items()}
 FIELD_OF: dict[str, str] = {v: k for k, v in ENV_NAME.items()}
+#: Single owner of the default CUDA arm-plant backend (imported by ``arm_plant.backend_mode`` and ``gpu_recipe``).
+ARM_PLANT_CUDA_DEFAULT_BACKEND = "warp"
 #: {field: its value before it existed} — the switches a record may lack (module doc).
 BEFORE: dict[str, object] = {k: m["before"] for k, m in _META.items() if m["before"] is not _UNSET}
 

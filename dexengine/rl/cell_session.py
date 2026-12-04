@@ -127,6 +127,36 @@ def stage_coll_preset(folder: Path, tree: Path, alias: str, data_root=None) -> b
     return True
 
 
+#: Switches a run older than its switches record cannot have been trained with: they arrived after the record did
+#: (2026-11-18) — the identified plants of v0.3. Without a record they are pinned to the value each declares for
+#: before it existed (switches.BEFORE), never left to the launch's recipe.
+PINNED_WITHOUT_RECORD = ("arm_plant", "finger_plant")
+
+
+def record_switch_args(folder: Path) -> list[str]:
+    """Launcher arguments that put a relaunch of a finished run (record, collect, augment, replay dumps) under the
+    switches the run was trained with, as the judge sidecar does: ``--switches-from <run folder>/switches.json``.
+    ``folder`` = the run folder (the checkpoints' parent). A run trained before switches records existed has none: its
+    relaunch pins PINNED_WITHOUT_RECORD to their before-values (``--set``) and leaves the other switches to the launch,
+    as before this rule. An empty record dies. Marker: ``[RUN_SWITCHES] …``."""
+    from dexengine.rl.launch import records  # noqa: PLC0415 — stdlib-only module, imported where used
+    from dexengine.rl.tasks import switches  # noqa: PLC0415 — stdlib only
+
+    rec = Path(folder) / records.SWITCHES_RECORD
+    if rec.is_file():
+        if not rec.read_bytes().strip():
+            raise InputMissingError(f"[RUN_SWITCHES] {rec} is empty — the run's switches are unknown")
+        print(f"[RUN_SWITCHES] training record {rec}", flush=True)
+        return ["--switches-from", str(rec)]
+    pins = [f"{switches.ENV_NAME[f]}={switches.render(f, switches.BEFORE[f])}" for f in PINNED_WITHOUT_RECORD]
+    print(
+        f"[RUN_SWITCHES] no record in {folder} (a run older than switches records): pinned {' '.join(pins)} "
+        "(their values before they existed) · other switches from the launch",
+        flush=True,
+    )
+    return [a for p in pins for a in ("--set", p)]
+
+
 def _prepare(sdir, run, folder, alias, tree) -> None:
     """The work area is clean of the run (a running record / replay session is caught here too: its pieces are in the
     work area) and the collision preset is placed (stage_coll_preset)."""
@@ -207,7 +237,8 @@ def record(
     body = (
         f"env {shlex.join(env)} GPU={CH.GPU_SLOT} FROZEN_REPLAY_CKPT={folder / 'checkpoints' / ck} "
         f"FROZEN_REPLAY_NE={ne} FROZEN_REPLAY_EVALS_PER_CLIP={epc} FROZEN_REPLAY_ITER={it} "
-        f"DEXENGINE_TRAJ_RECORD={out} timeout -k 120 {SESSION_TIMEOUT_S} python3 scripts/stage3_rl.py {alias}"
+        f"DEXENGINE_TRAJ_RECORD={out} timeout -k 120 {SESSION_TIMEOUT_S} python3 scripts/stage3_rl.py {alias} "
+        f"{shlex.join(record_switch_args(folder))}"
     )
     if cmd_only:
         return dict(led, cmd=body)

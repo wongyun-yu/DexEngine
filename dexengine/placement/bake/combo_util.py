@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -160,6 +161,17 @@ def _write_base_task_info(
     (dst / "task_info.json").write_text(json.dumps(tio, indent=1))
     _stamp_scene(dst)
     _write_f0_marker(dst, base, pad)
+    _copy_f0_obj_window(src, dst)
+
+
+def _copy_f0_obj_window(src: Path, dst: Path) -> None:
+    """Propagate `F0_OBJ_WINDOW.json` (including Rule 1d `sep` metadata) from the f0 shadow source into the baked tree
+    so downstream contact derivation (`derive_tree`) can account for declared f0 object separation moves."""
+    from dexengine.placement.judge.f0_key import OBJ_WINDOW_MARKER  # noqa: PLC0415
+
+    mk = src / OBJ_WINDOW_MARKER
+    if mk.is_file():
+        shutil.copy2(mk, dst / OBJ_WINDOW_MARKER)
 
 
 def _stamp_scene(dst: Path) -> None:

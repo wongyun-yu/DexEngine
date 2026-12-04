@@ -4,7 +4,7 @@ The release registry knows the floating arm (``arms.FLOATING_ARM``), so any proc
 robot selection, launch checks, bakes) must be able to answer the identity questions about it without Isaac Lab and
 without the experiment code: which hands have a floating body, its root body (= end effector), its mounts, which
 arm's data world it reads, and which merged asset a wrist drive mode loads. The physics of the floating body (wrist
-wrench, virtual-joint drive, anchors, reset event, inner action) lives in ``experiments.ablations.floating_hand`` and
+wrench, virtual-joint drive, anchors, reset event, inner action) is registered externally via ``DEXENGINE_PLUGINS`` and
 reaches the RL task through ``dexengine.rl.tasks.hooks``.
 
 Environment: ``DEXENGINE_FH_WRIST`` ('' = wrench, the default | 'joint') selects the merged asset of the

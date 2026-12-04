@@ -24,14 +24,14 @@
 </p>
 
 DexEngine turns public human hand–object captures into train-ready LeRobot datasets for a bimanual robot with
-dexterous hands. The input is a capture with the MANO pose of each human hand and the 6-DoF pose of each object; the
-output is one LeRobot dataset per robot hand and source dataset. Every episode is recorded from a physics rollout on
-the robot. The method is described in Sec. 3 of the paper.
+dexterous hands. The input is a capture with the MANO pose of each human hand, object meshes, and the 6-DoF pose of
+each object; the output is one LeRobot dataset per robot hand and source dataset. Every episode is recorded from a
+physics rollout on the robot. The method is described in Sec. 3 of the paper.
 
 - **Whole robot.** The human hands are retargeted to the robot's hands; a scene placement, arm IK and retiming then put
   the motion on both arms.
-- **Physically executable.** A residual RL policy in Isaac Lab corrects each bundle of clips, and a judge in a fresh
-  process decides which clips are accepted.
+- **Physically executable.** A residual RL policy in Isaac Lab corrects each bundle of clips under realistic arm/hand
+  plants, and a judge in a fresh process decides which clips are accepted.
 - **Ready to train on.** Each episode holds joint states, policy actions, object poses, contact forces, ego stereo,
   exocentric and depth images, and a language instruction.
 
@@ -62,7 +62,7 @@ and per-hand notes: [docs/datasets.md](docs/datasets.md) · [docs/hands.md](docs
 ```bash
 git lfs install && git lfs pull
 # the retargeting environment
-python -m venv .venv && .venv/bin/pip install -e ".[retarget,test]"
+python -m venv .venv && .venv/bin/pip install -e ".[retarget]"
 # the robot and hand files
 python -m dexengine.robots.vendor fetch --data-root <data root>
 python -m dexengine.robots.vendor build --data-root <data root>
@@ -75,41 +75,31 @@ Stages 2–4 also need Isaac Lab; the MANO models and four shipped inputs are do
 
 | Topic | Contents |
 |---|---|
-| [Installation](docs/installation.md) | environments, robot and hand assets, tests |
+| [Installation](docs/installation.md) | environments, robot and hand assets |
 | [Pipeline](docs/pipeline.md) | a full pass, stage contracts, clip acceptance |
 | [Datasets](docs/datasets.md) | readers, per-dataset notes, shipped inputs |
 | [Hands](docs/hands.md) | hand assets, adding a hand |
+| [Robot & hand plants](docs/sysid.md) | RB-Y1 impedance arm plant, 4-hand finger drives, switches |
 | [Configuration](docs/configuration.md) | configuration files, data root, data layout, environment variables |
 | [Cluster](docs/cluster.md) | local GPUs, Slurm, Kubernetes |
+| [Acceleration](docs/acceleration.md) | Stage 1–4 acceleration engineering and per-VRAM-tier fastest recipes |
 | [Changelog](CHANGELOG.md) | every behaviour change, per version |
-| [Paper experiments](experiments/README.md) | the code behind the paper's tables |
 
-## What changed in v0.2.1
+## What changed in v0.4
 
-v0.2.1 is v0.1 made faster in all four stages, with defects fixed on the way. Speed was chosen over bit-identical
-outputs: results differ from v0.1's in the places the [changelog](CHANGELOG.md) lists, each with the switch that
-restores the v0.1 path where there is one. Among the changes:
+`v0.4` updates DexEngine from `v0.2.1` across all four stages ([full changelog](CHANGELOG.md)):
 
-- RL training splits one run over several worker processes on one GPU (about 1.7 times faster per iteration in our
-  measurement), and `python -m dexengine.cluster run` can train two bundles on one GPU of 48 GiB or more.
-- Stage 1 and stage 2 use fused and float32 GPU kernels by default.
-- Look D is part of every scene; training and judging build it without its visual-only parts.
-- The record render stops a brightness attempt at its probe frame.
-- The RB-Y1 + SharpA Wave render body has a spacer between the arm flange and the hand.
-
-The branch `v0` is the release that matches the released v0 data, and `v0.1` is the last version before this
-acceleration.
-
-## What changed in v0.1
-
-v0.1 is v0 with a list of behaviour changes, each stated in the [changelog](CHANGELOG.md). Among
-them:
-
-- Scene rules apply to every dataset, and the robot collides with still objects during RL.
-- At frame 0, a main object that starts inside a colliding body is moved out or its clip dropped, and deep
-  hand–object penetration is repaired over the whole spawn-hold window.
-- Hand friction, mount offset and gravity settings are applied to both arms alike.
-- A still object receives a moved object that ends near its surface or with its centre inside its convex hull.
+- **Realistic 4-hand robot/hand physics:** RB-Y1 impedance arm plant using Rainbow Robotics' official
+  `rby1-sim-isaac` (Apache-2.0) motor profiles in fused float32 Warp kernels + open-loop clamped kinematic IK,
+  `dt = 0.01 s`-stable finger drives for all four hands (`wuji2`, `xhand_pro`, `dg5f_s`, `sharpa_wave`), and flat
+  realistic contact friction (`μ = 1.0`).
+- **Higher Stage 1–2 kinematic yield & speed:** +10.7% Stage 1 clips, +30.6% Stage 2 ADOPTED across all 9/9 datasets
+  with zero physical threshold relaxation, 18.3× faster Stage 1 HOT3D IK, 203.7× faster Step 2e, 1.85× faster Stage 2
+  Judge, and `uni_layout` templates for all four hands.
+- **Stronger Stage 3 RL convergence & multi-GPU throughput:** `arm_plant_obs=1` and cosine LR decay after 50% hold,
+  `2×W=2` Warp packing, local `SLOT_SCRATCH`, NUMA CPU affinity & worker thread caps, and clean `SIGTERM` MPS teardown.
+- **Stage 4 & pure-pipeline packaging:** single-clip per-env collision groups (`collision_groups.require_env_groups`),
+  SharpA Wave spacer USD pin refresh, and a clean pure-pipeline repository layout.
 
 ## Citation
 

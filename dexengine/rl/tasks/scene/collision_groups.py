@@ -43,6 +43,13 @@ PLAN_ATTR = "_robot_off_plan"  # scene attribute: {env root: [robot-off roots]} 
 INFO_ATTR = "_robot_off_groups"  # scene attribute: the authored summary
 
 
+def require_env_groups(cfg) -> None:
+    """Disable `replicate_physics` on `cfg.scene` so Isaac Lab creates `/World/collisions/group<i>` before `plan`."""
+    scene = getattr(cfg, "scene", None)
+    if scene is not None:
+        scene.replicate_physics = False
+
+
 def plan(scene, env_root: str, roots: list) -> None:
     """Queue the robot-off roots of one env; a scene that cannot author groups before parsing fails."""
     if not getattr(type(scene), "AUTHORS_ROBOT_OFF_GROUPS", False):

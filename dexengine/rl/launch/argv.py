@@ -111,7 +111,19 @@ def trainer_args(call: Call, v: dict, dataset: str) -> list[str]:
     if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", v["FT_HINGE_CM"]):
         raise RecipeError(f"FT_HINGE_CM must be a number in cm (got {v['FT_HINGE_CM']!r})")
     gains = ["--arm_kp", v["ARM_KP"], "--arm_kd", v["ARM_KD"]] if v["ARM_JOINT_PD"] == "1" else []
-    phys = ["--reference_base", "1", *gains, f"--object_mass_{obj_side}", "0.2", "--hand_friction", "2.0"]
+    fric_decay = _flag(v["FRICTION_DECAY"], "FRICTION_DECAY")
+    phys = [
+        "--reference_base",
+        "1",
+        *gains,
+        f"--object_mass_{obj_side}",
+        "0.2",
+        "--hand_friction",
+        v["HAND_FRICTION"],
+        "--object_friction",
+        v["OBJECT_FRICTION"],
+        *(["--disable_friction_decay"] if fric_decay == "0" and call.task != "eval" else []),
+    ]
     obs = ["--obj_obs_fixed", _flag(v["OBJ_OBS_FIXED"], "OBJ_OBS_FIXED")]
     return _train_task_argv(call, v, dataset, contact_match, flags, force_dir, obs, phys)
 

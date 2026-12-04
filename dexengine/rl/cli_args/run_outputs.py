@@ -158,7 +158,14 @@ def _add_residual_scale_args(parser) -> None:
         type=float,
         default=None,
         help="Set the robot/hand collision static+dynamic friction (runtime "
-        "set_material_properties). Default: USD-baked value. e.g. 2.0 (> rubber).",
+        "set_material_properties). Default: USD-baked value. e.g. 1.0 or 2.0.",
+    )
+    parser.add_argument(
+        "--object_friction",
+        type=float,
+        default=None,
+        help="Override nominal object static+dynamic friction for friction_decay and physics_dr_friction "
+        "(train + judge/eval). Default: 2.0.",
     )
     parser.add_argument(
         "--no-frozen-eval", action="store_true", default=False, help="Disable frozen evaluation during training."

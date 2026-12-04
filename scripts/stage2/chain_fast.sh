@@ -19,6 +19,7 @@
 # resolved once (arm, hand, layer roots, suffixes, IK pool, source layer, the three placement-record values).
 # Usage: bash chain_fast.sh <combo> <base> <safety> <max_stretch> --arm A --hand H --troot DIR --w2 DIR --ik-sfx S
 #          --tree-sfx S --ik-pool DIR --assets DIR --src-layer L --zoff Z --anchor N --idle "<idle sides>" --cand K/N
+#          --arm-path off|plant:<tol>
 #   (safety / max_stretch → retime; only --ik-sfx and --idle may be empty; unknown or missing options die)
 # Env read (set by the parent):
 #   DEXENGINE_F0_STAGE   f0 shadow root (required)
@@ -44,13 +45,13 @@ COMBO=$1; BASE=$2; SAFETY=$3; MAX_STRETCH=$4; shift 4
 declare -A _A=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --arm|--hand|--troot|--w2|--ik-sfx|--tree-sfx|--ik-pool|--assets|--src-layer|--zoff|--anchor|--idle|--cand)
+    --arm|--hand|--troot|--w2|--ik-sfx|--tree-sfx|--ik-pool|--assets|--src-layer|--zoff|--anchor|--idle|--cand|--arm-path)
       [ $# -ge 2 ] || { echo "CLEAN_FAIL args ($1 has no value)"; exit 2; }
       _A[$1]=$2; shift 2 ;;
     *) echo "CLEAN_FAIL args (unknown argument '$1' — the only caller is bake_drive.sh)"; exit 2 ;;
   esac
 done
-for _k in --arm --hand --troot --w2 --ik-sfx --tree-sfx --ik-pool --assets --src-layer --zoff --anchor --idle --cand; do
+for _k in --arm --hand --troot --w2 --ik-sfx --tree-sfx --ik-pool --assets --src-layer --zoff --anchor --idle --cand --arm-path; do
   [ -n "${_A[$_k]+x}" ] || { echo "CLEAN_FAIL args ($_k missing — bake_drive.sh passes it)"; exit 2; }
   case $_k in --ik-sfx|--idle) ;; *) [ -n "${_A[$_k]}" ] || { echo "CLEAN_FAIL args ($_k is empty)"; exit 2; } ;; esac
 done
@@ -65,6 +66,7 @@ ASSETS_ROOT=${_A[--assets]}; SRC_LAYER=${_A[--src-layer]}
 # judge file <clip>_a<anchor>_<side>.npz), idle sides (one-hand rule; empty = both hands move).
 ZOFF=${_A[--zoff]}; ANCHOR=${_A[--anchor]}; IDLE=${_A[--idle]}
 CAND=${_A[--cand]}                                    # which candidate this attempt is, <k>/<n> (post-bake check marker)
+ARM_PATH=${_A[--arm-path]}                            # retime --arm-path: off | plant:<tol> (placement/retime/arm_path.py)
 TREE="${BASE}${TREE_SFX}"
 DS_ARGS=(--dataset "${DEXENGINE_DATASET:?DEXENGINE_DATASET is required (no default)}"
          --emb "${DEXENGINE_EMBODIMENT:?DEXENGINE_EMBODIMENT is required (no default)}")
@@ -134,7 +136,7 @@ if [ -n "$IDLE" ]; then
   done
   echo "[IDLE_SIDE] chain_fast $SLUG: idle side [$IDLE] — body/wrist($IDLE) recomputed after ik"
 fi
-POST=("retime:--tree,$TROOT/$TREE,--arm,$ARM,--hand,$HAND,--ik-right,$WROOT/arm_ik_poses_right${IK_SFX}/$TREE.npz,--ik-left,$WROOT/arm_ik_poses_left${IK_SFX}/$TREE.npz,--safety,$SAFETY,--max-stretch,$MAX_STRETCH"
+POST=("retime:--tree,$TROOT/$TREE,--arm,$ARM,--hand,$HAND,--ik-right,$WROOT/arm_ik_poses_right${IK_SFX}/$TREE.npz,--ik-left,$WROOT/arm_ik_poses_left${IK_SFX}/$TREE.npz,--safety,$SAFETY,--max-stretch,$MAX_STRETCH,--arm-path,$ARM_PATH"
       "body:$TROOT/$TREE,-q"
       "wrist:--data_dir,$TROOT,--output_dir,$WROOT/wrist_poses_left,--side,left,--sequence,$TREE"
       "wrist:--data_dir,$TROOT,--output_dir,$WROOT/wrist_poses_right,--side,right,--sequence,$TREE")

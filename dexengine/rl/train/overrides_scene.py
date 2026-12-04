@@ -223,23 +223,75 @@ def _ramp_and_pure_tracking_overrides(_ACTIVE_OBJ_KEY, args_cli, cfg, rollouts, 
             cfg.events.gravity_ramp.params["ramp_steps"] = 0
             cfg.events.gravity_ramp.params["start_fraction"] = 1.0
             print("[train_cfg_overrides] DISABLE GRAVITY RAMP: start_fraction=1.0, ramp_steps=0")
-    if hasattr(cfg.events, "friction_decay"):
-        cfg.events.friction_decay.params["ramp_steps"] = ramp_steps
-        print(
-            f"[train_cfg_overrides] friction_decay.ramp_steps = {ramp_steps} ({int(_grf * 100)}% of {total_timesteps})"
-        )
-        if args_cli.disable_friction_decay:
-            final_mult = cfg.events.friction_decay.params.get("final_multiplier", 1.0)
-            cfg.events.friction_decay.params["initial_multiplier"] = final_mult
-            cfg.events.friction_decay.params["ramp_steps"] = 0
-            print(f"[train_cfg_overrides] DISABLE FRICTION DECAY: initial=final={final_mult}, ramp_steps=0")
-
+    _apply_friction_ramp_overrides(args_cli, cfg, total_timesteps, ramp_steps)
     _mirror_left_ramps(_ACTIVE_OBJ_KEY, args_cli, cfg, ramp_steps)
 
 
+def _apply_friction_ramp_overrides(args_cli, cfg, total_timesteps, default_ramp_steps) -> None:
+    """Apply --object_friction, independent friction ramp start/end/schedule, and optional --hand_friction_start."""
+    if not hasattr(cfg, "events"):
+        return
+    obj_f = getattr(args_cli, "object_friction", None)
+    init_m = getattr(args_cli, "friction_initial_mult", None)
+    start_frac = float(getattr(args_cli, "friction_ramp_start_frac", 0.0) or 0.0)
+    end_frac = getattr(args_cli, "friction_ramp_end_frac", None)
+    schedule = str(getattr(args_cli, "friction_ramp_schedule", "linear") or "linear")
+    start_step = max(0, int(total_timesteps * start_frac))
+    end_step = int(total_timesteps * float(end_frac)) if end_frac is not None else default_ramp_steps
+    fric_ramp_steps = max(0, end_step - start_step)
+
+    for ev_name in ("friction_decay", "friction_decay_left"):
+        ev = getattr(cfg.events, ev_name, None)
+        if ev is None or not hasattr(ev, "params"):
+            continue
+        if ev_name == "friction_decay_left" and not getattr(args_cli, "bimanual", 0):
+            continue
+        if obj_f is not None:
+            ev.params["nominal_friction"] = float(obj_f)
+        if init_m is not None:
+            ev.params["initial_multiplier"] = float(init_m)
+        ev.params["start_step"] = start_step
+        ev.params["ramp_steps"] = fric_ramp_steps
+        ev.params["schedule"] = schedule
+        if args_cli.disable_friction_decay:
+            fm = ev.params.get("final_multiplier", 1.0)
+            ev.params["initial_multiplier"] = fm
+            ev.params["start_step"] = 0
+            ev.params["ramp_steps"] = 0
+        print(
+            f"[train_cfg_overrides] {ev_name}: nominal={ev.params['nominal_friction']} "
+            f"mult={ev.params['initial_multiplier']}->{ev.params.get('final_multiplier', 1.0)} "
+            f"steps=[{ev.params['start_step']},{ev.params['start_step'] + ev.params['ramp_steps']}] ({schedule})"
+        )
+
+    hf_start = getattr(args_cli, "hand_friction_start", None)
+    hf_end = getattr(args_cli, "hand_friction", None)
+    if hf_start is not None and hf_end is not None and not args_cli.disable_friction_decay:
+        from isaaclab.managers import EventTermCfg as _EventTerm  # noqa: PLC0415
+
+        from dexengine.rl.tasks.mdp.events.friction_schedule import ramp_hand_friction  # noqa: PLC0415
+
+        cfg.events.hand_friction_decay = _EventTerm(
+            func=ramp_hand_friction,
+            mode="interval",
+            interval_range_s=(0.0, 0.0),
+            params={
+                "start_friction": float(hf_start),
+                "end_friction": float(hf_end),
+                "start_step": start_step,
+                "ramp_steps": fric_ramp_steps,
+                "schedule": schedule,
+            },
+        )
+        print(
+            f"[train_cfg_overrides] hand_friction_decay: {hf_start}->{hf_end} "
+            f"steps=[{start_step},{start_step + fric_ramp_steps}] ({schedule})"
+        )
+
+
 def _mirror_left_ramps(_ACTIVE_OBJ_KEY, args_cli, cfg, ramp_steps):
-    """Bimanual: mirror the gravity_ramp / friction_decay schedule onto the LEFT object's events so both objects share
-    the same early curriculum. Gated by --bimanual.
+    """Bimanual: mirror the gravity_ramp schedule onto the LEFT object's event (friction_decay_left is handled by
+    ``_apply_friction_ramp_overrides``). Gated by --bimanual.
     """
     if getattr(args_cli, "bimanual", 0):
         if hasattr(cfg.events, "gravity_ramp_left"):
@@ -249,13 +301,6 @@ def _mirror_left_ramps(_ACTIVE_OBJ_KEY, args_cli, cfg, ramp_steps):
                 cfg.events.gravity_ramp_left.params["ramp_steps"] = 0
                 cfg.events.gravity_ramp_left.params["start_fraction"] = 1.0
             print(f"[train_cfg_overrides] (bimanual) gravity_ramp_left.ramp_steps = {ramp_steps}")
-        if hasattr(cfg.events, "friction_decay_left"):
-            cfg.events.friction_decay_left.params["ramp_steps"] = ramp_steps
-            if args_cli.disable_friction_decay:
-                _fml = cfg.events.friction_decay_left.params.get("final_multiplier", 1.0)
-                cfg.events.friction_decay_left.params["initial_multiplier"] = _fml
-                cfg.events.friction_decay_left.params["ramp_steps"] = 0
-            print(f"[train_cfg_overrides] (bimanual) friction_decay_left.ramp_steps = {ramp_steps}")
 
     # Diagnostic: pure tracking mode (zero out object-related rewards)
     if args_cli.pure_tracking:

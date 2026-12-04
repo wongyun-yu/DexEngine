@@ -154,12 +154,24 @@ class ArmFeedforwardMixin:
         of the inner arm-IK position PD. Env-var gated diagnostic (DEXENGINE_ARM_FF=1)."""
         robot = self._inner._asset
         self._resolve_ff_joint_ids(robot)
+        plant = getattr(self, "_arm_plant", None)
+        if plant is not None and not plant.bound:
+            plant.bind(robot)  # its mass and gain writes come before this step's gravity query
         eff_ff = None
         try:
             gc = robot.root_physx_view.get_gravity_compensation_forces()[:, self._ff_arm_all_ids]
             eff_ff = self._ff_grav_sign * gc
         except Exception:  # noqa: BLE001 — the PhysX query is optional; a failure turns the feedforward term off
             eff_ff = None
+        if plant is not None:
+            # Identified arm plant (opt-in): its law replaces the drive and the reference lead below.
+            if lead_applied:
+                raise RuntimeError(
+                    "[ResidualArmIKAction] the reference lead was fused into the joint position target while the "
+                    "identified arm plant is on: the plant reads its command from that target and takes no lead"
+                )
+            self._apply_arm_plant(plant, robot, eff_ff)
+            return
         _sd_ff_side, cache_all, cache_len_t, _cache_src = self._resolve_ff_cache()
         if not self._ff_warned and (cache_all is None or not self._ff_vel_ids):
             self._ff_warned = True
@@ -179,8 +191,20 @@ class ArmFeedforwardMixin:
         else:
             self._apply_arm_feedforward_effort(_cache_src, _sd_ff_side, cache_all, cache_len_t, eff_ff, robot)
 
+    def _apply_arm_plant(self, plant, robot, eff_ff) -> None:
+        """Identified arm plant: gravity compensation and the plant's torque in ONE effort write on all arm joints
+        (a second set_joint_effort_target would replace the first). The plant reads this side's command from the
+        joint position target the inner term has just written."""
+        if eff_ff is None:
+            raise RuntimeError(
+                "[ResidualArmIKAction] the identified arm plant needs the gravity compensation query "
+                "(get_gravity_compensation_forces failed): its drive has no stiffness to hold the arm"
+            )
+        tau = plant.effort(robot, getattr(self, "_side_rb", "right"), self._ff_arm_all_ids)
+        robot.set_joint_effort_target(eff_ff + tau, joint_ids=self._ff_arm_all_ids)
+
     def _cached_ref_derivs(self, cache_all, cache_len_t, _sd_ff_side):
-        """Per-step cached (qd_ref, qdd_ref, dt_frame) so decimation substeps skip redundant central-difference gathers."""
+        """Per-step cached (qd_ref, qdd_ref, dt_frame) skipping redundant central-difference gathers."""
         tm = self._traj_mgr
         elen = self._env.episode_length_buf
         slowdown = float(getattr(tm, "_slowdown_factor", 1.0) or 1.0)
@@ -196,7 +220,11 @@ class ArmFeedforwardMixin:
             return cached[1], cached[2], dt_frame
         if self._wrist_lookahead > 0:
             elen = elen + int(round(self._wrist_lookahead * slowdown))
-        f0 = tm.side_abs_frames(_sd_ff_side, elen, clamp=True) if hasattr(tm, "side_abs_frames") else tm._abs_frames(elen)
+        f0 = (
+            tm.side_abs_frames(_sd_ff_side, elen, clamp=True)
+            if hasattr(tm, "side_abs_frames")
+            else tm._abs_frames(elen)
+        )
         clip_ids = tm.clip_ids
         clen = cache_len_t[clip_ids]
         _n = self._ff_smooth
@@ -223,9 +251,7 @@ class ArmFeedforwardMixin:
         """Reference velocity (central difference), the feedforward effort and its write."""
         if cache_all is not None and self._ff_vel_ids:
             qd_ref, qdd_ref, dt_frame = self._cached_ref_derivs(cache_all, cache_len_t, _sd_ff_side)
-            _m, qd_ref, tau_ff = self._reference_derivatives(
-                eff_ff, robot, qd_ref, qdd_ref, lead_applied=lead_applied
-            )
+            _m, qd_ref, tau_ff = self._reference_derivatives(eff_ff, robot, qd_ref, qdd_ref, lead_applied=lead_applied)
             if _m in ("torque", "both", "ct"):
                 if self._ff_damping is None:
                     _damp_all = robot.root_physx_view.get_dof_dampings().to(qd_ref.device)
@@ -272,7 +298,7 @@ class ArmFeedforwardMixin:
                 robot.set_joint_effort_target(eff_ff, joint_ids=self._ff_arm_all_ids)
 
     def _reference_derivatives(self, eff_ff, robot, qd_ref, qdd_ref, *, lead_applied: bool = False):
-        """Dispatch cached reference derivatives through the configured feedforward channel + optional idff inertial term."""
+        """Dispatch cached reference derivatives through the feedforward channel + optional idff inertial term."""
         _m = self._feedforward_channel(robot, qd_ref, qdd_ref, lead_applied=lead_applied)
         if _m in ("idff", "ct"):
             # INVERSE-DYNAMICS (computed-torque) FEEDFORWARD: tau_ff = M(q)*qdd_ref + G(q),

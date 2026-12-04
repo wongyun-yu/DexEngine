@@ -20,9 +20,12 @@ from dexengine.retarget.ik.posture import PosturePrior
 SETTLE_STEPS = 30
 INIT_SETTLE_STEPS = 300
 RESETTLE_STEPS = max(5, SETTLE_STEPS // 2)
+SETTLE_MIN_STEPS = 4
+SETTLE_TOL_Q = 5e-5
 VIOLATION_RESETTLE = 1e-9
 MULTISTART_ROTATIONS = ((math.pi / 2, 0.0, 0.0), (0.0, math.pi / 2, 0.0), (0.0, 0.0, math.pi / 2))
 MULTISTART_MARGIN = 0.02
+MULTISTART_SKIP_M = 0.012
 
 
 @dataclass
@@ -84,18 +87,38 @@ class Tracker:
         self.impose_hinges(d, t)
 
     def settle(self, d: mujoco.MjData, t: int, steps: int, q_prev: np.ndarray | None) -> None:
-        """`steps` physics steps toward the frame-t targets."""
-        for _ in range(steps):
+        """Up to `steps` physics steps toward the frame-t targets, stopping early once `qpos` converges."""
+        prev = d.qpos.copy()
+        for step_i in range(steps):
             self.physics_step(d, t, q_prev)
+            if step_i + 1 >= SETTLE_MIN_STEPS and float(np.max(np.abs(d.qpos - prev))) < SETTLE_TOL_Q:
+                break
+            prev[:] = d.qpos
 
     # --- frame-0 start ---------------------------------------------------------------------------------------------
-    def start_state(self) -> np.ndarray:
-        """Zero configuration with every object at its frame-0 pose and hinges at their frame-0 angles.
+    def _init_palm_slides(self, q: np.ndarray, ref0: np.ndarray) -> None:
+        """Place each floating hand's 3 translation slide joints right at frame-0 palm target (exact world axis)."""
+        d0 = mujoco.MjData(self.m)
+        d0.qpos[:] = q
+        mujoco.mj_kinematics(self.m, d0)
+        for tr, sid in zip(self.tracked, self.site_ids, strict=True):
+            if tr.kind != "palm" or tr.side is None:
+                continue
+            jids = [mujoco.mj_name2id(self.m, mujoco.mjtObj.mjOBJ_JOINT, f"{tr.side}_pos_{a}") for a in "xyz"]
+            if min(jids) < 0:
+                continue
+            if any(self.m.jnt_type[j] != mujoco.mjtJoint.mjJNT_SLIDE for j in jids):
+                continue
+            axes = np.vstack([d0.xaxis[j] for j in jids])  # (3, 3) world unit axis per slide joint
+            if abs(float(np.linalg.det(axes))) < 1e-3:
+                continue
+            delta_world = ref0[tr.col, :3] - d0.site_xpos[sid]
+            dq = np.linalg.solve(axes.T, delta_world)
+            for j, val in zip(jids, dq, strict=True):
+                q[int(self.m.jnt_qposadr[j])] += float(val)
 
-        Extra objects sit at their own free-joint address. The primary objects' poses are placed in the trailing
-        entries of `qpos` (right then left when both exist, the only one otherwise) — where existing outputs were
-        produced from; with a hinge after a free joint this is one entry off.
-        """
+    def start_state(self) -> np.ndarray:
+        """Frame-0 configuration with every object and floating hand placed at its frame-0 pose."""
         q = np.zeros(self.m.nq)
         ref0 = self.kp.ref[0]
         for tr in self.tracked:
@@ -121,6 +144,7 @@ class Tracker:
                 q[-7:] = ref0[objects[0].col]
         for adr, angles in self.hinges:
             q[adr] = angles[0]
+        self._init_palm_slides(q, ref0)
         return q
 
     def _rot_addresses(self) -> list[tuple[int, int, int]]:
@@ -151,15 +175,19 @@ class Tracker:
 
     def _multistart_settled(self, q0: np.ndarray) -> tuple[np.ndarray, int, list[float], mujoco.MjData]:
         """Pick the frame-0 start and return its already-settled MjData so run() skips redoing INIT_SETTLE_STEPS."""
+        s0, d0 = self._probe_with_data(q0)
+        if s0 < MULTISTART_SKIP_M:
+            return q0, 0, [s0], d0
         rots = self._rot_addresses()
         cands = [q0]
+        probed = [(s0, d0)]
         if rots:
             for angles in MULTISTART_ROTATIONS:
                 c = q0.copy()
                 for adr in rots:
                     c[list(adr)] = angles
                 cands.append(c)
-        probed = [self._probe_with_data(c) for c in cands]
+                probed.append(self._probe_with_data(c))
         scores = [s for s, _ in probed]
         best = 0
         for i in range(1, len(cands)):

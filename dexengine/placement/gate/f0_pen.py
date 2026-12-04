@@ -189,3 +189,137 @@ def f0_reason_text(v: list, n_f0: dict) -> str | None:
         )
     n_f0["violation"] += 1
     return ";".join(out)
+
+
+def _place_obj_block(block: np.ndarray, dx: float, dy: float, yaw_deg: float, piv) -> np.ndarray:
+    """Apply the bake's planar placement transform (dx, dy, yaw_deg, pivot) to one object qpos block (7 or 8 cols)."""
+    from dexengine.placement.coords import core as VC  # noqa: PLC0415
+
+    out = np.array(block, float, copy=True)
+    out[:7] = VC.place_pose(out[:7], float(dx), float(dy), float(yaw_deg), piv)
+    return out
+
+
+class _PreBakeLayout:
+    """HandLayout-compatible adapter for a pre-bake (f0 shadow / base) tree, supporting 1-hand and 2-hand trees."""
+
+    def __init__(self, tree_dir: Path, arm: str, hand: str):
+        import json  # noqa: PLC0415
+
+        from dexengine.core import artifact_paths as tp  # noqa: PLC0415
+        from dexengine.core import hands as HR  # noqa: PLC0415
+        from dexengine.core import qpos_layout  # noqa: PLC0415
+        from dexengine.placement.collision import sim_collider as SC  # noqa: PLC0415
+
+        ti = json.loads((tree_dir / "task_info.json").read_text())
+        lay = qpos_layout.read(str(tree_dir))
+        spec = HR.HAND_REGISTRY[hand]
+        self.arm, self.hand, self.spec = arm, spec.name, spec
+        self.urdf = SC.resolved_urdf(arm, spec.name)
+        self.finger_names = {"right": tuple(spec.finger_joint_names_right), "left": tuple(spec.left())}
+        self.obj = {s: (int(lay.main[s]) if s in lay.main else None) for s in ("right", "left")}
+        self.obj_body: dict[str, str | None] = {"right": None, "left": None}
+        mains = [o for o in (lay.objects or []) if o.get("role") == "main"]
+        if mains:
+            for o in mains:
+                for sd in ("right", "left") if o.get("side") == "both" else [o.get("side")]:
+                    if sd in self.obj_body:
+                        self.obj_body[sd] = o["name"]
+        else:
+            self.obj_body = {s: (f"{s}_object" if self.obj[s] is not None else None) for s in ("right", "left")}
+        self.shared_object = bool(self.obj_body["right"] and self.obj_body["right"] == self.obj_body["left"])
+        self.obj_ident = {
+            s: (ti.get("dataset_name"), tp.object_asset_id(lay.main_object_id(s), a), bool(a))
+            for s in ("right", "left")
+            if self.obj[s] is not None
+            for a in [lay.main_articulation(s)]
+        }
+        self.artic = {s: int(a["col"]) for s, a in (lay.artic or {}).items()}
+        self.artic_joint = lay.artic_joint_cols()
+
+
+class PreBakeF0Guard:
+    """In-memory frame-0 (spawn) ③⑤ guard for the placement judge: evaluates exact gate sets ③⑤ before baking so the
+    judge selects non-colliding seeds / placements instead of failing post-bake with GUARD_FAIL."""
+
+    def __init__(self, tree_dir, arm: str, hand: str, fq0: dict, joints: dict, base_xyz0, assets_root):
+        tree_dir = Path(tree_dir)
+        self.joints = {s: tuple(joints[s]) for s in ("right", "left")}
+        self.base0 = np.asarray(base_xyz0, float)
+        self.fq0 = {s: np.asarray(fq0[s], float) for s in ("right", "left")}
+        self.thr = set_thresholds()
+        self.data_why: str | None = None
+        self.model = None
+        self.obj0: dict = {"right": None, "left": None}
+        qk = tree_dir / "0/trajectory_kinematic.npz"
+        if not qk.is_file():
+            return
+        lay = _PreBakeLayout(tree_dir, arm, hand)
+        if lay.obj_body == {"right": None, "left": None}:
+            return
+        q0 = np.asarray(np.load(qk)["qpos"][0], float)
+        for s, c in lay.obj.items():
+            if c is not None:
+                blk = q0[c : c + 7]
+                if s in lay.artic:
+                    blk = np.concatenate([np.asarray(blk, float), [float(q0[lay.artic[s]])]])
+                self.obj0[s] = blk
+        try:
+            m = CC.CrossSetModel(lay, tree_dir=tree_dir, assets_root=assets_root, geom="collision")
+            m.pairs = f0_pairs(m)
+            m._pf = None
+            self.model = m
+        except _data_exc() as e:
+            self.data_why = f"F0_pen:{type(e).__name__}:{e}"
+        except Exception as e:  # noqa: BLE001 — defer pre-bake shape mismatches to the post-bake gate
+            print(f"[F0_PREBAKE] {tree_dir.name}: deferred to gate ({type(e).__name__}: {str(e)[:80]})", flush=True)
+
+    def _placed_obj(self, place) -> dict:
+        dx, dy, yaw, piv = place
+        return {s: (None if b is None else _place_obj_block(b, dx, dy, yaw, piv)) for s, b in self.obj0.items()}
+
+    def side_arm_ok(self, side: str, q_side_0, z_off: float, place) -> tuple[bool, str]:
+        """Fast per-seed check of one arm's ⑤ (5_arm_obj) pairs at frame 0 inside _tfm_select."""
+        if self.data_why:
+            return False, self.data_why
+        if self.model is None:
+            return True, ""
+        other = "left" if side == "right" else "right"
+        arm_q = {
+            side: (self.joints[side], np.asarray(q_side_0, float)),
+            other: (self.joints[other], np.zeros(len(self.joints[other]))),
+        }
+        base = self.base0 + np.array([0.0, 0.0, float(z_off)])
+        self.model.set_pose(arm_q, self.fq0, self._placed_obj(place), base)
+        _m, _h, rows = self.model.distances(1e-3, sets=("5_arm_obj",))
+        lim = float(self.thr["5_arm_obj"])
+        tag = SIDE_LETTER[side] + "arm-"
+        worst = None
+        for _sn, cls, a, b, d, _ft in rows:
+            if cls.startswith(tag) and -d * 1000.0 > lim:
+                dep = -d * 1000.0
+                if worst is None or dep > worst[2]:
+                    worst = (a, b, dep)
+        return (True, "") if worst is None else (False, f"f0_pen:{worst[0]}~{worst[1]}{worst[2]:.0f}mm")
+
+    def check(self, q_both: dict, z_off: float, place) -> tuple[bool, str]:
+        """Full ③⑤ frame-0 check on both arms (active + idle) and placed objects, matching gate.f0_pen."""
+        if self.data_why:
+            return False, self.data_why
+        if self.model is None:
+            return True, ""
+        arm_q = {s: (self.joints[s], np.asarray(q_both[s][0], float)) for s in ("right", "left")}
+        base = self.base0 + np.array([0.0, 0.0, float(z_off)])
+        self.model.set_pose(arm_q, self.fq0, self._placed_obj(place), base)
+        _m, _h, rows = self.model.distances(1e-3, sets=F0_SETS)
+        deep: dict = {}
+        for sn, cls, a, b, d, _ft in rows:
+            if d < 0.0:
+                k = (sn, cls, a, b)
+                deep[k] = max(deep.get(k, 0.0), -d * 1000.0)
+        pairs = sorted((k + (round(v, 2),) for k, v in deep.items()), key=lambda r: -r[4])
+        bad = violations(pairs, self.thr)
+        if not bad:
+            return True, ""
+        sn, _cls, a, b, dep = bad[0]
+        return False, f"{F0_REASON_HEAD[sn]}:{a}~{b}{dep:.0f}mm"

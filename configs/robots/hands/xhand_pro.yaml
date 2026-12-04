@@ -112,6 +112,8 @@ finger_kd:
   .*_hand_[a-z]+_dip_joint$: 0.37
   .*_hand_ltspalm_joint$: 0.37
 finger_armature: null
+# Coulomb joint friction of the finger joints (N m, static = dynamic): none stated.
+finger_friction: null
 finger_effort:
   .*_hand_[a-z]+_mcp0_joint$: 0.295
   .*_hand_[a-z]+_mcp1_joint$: 0.884

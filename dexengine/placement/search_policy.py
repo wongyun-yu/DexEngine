@@ -34,9 +34,12 @@ from dexengine.core.errors import InputMissingError
 OWNER = "dexengine/placement/search_policy.py"
 
 # ── dz layers ─────────────────────────────────────────────────────────────────────────────────────────────────────
-TACO_CANON = "-5.5"  # the TACO layer
+# RB-Y1's static torso pitch chain (record.render.body.solve) realises -7.5 … +2.5 cells (-26.25 … +8.75 cm) with
+# zero base x shift and no desk stretch. Placing -5.5 first keeps anchor search trying the standard crouched stance
+# first while allowing higher torso stances when a crouched shoulder pushes the elbow or forearm into the desk.
+TACO_CANON = "-5.5,-3.5,-1.5,0.5,2.5"  # tabletop layers within RB-Y1's pure static-torso reach (-19 … +9 cm)
 _ONE = TACO_CANON
-_THREE = "-7.5,-5.5,-3.5"  # -26 / -19 / -12 cm: hand 0.1-0.2 m above the desk, wide hand spread
+_THREE = "-7.5,-5.5,-3.5,-1.5,0.5,2.5"  # -26 … +9 cm: wide hand spread (grab · h2o) within static torso reach
 _WIDE = "-5.5,-3.5,-1.5,0.5,2.5,4.5,6.5"  # -19 … +23 cm (7 cm apart): hot3d, lifting while standing. The +6.5
 #   cell cap (desk at 0.53 m) avoids the lower-body box (height ~0.5 m)
 #   hitting the desk edge — going lower needs a body/desk guard first

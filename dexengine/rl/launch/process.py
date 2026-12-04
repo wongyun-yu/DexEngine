@@ -137,7 +137,7 @@ def switches_path(log: Path) -> Path:
 
 
 def from_record(plan: Plan, call: Call, texts: dict) -> tuple:
-    """Switches of a judge or render process over the training run's record: the record's values, then the call's
+    """Switches of a judge, render or replay process over the training run's record: the record's values, then the call's
     context switches (render look). A switch the caller gives explicitly must equal the record's value; launch values
     from the recipe that differ are reported (the record wins: the checkpoint was trained under it)."""
     path = plan.req.switches_from
@@ -243,6 +243,17 @@ def resolve_call(plan: Plan, call: Call, log_dir: Path) -> Launch:
     )
 
 
+#: Single owner of Stage 3 RL memory-hardening defaults (imported by ``mps``, ``gpu_recipe``, ``cluster.runner``).
+#: In-process Inductor compile avoids 24–32 persistent forked compile_worker copies (~28–57 GiB RSS savings on
+#: multi-worker/multi-bundle hosts & pods) with zero steady-state speedup loss; glibc arena/mmap tuning cuts
+#: multi-thread heap fragmentation after USD/PhysX scene builds (~0.3–1.2 GiB RSS). Explicit caller env wins.
+RL_MEMORY_ENV_DEFAULTS: dict[str, str] = {
+    "TORCHINDUCTOR_COMPILE_THREADS": "1",
+    "MALLOC_ARENA_MAX": "2",
+    "MALLOC_MMAP_THRESHOLD_": "131072",
+}
+
+
 def child_environ(launch: Launch, root: Path) -> dict:
     """Full environment of a trainer process."""
     lab = isaaclab_dir(root)
@@ -262,15 +273,15 @@ def child_environ(launch: Launch, root: Path) -> dict:
         PYTHONPATH=str(root) + (f":{pp}" if pp else ""),
         ISAACLAB_DIR=str(lab),
     )
-    # In-process Inductor compile avoids the pool of forked compile workers every rank would otherwise keep (tens of
-    # GiB of host memory with several workers); glibc arena/mmap tuning cuts multi-thread heap fragmentation after the
-    # USD/PhysX scene build. Explicit caller env wins.
-    base.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
-    base.setdefault("MALLOC_ARENA_MAX", "2")
-    base.setdefault("MALLOC_MMAP_THRESHOLD_", "131072")
+    for k, v in RL_MEMORY_ENV_DEFAULTS.items():
+        base.setdefault(k, v)
     env = {**base, **launch.env, **launch.process_env}
+    from dexengine.rl.launch import cpu_affinity as _ca  # noqa: PLC0415
     from dexengine.rl.launch import mps as _mps  # noqa: PLC0415
 
+    raw_budget = os.environ.get(_ca.CPU_BUDGET_ENV, "").strip()
+    if raw_budget.isdigit() and int(raw_budget) >= 1 and _ca.rl_threads_enabled(os.environ):
+        env.update(_ca.rl_worker_threads(int(raw_budget), workers=1, slots=_mps.gpu_slots_from_env()))
     if os.environ.get(_mps.PINNED_GPU_ENV, "").strip() and env.get("CUDA_VISIBLE_DEVICES", ""):
         # the process is a client of a shared MPS daemon that shows one GPU as device 0 (the cluster runner's)
         env["CUDA_VISIBLE_DEVICES"] = _mps.client_visible_devices(env["CUDA_VISIBLE_DEVICES"])
@@ -300,11 +311,21 @@ def start(launch: Launch, root: Path, dry_run: bool) -> int:
             "falling back to single process",
             flush=True,
         )
+    from dexengine.rl.launch import cpu_affinity as _ca  # noqa: PLC0415
+
+    gpu = launch.process_env.get("CUDA_VISIBLE_DEVICES", "")
+    aff = _ca.resolve_gpu_affinity(gpu)
+    preexec = None
+    if aff:
+        cpus, src = aff
+        print(f"{_ca.MARK} GPU{gpu} pinned to CPUs {_ca.format_cpulist(cpus)} ({len(cpus)} cores, {src})", flush=True)
+        preexec = lambda: _ca.apply_affinity(cpus)  # noqa: E731
     cmd = [str(isaaclab_dir(root) / "isaaclab.sh"), "-p", *launch.argv]
     print(f"[launch {time.strftime('%T')}] {launch.argv[0]} exp -> {launch.log}", flush=True)
+    kw = {"preexec_fn": preexec} if preexec is not None else {}
     with open(launch.log, "wb") as f:
         rc = subprocess.run(
-            cmd, cwd=root, env=child_environ(launch, root), stdout=f, stderr=subprocess.STDOUT
+            cmd, cwd=root, env=child_environ(launch, root), stdout=f, stderr=subprocess.STDOUT, **kw
         ).returncode
     print(f"  rc={rc}", flush=True)
     return overflow_verdict(launch.log, rc)
@@ -330,6 +351,23 @@ def _die_with_parent(parent: int):
             raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG)")
         if os.getppid() != parent:
             os._exit(1)
+
+    return arm
+
+
+def _child_preexec(parent: int, cpus: list[int] | None = None):
+    """Compose parent-death SIGKILL with optional GPU-local CPU affinity pinning (imports resolved before fork)."""
+    die = _die_with_parent(parent)
+    if not cpus:
+        return die
+    from dexengine.rl.launch import cpu_affinity as _ca  # noqa: PLC0415
+
+    apply_fn = _ca.apply_affinity
+    target = list(cpus)
+
+    def arm() -> None:
+        die()
+        apply_fn(target)
 
     return arm
 

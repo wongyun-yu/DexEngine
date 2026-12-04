@@ -347,7 +347,8 @@ def main() -> int:
             tmp = out.with_name(out.name + ".tmp")
             tmp.write_text(extract_block(ref, side))
             os.replace(tmp, out)
-            print(f"[uni_layout] template → {out} ({out.stat().st_size} B · reference {ref.relative_to(WT)})")
+            ref_disp = ref.relative_to(WT) if ref.is_relative_to(WT) else ref
+            print(f"[uni_layout] template → {out} ({out.stat().st_size} B · reference {ref_disp})")
     miss = templates_missing(spec)
     if miss:
         print(

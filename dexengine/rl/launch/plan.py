@@ -12,7 +12,7 @@ import dataclasses
 from pathlib import Path
 
 from dexengine.rl.judge import terms as judge_terms
-from dexengine.rl.launch import hand_recipe, preflight, recipe, records
+from dexengine.rl.launch import hand_recipe, preflight, recipe, records, sysid_default
 from dexengine.rl.launch.argv import split_flags
 from dexengine.rl.launch.recipe import RecipeError
 from dexengine.rl.launch.request import Request
@@ -82,6 +82,7 @@ def prepare(req: Request) -> Plan:
     had = {k: env[k] for k in (*PRESET_ENV, "DEXENGINE_BI_SPLIT_OFF") if k in env}
     values = recipe.resolve(req.path, req.arm, req.hand, {**env, **req.overrides})
     env.update(recipe.trainer_env(values))
+    print(sysid_default.apply(req, env), flush=True)  # after the recipe: a recipe or caller value wins
     env.update(
         DEXENGINE_ARM=req.arm,
         DEXENGINE_HAND=req.hand,
@@ -181,9 +182,10 @@ def bi_train_flags(plan: Plan) -> str:
 
 def policy_flags(plan: Plan) -> str:
     v = plan.values
+    size = v.get("POLICY_SIZE") or "tiny"
     if plan.req.path == "bi":
-        return f"--policy_arch token --policy_size {v['POLICY_SIZE'] or 'tiny'} --mini_batches {v['MB']}"
-    return "--policy_arch token --policy_size tiny" + (f" --mini_batches {v['MB']}" if v.get("MB") else "")
+        return f"--policy_arch token --policy_size {size} --mini_batches {v['MB']}"
+    return f"--policy_arch token --policy_size {size}" + (f" --mini_batches {v['MB']}" if v.get("MB") else "")
 
 
 def uni_side_flag(plan: Plan) -> str:
@@ -209,10 +211,7 @@ def uni_train_flags(plan: Plan) -> str:
 
 
 def uni_eval_flags(plan: Plan) -> str:
-    return (
-        f"{uni_side_flag(plan)} --wrist_pos_residual_max_m 0.07 --wrist_rot_residual_max_deg 120 "
-        f"{uni_common(plan.values)}"
-    )
+    return f"{uni_side_flag(plan)} {wrist_caps(plan.values)} {uni_common(plan.values)}"
 
 
 def bi_env(plan: Plan, gate: bool = True) -> dict:

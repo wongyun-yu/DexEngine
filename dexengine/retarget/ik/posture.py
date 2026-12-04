@@ -105,6 +105,44 @@ class PosturePrior:
         self._bar_idx = np.array([int(np.searchsorted(self.dof_adr, j.dadr)) for j in self.barrier_joints], dtype=int)
         self._bar_a = np.array([j.band[0] for j in self.barrier_joints])
         self._bar_b = np.array([j.band[1] for j in self.barrier_joints])
+        self._build_vec_tables()
+
+    def _build_vec_tables(self) -> None:
+        """Precompute dense NumPy index/parameter arrays so `forces()` avoids per-step Python dicts/loops."""
+        didx = {int(d): i for i, d in enumerate(self.dof_adr)}
+        self._has_shaped = (
+            self.lam_syn > 0 or self.lam_mcp > 0 or self.lam_hx > 0 or self.lam_rest > 0 or self.lam_abd > 0
+        )
+        self._mcp_q = np.array([fg.mcp.qadr for fg in self.fingers], dtype=int)
+        self._pip_q = np.array([fg.pip.qadr for fg in self.fingers], dtype=int)
+        self._dip_q = np.array([fg.dip.qadr for fg in self.fingers], dtype=int)
+        self._mcp_d = np.array([didx[fg.mcp.dadr] for fg in self.fingers], dtype=int)
+        self._pip_d = np.array([didx[fg.pip.dadr] for fg in self.fingers], dtype=int)
+        self._dip_d = np.array([didx[fg.dip.dadr] for fg in self.fingers], dtype=int)
+        self._mcp_s = np.array([fg.mcp.sign for fg in self.fingers], dtype=float)
+        self._pip_s = np.array([fg.pip.sign for fg in self.fingers], dtype=float)
+        self._dip_s = np.array([fg.dip.sign for fg in self.fingers], dtype=float)
+        self._mcp_n = np.array([fg.mcp.neutral for fg in self.fingers], dtype=float)
+        self._pip_n = np.array([fg.pip.neutral for fg in self.fingers], dtype=float)
+        self._dip_n = np.array([fg.dip.neutral for fg in self.fingers], dtype=float)
+        self._has_dip = np.array([fg.has_dip for fg in self.fingers], dtype=bool)
+        self._rho_dp = np.where(self._has_dip, self.rho_dp, 1.0)
+        rest_rows = [
+            (k, didx[j.dadr], j.qadr, j.sign, j.neutral, j.rest)
+            for k, fg in enumerate(self.fingers)
+            for j in ([fg.mcp, fg.pip, fg.dip] if fg.has_dip else [fg.mcp, fg.pip])
+        ]
+        self._rest_f = np.array([r[0] for r in rest_rows], dtype=int)
+        self._rest_d = np.array([r[1] for r in rest_rows], dtype=int)
+        self._rest_q = np.array([r[2] for r in rest_rows], dtype=int)
+        self._rest_s = np.array([r[3] for r in rest_rows], dtype=float)
+        self._rest_n = np.array([r[4] for r in rest_rows], dtype=float)
+        self._rest_r = np.array([r[5] for r in rest_rows], dtype=float)
+        abd_rows = [(k, didx[j.dadr], j.qadr, j.neutral) for k, fg in enumerate(self.fingers) for j in fg.abd]
+        self._abd_f = np.array([r[0] for r in abd_rows], dtype=int)
+        self._abd_d = np.array([r[1] for r in abd_rows], dtype=int)
+        self._abd_q = np.array([r[2] for r in abd_rows], dtype=int)
+        self._abd_n = np.array([r[3] for r in abd_rows], dtype=float)
 
     # --- configuration-time pieces -------------------------------------------------------------------------------
     def _barrier_bands(self, model: mujoco.MjModel) -> list[AbdJoint]:
@@ -185,17 +223,40 @@ class PosturePrior:
     def forces(self, q: np.ndarray, t: int, q_prev: np.ndarray | None) -> np.ndarray:
         """Force vector over `dof_adr` for the current configuration, frame `t` and the previous accepted frame."""
         out = np.zeros(self.dof_adr.size)
-        if self.lam_syn > 0 or self.lam_mcp > 0 or self.lam_hx > 0 or self.lam_rest > 0 or self.lam_abd > 0:
-            f = {int(d): 0.0 for d in self.dof_adr}
-            self._shaped_terms(q, t, f)
-            out = np.array([f[int(d)] for d in self.dof_adr])
+        if self._has_shaped and self.fingers:
+            w = self.weights[t]
+            p_mcp = self._mcp_s * (q[self._mcp_q] - self._mcp_n)
+            p_pip = self._pip_s * (q[self._pip_q] - self._pip_n)
+            p_dip = self._dip_s * (q[self._dip_q] - self._dip_n)
+            if self.lam_syn > 0:
+                r1 = p_dip - self._rho_dp * p_pip
+                if self.one_sided:
+                    r1 = np.maximum(r1, 0.0)
+                np.add.at(out, self._dip_d, -self.lam_syn * w * r1 * self._dip_s)
+                np.add.at(out, self._pip_d, self.lam_syn * w * self._rho_dp * r1 * self._pip_s)
+            if self.lam_mcp > 0:
+                r2 = p_pip - self.rho_pm * p_mcp
+                if self.one_sided:
+                    r2 = np.maximum(r2, 0.0)
+                np.add.at(out, self._pip_d, -self.lam_mcp * w * r2 * self._pip_s)
+                np.add.at(out, self._mcp_d, self.lam_mcp * w * self.rho_pm * r2 * self._mcp_s)
+            if self.lam_hx > 0:
+                np.add.at(out, self._pip_d, -self.lam_hx * np.minimum(p_pip, 0.0) * self._pip_s)
+                hd = self._has_dip
+                if hd.any():
+                    np.add.at(out, self._dip_d[hd], -self.lam_hx * np.minimum(p_dip[hd], 0.0) * self._dip_s[hd])
+            if self.lam_rest > 0 and self._rest_d.size:
+                phi = self._rest_s * (q[self._rest_q] - self._rest_n)
+                np.add.at(out, self._rest_d, -self.lam_rest * w[self._rest_f] * (phi - self._rest_r) * self._rest_s)
+            if self.lam_abd > 0 and self._abd_d.size:
+                np.add.at(out, self._abd_d, -self.lam_abd * w[self._abd_f] * (q[self._abd_q] - self._abd_n))
         if self._bar_idx.size:
             x = q[self.qpos_adr[self._bar_idx]]
-            out[self._bar_idx] = out[self._bar_idx] + (-self.lam_lim) * (
+            out[self._bar_idx] += (-self.lam_lim) * (
                 np.minimum(x - self._bar_a, 0.0) + np.maximum(x - self._bar_b, 0.0)
             )
         if q_prev is not None and self.lam_vel > 0:
-            out = out + (-self.lam_vel) * (q[self.qpos_adr] - q_prev[self.qpos_adr])
+            out += (-self.lam_vel) * (q[self.qpos_adr] - q_prev[self.qpos_adr])
         return out
 
     def write(self, data: mujoco.MjData, t: int, q_prev: np.ndarray | None) -> None:

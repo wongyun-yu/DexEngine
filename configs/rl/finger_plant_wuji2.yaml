@@ -1,0 +1,30 @@
+# Realistic finger-drive parameters for the Wuji Hand 2 (as mounted on RB-Y1): used when
+# finger_plant = identified (dexengine/rl/tasks/scene/finger_plant.py).
+#
+# Replaces overly stiff/overdamped nominal hand defaults (kd/kp = 0.25 s, armature = 0.01) with realistic
+# micro-actuator damping ratios, rotor inertia, and per-joint Coulomb friction.
+# Units: N m, rad, s, kg m^2. Joint names are the RIGHT hand's; the left hand takes the same value by joint.
+physics_dt: 0.01
+kd_over_kp_s: 0.035
+armature: 0.0005
+joints:
+  right_thumb_cmc_flex: {kp: 3.0, friction_nm: 0.015}
+  right_thumb_cmc_abd: {kp: 3.0, friction_nm: 0.015}
+  right_thumb_mcp: {kp: 1.5, friction_nm: 0.010}
+  right_thumb_ip: {kp: 1.5, friction_nm: 0.010}
+  right_index_finger_mcp_flex: {kp: 10.0, friction_nm: 0.035}
+  right_index_finger_mcp_abd: {kp: 1.0, friction_nm: 0.010}
+  right_index_finger_pip: {kp: 1.5, friction_nm: 0.006}
+  right_index_finger_dip: {kp: 1.5, friction_nm: 0.006}
+  right_middle_finger_mcp_flex: {kp: 10.0, friction_nm: 0.035}
+  right_middle_finger_mcp_abd: {kp: 1.0, friction_nm: 0.008}
+  right_middle_finger_pip: {kp: 1.5, friction_nm: 0.006}
+  right_middle_finger_dip: {kp: 1.5, friction_nm: 0.006}
+  right_ring_finger_mcp_flex: {kp: 10.0, friction_nm: 0.035}
+  right_ring_finger_mcp_abd: {kp: 1.0, friction_nm: 0.008}
+  right_ring_finger_pip: {kp: 1.5, friction_nm: 0.006}
+  right_ring_finger_dip: {kp: 1.5, friction_nm: 0.006}
+  right_pinky_mcp_flex: {kp: 10.0, friction_nm: 0.030}
+  right_pinky_mcp_abd: {kp: 1.0, friction_nm: 0.008}
+  right_pinky_pip: {kp: 1.5, friction_nm: 0.006}
+  right_pinky_dip: {kp: 1.5, friction_nm: 0.008}

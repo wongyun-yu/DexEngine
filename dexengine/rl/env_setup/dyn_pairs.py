@@ -23,6 +23,7 @@ def build_dyn_pairs(cfg, args_cli, ctx_label) -> None:
     from dexengine.core import stdio  # noqa: PLC0415
     from dexengine.data.objects import dyn_pairs as DP  # noqa: PLC0415 — owner of the rule
     from dexengine.rl.tasks.scene import collision_dyn_pairs as DG  # noqa: PLC0415 — the reader's cfg key
+    from dexengine.rl.tasks.scene import collision_groups as CG  # noqa: PLC0415 — per-env collision groups owner
 
     seqs = [t for t in (args_cli.sequence or "").split(",") if t]
     seq_dir = getattr(args_cli, "sequence_dir", None)
@@ -40,6 +41,8 @@ def build_dyn_pairs(cfg, args_cli, ctx_label) -> None:
         off.append(pair is not None)
         cut += [f"{q}: {pair['a']}×{pair['b']}"] if pair else []
     setattr(cfg, DG.CFG_KEY, off)
+    if any(off):
+        CG.require_env_groups(cfg)
     print(
         f"{DG.MARK} {ctx_label}: clips {len(seqs)} · pair_off {sum(off)}"
         + "".join(f" · {n}" for n in cut)

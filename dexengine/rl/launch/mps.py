@@ -33,8 +33,8 @@ VRAM_4W_FREE_MIB = 28000
 RAM_4W_GIB = 32.0
 #: Empirical single-bundle W=2 VRAM footprint (MiB) for multi-bundle-per-GPU slot planning (>= 48 GiB GPUs pick 2×W=2).
 SLOT_VRAM_MIB = 20500
-#: Host memory (GiB) planned per bundle at W=2 with TORCHINDUCTOR_COMPILE_THREADS=1: the measured peak RSS of one such
-#: bundle (about 25 GiB) plus headroom.
+#: Empirical single-bundle W=2 host RSS (GiB) with TORCHINDUCTOR_COMPILE_THREADS=1 (measured 25.2 GiB on 48 GiB pods;
+#: 2xW=2 peaked at 50.3 GiB inside a 90 GiB pod vs 107.3 GiB before disabling Inductor's 32x SubprocPool forks).
 SLOT_RAM_GIB = 28.0
 VRAM_UTIL_FRAC = 0.90
 RAM_UTIL_FRAC = 0.85
@@ -45,7 +45,6 @@ SLOTS_ENV = "DEXENGINE_GPU_SLOTS"
 #: campaign pipeline, packing up to 2xW=2 on >= 48 GiB GPUs with >= 66 GiB RAM/GPU).
 GPU_MODES = ("throughput", "single")
 GPU_MODE_ENV = "DEXENGINE_GPU_MODE"
-DEFAULT_PLAN_MODE = "throughput"
 MARK = "[MPS_LAUNCH]"
 PIPE_ENV = "CUDA_MPS_PIPE_DIRECTORY"
 #: Set by whoever hands a launch a shared MPS daemon it started pinned to one physical GPU (the cluster runner's
@@ -59,6 +58,12 @@ def default_gpu_mode(slots: int = 1) -> str:
     return "throughput" if int(slots) >= 2 else "single"
 
 
+def _rl_memory_defaults() -> dict[str, str]:
+    from dexengine.rl.launch.process import RL_MEMORY_ENV_DEFAULTS  # noqa: PLC0415
+
+    return RL_MEMORY_ENV_DEFAULTS
+
+
 @dataclasses.dataclass(frozen=True)
 class GpuConcurrency:
     """Resolved per-GPU bundle concurrency: ``slots`` independent bundles x ``workers`` MPS ranks per bundle."""
@@ -68,7 +73,7 @@ class GpuConcurrency:
     per_slot_mib: int
     total_mib: int
     free_mib: int
-    mode: str = DEFAULT_PLAN_MODE
+    mode: str
 
 
 def gpu_slots_from_env(environ: dict | None = None) -> int:
@@ -100,8 +105,9 @@ def _single_bundle_workers(
 ) -> int:
     """Empirically optimal single-bundle MPS worker count for NE envs on one GPU.
 
-    Measured on 32 GiB and 48 GiB GPUs at NE=4096, W=4 (4 x 1024 envs) was the wall-time minimum: W=8 and W=16 were
-    slower (smaller PhysX grids per worker, MPS context switching, rank 0's serial update) and used more host memory.
+    Across 32 GiB and 48 GiB GPUs (NE=4096, both 11.5 vCPU and 23 vCPU), W=4 (4x1024 envs) is the wall-time minimum:
+    W=8 (+2.6–5.9% slower) and W=16 (+30%+ slower) degrade from smaller per-worker PhysX grids, MPS context switching,
+    and serialized Rank-0 PPO updates, while using 1.5–2.6x more host RAM.
     """
     ram_ok = host_ram_gib is None or host_ram_gib >= RAM_4W_GIB
     cpu_ok = usable_cpus is None or usable_cpus >= 4
@@ -131,8 +137,9 @@ def plan_gpu_concurrency(
       - >= 32 GiB GPUs (32 / 48 / 80 / 96+ GiB) with >= 32 GiB RAM & >= 4 vCPU -> 1 bundle x W=4
     - ``mode="throughput"`` (large-scale multi-bundle campaign pipeline):
       - 24 GiB GPUs -> 1 bundle x W=2
-      - 32 GiB GPUs -> 1 bundle x W=4
-      - 48 GiB GPUs with >= 66 GiB RAM/GPU -> 2 bundles x W=2 (1 bundle when RAM or per-slot VRAM is tight)
+      - 32 GiB GPUs -> 1 bundle x W=4 (2.03x speedup; safe across all datasets with adaptive object_pin)
+      - 48 GiB GPUs with >= 66 GiB RAM/GPU -> 2 bundles x W=2 (2.51x cluster throughput; falls back to 1xW=4 when RAM
+        or per-slot VRAM is tight)
       - 80 / 96+ GiB GPUs -> conservative 2 bundles x W=2 default until empirically tuned (override via
         --slots-per-gpu / --mps-workers)
     """
@@ -349,23 +356,32 @@ def _start_private_mps(gpu: str) -> tuple[str, str, bool]:
         return existing, log_dir, False
     if not shutil.which("nvidia-cuda-mps-control"):
         raise RecipeError(f"{MARK} nvidia-cuda-mps-control not found in PATH — cannot start MPS_WORKERS > 1")
-    tag = f"dex_mps_{os.getpid()}_{int(time.time())}"
-    pipe_dir, log_dir = f"/tmp/{tag}_p", f"/tmp/{tag}_l"
-    Path(pipe_dir).mkdir(parents=True, exist_ok=True)
-    Path(log_dir).mkdir(parents=True, exist_ok=True)
-    daemon_env = dict(os.environ)
-    if gpu:
-        daemon_env["CUDA_VISIBLE_DEVICES"] = gpu
-    daemon_env["CUDA_MPS_PIPE_DIRECTORY"] = pipe_dir
-    daemon_env["CUDA_MPS_LOG_DIRECTORY"] = log_dir
-    r = subprocess.run(["nvidia-cuda-mps-control", "-d"], env=daemon_env, capture_output=True, text=True)
-    if r.returncode != 0:
+    for attempt in range(2):
+        tag = f"dex_mps_{os.getpid()}_{int(time.time())}_{attempt}"
+        pipe_dir, log_dir = f"/tmp/{tag}_p", f"/tmp/{tag}_l"
+        Path(pipe_dir).mkdir(parents=True, exist_ok=True)
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+        daemon_env = dict(os.environ)
+        if gpu:
+            daemon_env["CUDA_VISIBLE_DEVICES"] = gpu
+        daemon_env["CUDA_MPS_PIPE_DIRECTORY"] = pipe_dir
+        daemon_env["CUDA_MPS_LOG_DIRECTORY"] = log_dir
+        r = subprocess.run(["nvidia-cuda-mps-control", "-d"], env=daemon_env, capture_output=True, text=True)
+        if r.returncode == 0:
+            time.sleep(1.0)
+            print(f"{MARK} started private CUDA MPS daemon GPU={gpu} pipe={pipe_dir}", flush=True)
+            return pipe_dir, log_dir, True
+        ctrl_log = ""
+        for p in sorted(Path(log_dir).glob("*.log")):
+            ctrl_log += f" [{p.name}: {p.read_text(errors='replace').strip()}]"
         shutil.rmtree(pipe_dir, ignore_errors=True)
         shutil.rmtree(log_dir, ignore_errors=True)
-        raise RecipeError(f"{MARK} nvidia-cuda-mps-control -d failed (rc={r.returncode}): {r.stderr.strip()}")
-    time.sleep(1.0)
-    print(f"{MARK} started private CUDA MPS daemon GPU={gpu} pipe={pipe_dir}", flush=True)
-    return pipe_dir, log_dir, True
+        if attempt == 0:
+            time.sleep(1.5)
+            continue
+        detail = f"{r.stderr.strip()}{ctrl_log}".strip()
+        raise RecipeError(f"{MARK} nvidia-cuda-mps-control -d failed (rc={r.returncode}): {detail}")
+    raise RecipeError(f"{MARK} nvidia-cuda-mps-control -d failed")
 
 
 def _stop_private_mps(pipe_dir: str, log_dir: str, owned: bool) -> None:
@@ -379,7 +395,7 @@ def _stop_private_mps(pipe_dir: str, log_dir: str, owned: bool) -> None:
 
 
 def _available_cpus() -> int:
-    """Cgroup-aware CPU limit (a container's cpu.max, which can be fractional), falling back to os.cpu_count()."""
+    """Cgroup-aware CPU limit (respects k8s cpu.max such as 11.5 vCPU), falling back to os.cpu_count()."""
     try:
         from dexengine.core import capacity as C  # noqa: PLC0415
 
@@ -389,12 +405,27 @@ def _available_cpus() -> int:
 
 
 def _worker_env(
-    base_env: dict, *, workers: int, rank: int, gpu: str, port: int, pipe_dir: str, log_dir: str, tmp: Path
+    base_env: dict,
+    *,
+    workers: int,
+    rank: int,
+    gpu: str,
+    port: int,
+    pipe_dir: str,
+    log_dir: str,
+    tmp: Path,
+    cpu_budget: int | None = None,
 ) -> dict:
     """Full environment for worker `rank`: same GPU (`LOCAL_RANK=0`), gloo MPS flag, persistent JIT caches."""
+    from dexengine.rl.launch import cpu_affinity as CA  # noqa: PLC0415
+
     slots = max(1, gpu_slots_from_env(base_env))
-    cores = max(1, _available_cpus() // (workers * slots))
-    math_t = str(max(1, min(8, cores // 2)))
+    if cpu_budget is None:
+        raw_b = str(base_env.get(CA.CPU_BUDGET_ENV, "")).strip()
+        avail = int(raw_b) if raw_b.isdigit() and int(raw_b) >= 1 else _available_cpus()
+    else:
+        avail = max(1, int(cpu_budget))
+    threads = CA.rl_worker_threads(avail, workers, slots) if CA.rl_threads_enabled(base_env) else {}
     g_tag = (gpu or "0").replace(",", "_")
     cache_root = (
         Path(base_env.get("DEXENGINE_JIT_CACHE_DIR") or (Path.home() / ".cache" / "dexengine"))
@@ -414,15 +445,15 @@ def _worker_env(
         RANK=str(rank),
         LOCAL_RANK="0",
         DEXENGINE_INTRA_GPU_MPS="1",
-        OMP_NUM_THREADS=math_t,
-        MKL_NUM_THREADS=math_t,
-        OPENBLAS_NUM_THREADS=str(min(8, cores)),
-        PXR_WORK_THREAD_LIMIT=str(cores),
+        **threads,
         TMPDIR=str(tmp),
         TORCHINDUCTOR_CACHE_DIR=str(ind_dir),
         TORCHINDUCTOR_FX_GRAPH_CACHE="1",
         TORCHINDUCTOR_AUTOGRAD_CACHE="1",
-        TORCHINDUCTOR_COMPILE_THREADS=base_env.get("TORCHINDUCTOR_COMPILE_THREADS", "1"),
+        TORCHINDUCTOR_COMPILE_THREADS=base_env.get(
+            "TORCHINDUCTOR_COMPILE_THREADS",
+            _rl_memory_defaults()["TORCHINDUCTOR_COMPILE_THREADS"],
+        ),
         WARP_CACHE_DIR=str(wp_dir),
     )
     return env
@@ -470,8 +501,40 @@ def _killpg_quiet(pid: int) -> None:
         pass
 
 
+@contextlib.contextmanager
+def _sigterm_to_exit():
+    """Convert SIGTERM into SystemExit(143) so try/finally tears down worker process groups and private MPS."""
+    prev = signal.getsignal(signal.SIGTERM)
+
+    def _on_term(_signum, _frame):
+        raise SystemExit(143)
+
+    signal.signal(signal.SIGTERM, _on_term)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+
+
+def _log_worker_affinity(
+    gpu: str, pid: int, aff: tuple[list[int], str] | None, cpu_budget: int, w: int, base_env: dict[str, str]
+) -> None:
+    from dexengine.rl.launch import cpu_affinity as CA  # noqa: PLC0415
+
+    aff_cpus = aff[0] if aff else None
+    _ok, verified = CA.verify_pid_affinity(pid, aff_cpus)
+    aff_desc = f"{verified} ({aff[1]})" if aff else "unchanged"
+    if CA.rl_threads_enabled(base_env):
+        th = CA.rl_worker_threads(cpu_budget, w, gpu_slots_from_env())
+        t_desc = f"OMP={th['OMP_NUM_THREADS']}/BLAS={th['OPENBLAS_NUM_THREADS']}/PXR={th['PXR_WORK_THREAD_LIMIT']}"
+    else:
+        t_desc = "default(opt-out)"
+    print(f"{CA.MARK} GPU{gpu} affinity={aff_desc} budget={cpu_budget} threads={t_desc}", flush=True)
+
+
 def start_mps_workers(launch, root: Path) -> int:
     """Run `launch.mps_workers` synchronized intra-GPU MPS workers to completion and check all logs for overflows."""
+    from dexengine.rl.launch import cpu_affinity as CA  # noqa: PLC0415
     from dexengine.rl.launch import process as P  # noqa: PLC0415
 
     gpu = launch.process_env.get("CUDA_VISIBLE_DEVICES", "")
@@ -479,15 +542,19 @@ def start_mps_workers(launch, root: Path) -> int:
         raise RecipeError(f"{MARK} MPS_WORKERS={launch.mps_workers} requires a single GPU, got GPU={gpu!r}")
     w = resolve_auto_workers(launch)
     port = _free_port()
+    aff = CA.resolve_gpu_affinity(gpu)
+    aff_cpus = aff[0] if aff else None
+    cpu_budget = CA.gpu_cpu_budget(gpu, _available_cpus(), affinity_cpus=aff_cpus)
     base_env = P.child_environ(launch, root)
     isaac_sh = str(P.isaaclab_dir(root) / "isaaclab.sh")
-    pipe_dir, log_dir, owned = _start_private_mps(gpu)
-    if owned and gpu:
-        # private MPS daemon already pins physical `gpu` as its sole device 0 (a shared pinned one: child_environ)
-        base_env["CUDA_VISIBLE_DEVICES"] = client_visible_devices(gpu, owned=True, environ={})
+    pipe_dir = log_dir = None
+    owned = False
     procs, tmps = [], []
-    with contextlib.ExitStack() as stack:
+    with contextlib.ExitStack() as stack, _sigterm_to_exit():
         try:
+            pipe_dir, log_dir, owned = _start_private_mps(gpu)
+            if owned and gpu:
+                base_env["CUDA_VISIBLE_DEVICES"] = client_visible_devices(gpu, owned=True, environ={})
             for rank in range(w):
                 r_argv = worker_argv(launch.argv, w, rank)
                 lp = rank_log(launch.log, rank)
@@ -495,7 +562,15 @@ def start_mps_workers(launch, root: Path) -> int:
                 tmp.mkdir(parents=True, exist_ok=True)
                 tmps.append(tmp)
                 env = _worker_env(
-                    base_env, workers=w, rank=rank, gpu=gpu, port=port, pipe_dir=pipe_dir, log_dir=log_dir, tmp=tmp
+                    base_env,
+                    workers=w,
+                    rank=rank,
+                    gpu=gpu,
+                    port=port,
+                    pipe_dir=pipe_dir,
+                    log_dir=log_dir,
+                    tmp=tmp,
+                    cpu_budget=cpu_budget,
                 )
                 fh = stack.enter_context(open(lp, "wb"))
                 print(f"{MARK} [{time.strftime('%T')}] rank {rank}/{w} GPU{gpu} -> {lp}", flush=True)
@@ -506,13 +581,16 @@ def start_mps_workers(launch, root: Path) -> int:
                     stdout=fh,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
-                    preexec_fn=P._die_with_parent(os.getpid()),
+                    preexec_fn=P._child_preexec(os.getpid(), aff_cpus),
                 )
+                if rank == 0:
+                    _log_worker_affinity(gpu, p.pid, aff, cpu_budget, w, base_env)
                 procs.append((rank, p, lp))
                 if rank + 1 < w:
                     time.sleep(LAUNCH_STAGGER_S)
             rcs = _wait_all(procs)
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             for _rank, p, _lp in procs:
                 if p.poll() is None:
                     _killpg_quiet(p.pid)

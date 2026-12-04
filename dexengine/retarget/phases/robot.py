@@ -161,6 +161,135 @@ def run_single_generate_xml(
         return False
 
 
+def _inproc_enabled() -> bool:
+    return os.environ.get("DEXENGINE_RETARGET_INPROC", "0") == "1"
+
+
+def _inproc_worker_init() -> None:
+    os.environ["MUJOCO_GL"] = _CHILD_MUJOCO_GL
+    blas_pin.apply("dexengine.retarget.phases.robot.worker")
+
+
+def _inproc_generate_xml_task(payload: tuple) -> tuple[bool, str]:
+    dataset_dir, dataset_name, triplet_id, clip_id, robot_type, embodiment_type, skip_existing, collision_mode = payload
+    from dexengine.retarget.scene.compose import build_scene  # noqa: PLC0415
+
+    task = f"{triplet_id}__{clip_id}" if clip_id is not None else triplet_id
+    task_dir = robot_task_dir(dataset_dir, robot_type, embodiment_type, task)
+    try:
+        fp = RFP.current(
+            dataset_dir, dataset_name, robot_type, embodiment_type, task, "generate-xml", hand_rig_dir(robot_type)
+        )
+        if skip_existing and RFP.verdict(task_dir, "generate-xml", fp) == "fresh" and xml_outputs_complete(task_dir):
+            return True, "reuse"
+        kind = {"unknown": "nofp", "stale": "diff", "none": "new"}[
+            RFP.verdict(task_dir, "generate-xml", fp) if xml_outputs_complete(task_dir) else "none"
+        ]
+        _drop_outputs(task_dir, "generate-xml")
+        build_scene(
+            str(dataset_dir),
+            dataset_name,
+            task,
+            0,
+            robot_type,
+            embodiment_type,
+            use_visual_mesh_as_collision=(collision_mode == "visual-hull"),
+        )
+        if not xml_outputs_complete(task_dir):
+            return False, kind
+        RFP.stamp(task_dir, "generate-xml", fp)
+        return True, kind
+    except Exception as e:  # noqa: BLE001
+        log_error(f"  ✗ generate-xml ({task}): {e}")
+        return False, "new"
+
+
+def _inproc_ik_task(payload: tuple) -> tuple[bool, str]:
+    (
+        dataset_dir,
+        dataset_name,
+        triplet_id,
+        clip_id,
+        robot_type,
+        embodiment_type,
+        skip_existing,
+        save_video,
+        ref_dt,
+    ) = payload
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from dexengine.retarget.ik import __main__ as ik_main  # noqa: PLC0415
+
+    task = f"{triplet_id}__{clip_id}" if clip_id is not None else triplet_id
+    ik_dir = robot_data_dir(dataset_dir, robot_type, embodiment_type, task)
+    ik_file = ik_dir / "trajectory_kinematic.npz"
+    try:
+        fp = RFP.current(dataset_dir, dataset_name, robot_type, embodiment_type, task, "ik", hand_rig_dir(robot_type))
+        have = ik_result_valid(ik_file, ref_dt)
+        if skip_existing and have and RFP.verdict(ik_dir.parent, "ik", fp) == "fresh":
+            annotation_path = ik_dir / "text_annotations.json"
+            if not annotation_path.is_file():
+                save_taco_text_annotation(
+                    dataset_dir=dataset_dir,
+                    robot_type=robot_type,
+                    embodiment_type=embodiment_type,
+                    triplet_id=triplet_id,
+                    clip_id=clip_id,
+                )
+            return True, "reuse"
+        kind = {"unknown": "nofp", "stale": "diff", "none": "new"}[
+            RFP.verdict(ik_dir.parent, "ik", fp) if have else "none"
+        ]
+        _drop_outputs(ik_dir.parent, "ik")
+        args = SimpleNamespace(
+            dataset_dir=str(dataset_dir),
+            dataset_name=dataset_name,
+            robot_type=robot_type,
+            embodiment_type=embodiment_type,
+            task=task,
+            data_id=0,
+            ref_dt=float(ref_dt),
+            show_viewer=False,
+            save_video=bool(save_video),
+            debug_rollout=False,
+            seed=0,
+        )
+        ik_main.run(args)
+        if not ik_result_valid(ik_file, ref_dt):
+            return False, kind
+        RFP.stamp(ik_dir.parent, "ik", fp)
+        save_taco_text_annotation(
+            dataset_dir=dataset_dir,
+            robot_type=robot_type,
+            embodiment_type=embodiment_type,
+            triplet_id=triplet_id,
+            clip_id=clip_id,
+        )
+        return True, kind
+    except Exception as e:  # noqa: BLE001
+        log_error(f"  ✗ ik ({task}): {e}")
+        return False, "new"
+
+
+def _run_inproc_pool(phase: str, fn, payloads: list[tuple], skip_existing: bool) -> int:
+    from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
+
+    from dexengine.core import capacity  # noqa: PLC0415
+    from dexengine.retarget.phases.common import STEP  # noqa: PLC0415
+
+    success = 0
+    with capacity.sized(STEP, len(payloads), RUN.workers) as cap, ProcessPoolExecutor(
+        max_workers=cap.workers, initializer=_inproc_worker_init
+    ) as ex:
+        for ok, kind in ex.map(fn, payloads):
+            if ok:
+                success += 1
+            if skip_existing:
+                t = _SKIP_TALLY.setdefault(phase, {})
+                t[kind] = t.get(kind, 0) + 1
+    return success
+
+
 def run_generate_xml(
     dataset_dir: Path,
     robot_type: str,
@@ -184,14 +313,37 @@ def run_generate_xml(
         log_error("No processed TACO clips matched the requested input/filter")
         return False
 
-    def _one(i_clip):
-        i, clip = i_clip
-        log_info(f"[{i}/{len(clips)}] {clip['task']}")
-        return run_single_generate_xml(
-            dataset_dir, clip["triplet"], clip["sequence"], robot_type, embodiment_type, skip_existing, collision_mode
-        )
+    if _inproc_enabled():
+        ensure_robot_assets(dataset_dir, robot_type)
+        payloads = [
+            (
+                dataset_dir,
+                RUN.dataset_name,
+                c["triplet"],
+                c["sequence"],
+                robot_type,
+                embodiment_type,
+                skip_existing,
+                collision_mode,
+            )
+            for c in clips
+        ]
+        success = _run_inproc_pool("generate-xml", _inproc_generate_xml_task, payloads, skip_existing)
+    else:
+        def _one(i_clip):
+            i, clip = i_clip
+            log_info(f"[{i}/{len(clips)}] {clip['task']}")
+            return run_single_generate_xml(
+                dataset_dir,
+                clip["triplet"],
+                clip["sequence"],
+                robot_type,
+                embodiment_type,
+                skip_existing,
+                collision_mode,
+            )
 
-    success = sum(1 for ok in _pmap(_one, list(enumerate(clips, 1))) if ok)
+        success = sum(1 for ok in _pmap(_one, list(enumerate(clips, 1))) if ok)
     if skip_existing:
         _skip_report("generate-xml")
 
@@ -337,21 +489,38 @@ def run_ik(
         log_error("No processed TACO clips matched the requested input/filter")
         return False
 
-    def _one(i_clip):
-        i, clip = i_clip
-        log_info(f"[{i}/{len(clips)}] {clip['task']}")
-        return run_single_ik(
-            dataset_dir,
-            clip["triplet"],
-            clip["sequence"],
-            robot_type,
-            embodiment_type,
-            skip_existing,
-            save_video,
-            ref_dt,
-        )
+    if _inproc_enabled():
+        payloads = [
+            (
+                dataset_dir,
+                RUN.dataset_name,
+                c["triplet"],
+                c["sequence"],
+                robot_type,
+                embodiment_type,
+                skip_existing,
+                save_video,
+                ref_dt,
+            )
+            for c in clips
+        ]
+        success = _run_inproc_pool("ik", _inproc_ik_task, payloads, skip_existing)
+    else:
+        def _one(i_clip):
+            i, clip = i_clip
+            log_info(f"[{i}/{len(clips)}] {clip['task']}")
+            return run_single_ik(
+                dataset_dir,
+                clip["triplet"],
+                clip["sequence"],
+                robot_type,
+                embodiment_type,
+                skip_existing,
+                save_video,
+                ref_dt,
+            )
 
-    success = sum(1 for ok in _pmap(_one, list(enumerate(clips, 1))) if ok)
+        success = sum(1 for ok in _pmap(_one, list(enumerate(clips, 1))) if ok)
     if skip_existing:
         _skip_report("ik")
 

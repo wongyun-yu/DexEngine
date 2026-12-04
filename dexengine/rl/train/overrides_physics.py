@@ -81,6 +81,112 @@ def apply_physics_overrides(*, args_cli, cfg):
     else:
         print("[train_cfg_overrides] ADDITIONAL COMPONENTS disabled (--enable_additional_components=0)")
 
+    _apply_extra_dr_overrides(args_cli, cfg)
+
+
+def _parse_range(raw: str | None) -> tuple[float, float] | None:
+    if not raw:
+        return None
+    parts = [p.strip() for p in str(raw).split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"expected 'lo,hi' range, got {raw!r}")
+    lo, hi = float(parts[0]), float(parts[1])
+    if lo > hi:
+        raise ValueError(f"range lo > hi: {raw!r}")
+    return (lo, hi)
+
+
+def _apply_extra_dr_overrides(args_cli, cfg) -> None:
+    """Wire friction band/DR, hand friction DR, wrench DR, spawn jitter, finger PD DR, and obs noise."""
+    if hasattr(cfg, "events"):
+        f_range = _parse_range(getattr(args_cli, "friction_dr_range", None))
+        band_mode = str(getattr(args_cli, "friction_band_mode", "scale") or "scale")
+        for ev_name in ("physics_dr_friction", "physics_dr_friction_left"):
+            ev = getattr(cfg.events, ev_name, None)
+            if ev is None or not hasattr(ev, "params"):
+                continue
+            if f_range is not None:
+                ev.params["static_friction_scale_range"] = f_range
+                ev.params["dynamic_friction_scale_range"] = f_range
+            ev.params["band_mode"] = band_mode
+        if f_range is not None or band_mode != "scale":
+            print(f"[train_cfg_overrides] FRICTION_DR: range={f_range} band_mode={band_mode}")
+
+        hf_dr = _parse_range(getattr(args_cli, "hand_friction_dr_range", None))
+        if hf_dr is not None:
+            from isaaclab.managers import EventTermCfg as _EventTerm  # noqa: PLC0415
+
+            from dexengine.rl.tasks.mdp.events.friction_schedule import (  # noqa: PLC0415
+                randomize_hand_friction_at_reset,
+            )
+
+            cfg.events.physics_dr_hand_friction = _EventTerm(
+                func=randomize_hand_friction_at_reset, mode="reset", params={"scale_range": hf_dr}
+            )
+            print(f"[train_cfg_overrides] HAND_FRICTION_DR: scale_range={hf_dr}")
+
+        fn = float(getattr(args_cli, "obj_disturb_force_n", 0.0) or 0.0)
+        tn = float(getattr(args_cli, "obj_disturb_torque_nm", 0.0) or 0.0)
+        if fn > 0.0 or tn > 0.0:
+            prob = float(getattr(args_cli, "obj_disturb_prob", 0.35) or 0.35)
+            for ev_name in ("gravity_ramp", "gravity_ramp_left"):
+                ev = getattr(cfg.events, ev_name, None)
+                if ev is not None and hasattr(ev, "params"):
+                    ev.params["disturb_force_n"] = fn
+                    ev.params["disturb_torque_nm"] = tn
+                    ev.params["disturb_prob"] = prob
+                    ev.params["disturb_warmup_steps"] = int(ev.params.get("ramp_steps", 0))
+            print(f"[train_cfg_overrides] OBJ_DISTURB_WRENCH: force={fn}N torque={tn}Nm prob={prob}")
+
+        jm = float(getattr(args_cli, "obj_spawn_jitter_m", 0.0) or 0.0)
+        jd = float(getattr(args_cli, "obj_spawn_jitter_deg", 0.0) or 0.0)
+        if jm > 0.0 or jd > 0.0:
+            for ev_name in ("reset_object", "reset_object_left"):
+                ev = getattr(cfg.events, ev_name, None)
+                if ev is not None and hasattr(ev, "params"):
+                    ev.params["spawn_jitter_m"] = jm
+                    ev.params["spawn_jitter_deg"] = jd
+            print(f"[train_cfg_overrides] OBJ_SPAWN_JITTER: xy=+-{jm}m yaw=+-{jd}deg")
+
+        fp_dr = float(getattr(args_cli, "finger_plant_dr_scale", 0.0) or 0.0)
+        if fp_dr > 0.0:
+            from isaaclab.managers import EventTermCfg as _EventTerm  # noqa: PLC0415
+
+            from dexengine.rl.tasks.mdp.events.disturbance import randomize_finger_plant_at_reset  # noqa: PLC0415
+
+            lo, hi = max(0.2, 1.0 - fp_dr), 1.0 + fp_dr
+            cfg.events.physics_dr_finger_plant = _EventTerm(
+                func=randomize_finger_plant_at_reset,
+                mode="reset",
+                params={"stiffness_scale_range": (lo, hi), "damping_scale_range": (lo, hi)},
+            )
+            print(f"[train_cfg_overrides] FINGER_PLANT_DR: Kp/Kd scale=({lo:.2f}, {hi:.2f})")
+
+    _apply_obs_noise_override(args_cli, cfg)
+
+
+def _apply_obs_noise_override(args_cli, cfg) -> None:
+    """Enable calibrated GPU Gaussian noise on policy observation terms when --obs_noise_scale > 0."""
+    obs_ns = float(getattr(args_cli, "obs_noise_scale", 0.0) or 0.0)
+    if obs_ns > 0.0 and hasattr(cfg, "observations") and getattr(cfg.observations, "policy", None) is not None:
+        from isaaclab.utils.noise import AdditiveGaussianNoiseCfg as _Gauss  # noqa: PLC0415
+
+        pol = cfg.observations.policy
+        pol.enable_corruption = True
+        for name, std in (
+            ("right_hand", 0.01 * obs_ns),
+            ("left_hand", 0.01 * obs_ns),
+            ("object_state", 0.005 * obs_ns),
+            ("object_state_left", 0.005 * obs_ns),
+        ):
+            term = getattr(pol, name, None)
+            if term is not None:
+                term.noise = _Gauss(mean=0.0, std=std)
+        print(
+            f"[train_cfg_overrides] OBS_NOISE enabled: scale={obs_ns} "
+            f"(hand={0.01 * obs_ns:.4f}, obj={0.005 * obs_ns:.4f})"
+        )
+
 
 def _sync_left_object_dr(args_cli, cfg, _b1a_ev_names, physics_dr_mode):
     """Bimanual: also inject/strip the LEFT object's per-reset DR events so both objects share the same DR mode. Gated
@@ -114,7 +220,7 @@ def _sync_left_object_dr(args_cli, cfg, _b1a_ev_names, physics_dr_mode):
             if ev is None:
                 print(f"[train_cfg_overrides] WARNING: event {ev_name} not found in EventCfg")
                 continue
-            if ev_name == "physics_dr_friction":
+            if ev_name in ("physics_dr_friction", "physics_dr_friction_left"):
                 ev.params["static_friction_scale_range"] = dr_ranges["static_friction_scale_range"]
                 ev.params["dynamic_friction_scale_range"] = dr_ranges["dynamic_friction_scale_range"]
             elif param_key is not None:

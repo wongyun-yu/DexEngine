@@ -12,7 +12,7 @@ statement measures the gap at its rest frame (first touch - 1), the last lowered
 exceeds the cap. The pin raises when it lowers by more than the cap at that frame (the two readings disagree). At an
 earlier rest-window frame the lowering is no jump: the object is set on its support and stays there (physics after the
 spawn hold, or the pin frame by frame), so a larger gap there - a reference that drifts above its support before the
-touch - is lowered and counted (`> cap n` in the first pin line), not refused.
+touch - is lowered and counted (`> cap n` in the first pin line), not refused (p1x 11-26, option 2).
 
 The gate is per call (frame < first touch): a reset inside the last SPAWN_HOLD frames before the first touch is held
 lowered until the first-touch frame and at the reference pose after it, while the hand is already on the object.

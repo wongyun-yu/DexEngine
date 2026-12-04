@@ -1,0 +1,29 @@
+# Realistic public finger-drive parameters for Tesollo DG-5F-S (approximated from wuji2 dimensionless ratios):
+# used when finger_plant = identified (dexengine/rl/tasks/scene/finger_plant.py).
+#
+# Scales kd/kp = 0.035 s, armature = 0.0005 kg m^2, and friction_nm ~= 0.004 * kp (~0.23 deg deadband)
+# across each joint's nominal hand stiffness. Units: N m, rad, s, kg m^2 (RIGHT joint names; mirrored to left).
+physics_dt: 0.01
+kd_over_kp_s: 0.035
+armature: 0.0005
+joints:
+  right_joint_1_1: {kp: 3.25, friction_nm: 0.013}
+  right_joint_1_2: {kp: 3.25, friction_nm: 0.013}
+  right_joint_1_3: {kp: 3.25, friction_nm: 0.013}
+  right_joint_1_4: {kp: 3.25, friction_nm: 0.013}
+  right_joint_2_1: {kp: 3.25, friction_nm: 0.013}
+  right_joint_2_2: {kp: 3.25, friction_nm: 0.013}
+  right_joint_2_3: {kp: 3.25, friction_nm: 0.013}
+  right_joint_2_4: {kp: 3.25, friction_nm: 0.013}
+  right_joint_3_1: {kp: 3.25, friction_nm: 0.013}
+  right_joint_3_2: {kp: 3.25, friction_nm: 0.013}
+  right_joint_3_3: {kp: 3.25, friction_nm: 0.013}
+  right_joint_3_4: {kp: 3.25, friction_nm: 0.013}
+  right_joint_4_1: {kp: 3.25, friction_nm: 0.013}
+  right_joint_4_2: {kp: 3.25, friction_nm: 0.013}
+  right_joint_4_3: {kp: 3.25, friction_nm: 0.013}
+  right_joint_4_4: {kp: 3.25, friction_nm: 0.013}
+  right_joint_5_1: {kp: 3.25, friction_nm: 0.013}
+  right_joint_5_2: {kp: 3.25, friction_nm: 0.013}
+  right_joint_5_3: {kp: 3.25, friction_nm: 0.013}
+  right_joint_5_4: {kp: 3.25, friction_nm: 0.013}

@@ -150,6 +150,11 @@ class PerSideResetMixin:
                 arm_jpos, torch.zeros_like(arm_jpos), joint_ids=arm_jids, env_ids=env_ids
             )
             arm_robot.set_joint_position_target(arm_jpos, joint_ids=arm_jids, env_ids=env_ids)
+            # Identified arm plant: its reference, the commands on their way and D(q) restart at the snap posture
+            # (they would pull the arm back to where it was).
+            plant = getattr(self.action_manager._terms.get(f"{side}_hand_joint_pos"), "_arm_plant", None)
+            if plant is not None:
+                plant.reset(arm_robot, env_ids, side=side)
         elif side not in self._pss_warned_arm:
             self._pss_warned_arm.add(side)
             print(
@@ -158,8 +163,15 @@ class PerSideResetMixin:
                 flush=True,
             )
 
-        # (3) object <- reference pose at the frame, zero velocity. Shared-object scene: left -> object_right (T3).
-        # D16 idle side: that side has no object — nothing to re-seat (the resolver answers None).
+        # (3) object <- reference pose at the frame, zero velocity.
+        self._reset_side_object(side, env_ids, frames, ref)
+
+        # (4) zero the side's raw residual action (feeds last-action obs + action_rate).
+        term = self.action_manager._terms.get(f"{side}_hand_joint_pos")
+        return term
+
+    def _reset_side_object(self, side, env_ids, frames, ref):
+        """Re-seat the side's object at the reference frame with zero velocity (shared-object & idle-side aware)."""
         from dexengine.rl.tasks.scene.collision_bodies import scene_object_key as _sok
 
         _okey = _sok(
@@ -177,10 +189,6 @@ class PerSideResetMixin:
             root_state[:, :3] = _pp + self.scene.env_origins[env_ids]
             root_state[:, 3:7] = _pq
             obj.write_root_state_to_sim(root_state, env_ids)
-
-        # (4) zero the side's raw residual action (feeds last-action obs + action_rate).
-        term = self.action_manager._terms.get(f"{side}_hand_joint_pos")
-        return term
 
     def _pss_apply_pending(self):
         """Top-of-step: execute the snaps queued by the previous step's gate fails."""

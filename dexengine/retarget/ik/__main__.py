@@ -34,6 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--ref-dt", type=float, default=0.02)
     ap.add_argument("--show-viewer", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--save-video", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--debug-rollout", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--seed", type=int, default=0)
     return ap
 
@@ -64,7 +65,8 @@ def run(args: argparse.Namespace) -> str:
     conf, meta = P.build_prior_conf(prior_path, args.robot_type, sides)
     print(P.prior_marker(meta))
 
-    scene, ik, limits, prior, clip_names, raw = _track(scene_xml, kp, conf, sides, h)
+    debug_rollout = bool(getattr(args, "debug_rollout", False))
+    scene, ik, limits, prior, clip_names, raw = _track(scene_xml, kp, conf, sides, h, fast=not debug_rollout)
     branch = _branch(scene, ik, raw, kp, conf)
 
     sm = PP.smooth(ik, raw.qpos, limits, ref_dt)
@@ -73,9 +75,14 @@ def run(args: argparse.Namespace) -> str:
     rows = slice(PP.WINDOW // 2 + 1, PP.WINDOW // 2 + 1 + n)
     contact = kp.contact_ref[:, :10][rows]
     contact_pos = raw.contact_pos[rows]
-    roll, peak, diverged = PP.rollout(scene, sm.qpos, sm.qvel, ref_dt)
-    if diverged:
-        print(f"[IK] debug rollout diverged (max |qpos| {peak:.3g}); written anyway")
+    if debug_rollout:
+        roll, peak, diverged = PP.rollout(scene, sm.qpos, sm.qvel, ref_dt)
+        if diverged:
+            print(f"[IK] debug rollout diverged (max |qpos| {peak:.3g}); written anyway")
+    else:
+        roll = sm.qpos.copy()
+        peak = float(np.abs(roll).max()) if roll.size else 0.0
+        diverged = False
     post_palm, post_tips = PP.post_filter_errors(scene, sm.qpos, kp)
 
     shared = O.extra_keys(kp, sm.qpos, _extra_object_columns(scene, kp.n_extra))
@@ -104,7 +111,9 @@ def run(args: argparse.Namespace) -> str:
     return out_dir
 
 
-def _track(scene_xml: str, kp, conf: dict | None, sides: tuple[str, ...], h: float) -> tuple:
+def _track(
+    scene_xml: str, kp, conf: dict | None, sides: tuple[str, ...], h: float, *, fast: bool = True
+) -> tuple:
     """Assemble the IK model from the scene, apply the prior's hyperextension clip and joint damping, and track every
     frame. Returns (scene model, IK model, limits, posture prior or None, clipped joint names, raw tracking result)."""
     import mujoco  # noqa: PLC0415
@@ -114,16 +123,20 @@ def _track(scene_xml: str, kp, conf: dict | None, sides: tuple[str, ...], h: flo
         apply_hyperext_clip,
         build_ik_model,
         hinge_table,
+        load_fast_models,
         target_mocap_ids,
         tracked_entities,
     )
     from dexengine.retarget.ik.posture import PosturePrior  # noqa: PLC0415
     from dexengine.retarget.ik.solve import Tracker  # noqa: PLC0415
 
-    scene = mujoco.MjModel.from_xml_path(scene_xml)
-    scene.opt.timestep = h
-    tracked = tracked_entities(scene, sides, kp.n_extra)
-    ik = build_ik_model(scene_xml, tracked, h)
+    if fast:
+        scene, tracked, ik = load_fast_models(scene_xml, sides, kp.n_extra, h)
+    else:
+        scene = mujoco.MjModel.from_xml_path(scene_xml)
+        scene.opt.timestep = h
+        tracked = tracked_entities(scene, sides, kp.n_extra)
+        ik = build_ik_model(scene_xml, tracked, h)
     clip_names, clipped = apply_hyperext_clip(ik, conf)
     if conf is not None and conf["limit_hyperextension"]:
         print(f"[PRIOR] clipped={clipped} considered={len(clip_names)}")

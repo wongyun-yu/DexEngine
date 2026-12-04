@@ -35,6 +35,9 @@ common:
   IK_EMA: "0.40"       # low-pass on the IK target
   ARM_KP: "900"        # arm joint PD gains (only for arms with joint PD; the floating hand has none)
   ARM_KD: "90"
+  HAND_FRICTION: "1.0"    # robot/hand collision friction (static+dynamic); v0.3.1 used 2.0
+  OBJECT_FRICTION: "1.0"  # nominal object friction (static+dynamic); v0.3.1 used 2.0
+  FRICTION_DECAY: "0"     # 0 = flat nominal friction from step 0 (--disable_friction_decay); 1 = v0.3.1 3x->1x ramp
   WRIST_POS_MAX: "0.07"   # wrist residual caps (m, deg) - a checkpoint contract
   WRIST_ROT_MAX: "120"
   WRIST_HINGE: "1"        # wrist L2 hinge penalty and its schedule

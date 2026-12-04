@@ -185,11 +185,16 @@ def check_coll_preset(
         raise SystemExit(7)
 
 
+#: File name of a training run's switches record, beside its checkpoints folder (readers: the judge sidecar, the record
+#: relaunch dexengine.rl.cell_session.record_switch_args).
+SWITCHES_RECORD = "switches.json"
+
+
 def switches_record(tree: Path, run: str) -> Path:
     """The switches record of a training run (next to its checkpoints; `tree` = the run tree): the training process's
     switches file. Judges of the run's checkpoints read it (`--switches-from`), so they run under the training's
-    switches."""
-    return run_dir(run, tree) / "switches.json"
+    switches; so do the record relaunches (dexengine.rl.cell_session.record_switch_args)."""
+    return run_dir(run, tree) / SWITCHES_RECORD
 
 
 def write_switches_record(tree: Path, run: str, launch) -> Path:

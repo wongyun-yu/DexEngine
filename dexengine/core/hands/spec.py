@@ -266,6 +266,10 @@ class HandSpec:
 
     ``finger_armature`` is still control policy: ``None`` = the shared
     ``dexengine.rl.tasks.cfg.constants.FINGER_ARMATURE``; a scalar equal to it is a COPY."""
+    finger_friction: dict[str, float] | float | None = None
+    """Coulomb joint friction of the finger joints (N·m): the finger actuator group sets the joint's static and
+    dynamic friction to it. Dict = per-joint regex map keyed by RIGHT joint names (both sides get the value, like the
+    gains). ``None`` = no joint friction stated: the group passes none and the baked USD value applies."""
     finger_effort: dict[str, float] | float = _UNSET  # type: ignore[assignment]
     """Effort limit (Nm). Dict = per-joint regex map (vendor URDF caps).
     **REQUIRED** — read it off the vendor URDF; see ``_Unset``."""

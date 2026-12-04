@@ -7,7 +7,7 @@ from skrl.trainers.torch import SequentialTrainer
 
 from dexengine.core.errors import InputMissingError
 from dexengine.rl.agents.models import assert_checkpoint_obs_dim
-from dexengine.rl.train.agent_build import ensure_fused_adam_after_load
+from dexengine.rl.train.agent_build import ensure_fused_adam_after_load, sync_lr_scheduler_after_load
 
 
 def build_trainer(*, agent, env, rollouts, timesteps, wrapped, args_cli):
@@ -21,6 +21,7 @@ def build_trainer(*, agent, env, rollouts, timesteps, wrapped, args_cli):
         assert_checkpoint_obs_dim(resume_path, int(wrapped.observation_space.shape[0]), "resume_from")
         agent.load(resume_path)
         ensure_fused_adam_after_load(agent)
+        sync_lr_scheduler_after_load(agent)
         print(f"[run_train] Resume OK. Running {args_cli.max_iterations} iterations...")
 
     # Trainer config: environment_info="" skips skrl's per-step Tensor.item() logging over infos["log"]
@@ -73,6 +74,14 @@ def _install_iteration_resume(agent, env, rollouts, timesteps, wrapped, args_cli
             f"{(timesteps - _rs) // int(rollouts)} iters; curriculum progress kept)",
             flush=True,
         )
+        if getattr(agent, "optimizer", None) is not None and isinstance(
+            getattr(agent, "scheduler", None), torch.optim.lr_scheduler.LambdaLR
+        ):
+            print(
+                f"[RESUME] lr_scheduler synced: lr={agent.optimizer.param_groups[0]['lr']:.6e} "
+                f"(base={agent.scheduler.base_lrs[0]:.6e})",
+                flush=True,
+            )
 
     # Resume from a checkpoint if provided
     if args_cli.resume:
@@ -112,6 +121,7 @@ def _install_iteration_resume(agent, env, rollouts, timesteps, wrapped, args_cli
         assert_checkpoint_obs_dim(resume_path, int(wrapped.observation_space.shape[0]), "resume")
         agent.load(resume_path)
         ensure_fused_adam_after_load(agent)
+        sync_lr_scheduler_after_load(agent)
         print("  [RESUME] agent weights loaded successfully")
 
     runner = _TrainRunner(trainer, agent)

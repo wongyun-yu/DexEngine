@@ -123,6 +123,28 @@ class SearchMixin:
             _place_key(place),
         )
 
+    def _ensure_f0_guard(self):
+        """Lazily build this clip's in-memory frame-0 ③⑤ guard once (shared across forked guard_prefetch workers)."""
+        g = getattr(self, "_F0_GUARD", None)
+        if g is not None:
+            return g
+        tree_dir = getattr(self, "_TREE_DIR", None)
+        if tree_dir is None or not getattr(self, "FQ", None) or not getattr(self, "PEN_CTX", None):
+            return None
+        from dexengine.core.locations.layers import layer_path  # noqa: PLC0415
+        from dexengine.placement.gate import f0_pen as _F0P  # noqa: PLC0415
+
+        fq0 = {s: self.FQ[s][0] for s in ("right", "left") if s in self.FQ}
+        if len(fq0) != 2:
+            return None
+        joints = {s: self.PEN_CTX[s]["joints"] for s in ("right", "left")}
+        assets_root = layer_path("assets_objects", self.a.dataset).parent
+        g = _F0P.PreBakeF0Guard(
+            tree_dir, self.a.arm, self.a.hand, fq0, joints, self.PEN_CTX["right"]["base"], assets_root
+        )
+        self._F0_GUARD = g
+        return g
+
     def _guard_eval(self, zoff: float, src: dict, place) -> tuple[bool, str]:
         """The guard itself (no memo) — inline from _pen_cross_guard, or ahead in a guard_prefetch worker."""
         src = dict(src)
@@ -132,13 +154,29 @@ class SearchMixin:
             _Tq = len(next(iter(src.values()))) if src else 0
             for _sd in self.AS_CUR["idle"]:
                 src[_sd] = IA.idle_arm_q(self.a.arm, _sd, _Tq)
+        f0g = self._ensure_f0_guard()
+        if f0g is not None and src.get("right") is not None and src.get("left") is not None:
+            ok_f0, why_f0 = f0g.check(src, zoff, place)
+            if not ok_f0:
+                return False, why_f0
+        placed_sup = SSF.placed_supports(self.SUPPORTS, *place)
+        ok_fast, why_fast = SCL.pen_cross_guard_fast_reject(
+            self.PEN_CTX,
+            src,
+            z_off=zoff,
+            desk_xy=self.DESK_XY,
+            fingers=self.FQ,
+            supports=placed_sup,
+        )
+        if not ok_fast:
+            return False, why_fast
         return SCL.pen_cross_guard(
             self.PEN_CTX,
             src,
             z_off=zoff,
             desk_xy=self.DESK_XY,
             fingers=self.FQ,
-            supports=SSF.placed_supports(self.SUPPORTS, *place),
+            supports=placed_sup,
         )
 
     @contextlib.contextmanager
@@ -147,6 +185,8 @@ class SearchMixin:
         (its FULL passes). Inside the block _pen_cross_guard takes each prefetched value by key (guard_pool.Prefetch
         — forked workers, output replayed at the take); whatever the loop does not reach (a stop, a desk
         rejection) is dropped at exit. The caller's loop, its order and its decisions are unchanged."""
+        if jobs:
+            self._ensure_f0_guard()
         pre = _GP.Prefetch(
             [(self._guard_key(z, q, pl), functools.partial(self._guard_eval, z, q, pl)) for z, q, pl in jobs],
             _same_guard_key,
@@ -158,35 +198,37 @@ class SearchMixin:
             self._GPRE = None
             pre.close()
 
-    def _clip_volume(self, ck):
-        """Volume per dz layer (two-arm coverage); with none, write a 'no_volume' reject row and return False."""
+    def _clip_volume(self, ck, *, emit_no: bool = True):
+        """Volume per dz layer (two-arm coverage); with none, write a 'no_volume' reject row (when emit_no)."""
         a = self.a
         clip, F, n95, idx_cache, desk_m = ck.clip, ck.F, ck.n95, ck.idx_cache, ck.desk_m
         if getattr(ck, "place_none", None):  # no cell keeps what must stand off the robot's spot and on the desk top
-            self.fno.write(
-                f"{clip}\t-\t{_LS.PLACE_NO_SPOT}({ck.place_none} — no placement keeps the main object "
-                f"(start · rest spot) and the must-place static objects off the robot's spot and inside the desk top, "
-                f"and the main-object hull out of the desk (D24))\n"
-            )
-            self.n_no += 1
+            if emit_no:
+                self.fno.write(
+                    f"{clip}\t-\t{_LS.PLACE_NO_SPOT}({ck.place_none} — no placement keeps the main object "
+                    f"(start · rest spot) and the must-place static objects off the robot's spot and inside the "
+                    f"desk top, and the main-object hull out of the desk (D24))\n"
+                )
+                self.n_no += 1
             return False
         # V95 per dz (erosion)
         V, COV, COVS, MGV, _cov_by_dz = self._dz_volumes(a, idx_cache, F, desk_m, n95)
         ck.V, ck.COV, ck.COVS, ck.MGV = V, COV, COVS, MGV
         if not any(V[d].any() for d in self.DZ):
-            _cov_txt = (
-                "; ".join(
-                    f"dz={_dz:+.2f} "
-                    + " ".join(f"{_s[0]}{_p:.0f}%" for _s, _p in _cov.items())
-                    + f" both{_both_pct:.0f}%"
-                    for _dz, _cov, _both_pct, _nu2 in _cov_by_dz
+            if emit_no:
+                _cov_txt = (
+                    "; ".join(
+                        f"dz={_dz:+.2f} "
+                        + " ".join(f"{_s[0]}{_p:.0f}%" for _s, _p in _cov.items())
+                        + f" both{_both_pct:.0f}%"
+                        for _dz, _cov, _both_pct, _nu2 in _cov_by_dz
+                    )
+                    if _cov_by_dz
+                    else ""
                 )
-                if _cov_by_dz
-                else ""
-            )
-            _miss_txt = f" · best_candidate {self._BEST['txt']}" if self._BEST.get("txt") else ""
-            self.fno.write(f"{clip}\t-\t{_LS.VOLUME_NONE}({_cov_txt}){_miss_txt}\n")
-            self.n_no += 1
+                _miss_txt = f" · best_candidate {self._BEST['txt']}" if self._BEST.get("txt") else ""
+                self.fno.write(f"{clip}\t-\t{_LS.VOLUME_NONE}({_cov_txt}){_miss_txt}\n")
+                self.n_no += 1
             return False
         return True
 

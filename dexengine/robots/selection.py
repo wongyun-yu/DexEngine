@@ -372,9 +372,9 @@ def missing_robot_files(arm: str, hand: str, kind: str, merged) -> tuple[list[pa
     if not missing or not getattr(ARM_REGISTRY.get(arm), "is_floating", False):
         return missing, None
     how = (
-        f"bake (GPU): HAND={hand} bash experiments/ablations/floating_hand/build_floating_usd.sh"
+        f"build the floating-hand USD for hand {hand!r} first"
         if kind == "usd"
-        else f"generate: python -m experiments.ablations.floating_hand.make_floating_urdf --hand {hand}"
+        else f"build the floating-hand URDF for hand {hand!r} first"
     )
     return missing, (
         f"{_FH_MARK} the per-side split {kind.upper()} of floating hand {arm}_{hand} is missing: "

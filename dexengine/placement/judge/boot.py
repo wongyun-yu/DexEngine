@@ -230,6 +230,7 @@ class BootMixin:
     def clip_release(self) -> None:
         """Clip boundary: hand the cache the clip left behind back to the driver (called by main per clip). Live
         tensors and the graph pool stay, so the next clip's output is the same."""
+        self._F0_GUARD = None
         if DEV == "cpu":
             return
         torch.cuda.empty_cache()
@@ -372,6 +373,7 @@ class BootMixin:
             "desk_pen": 5,
             "torso_pen": 5,
             "swivel": 6,
+            "f0_pen": 7,
         }
         self._BEST = {}
         self.n_ok = self.n_no = self.n_chk = 0

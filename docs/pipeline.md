@@ -219,14 +219,6 @@ bash scripts/stage2_ground.sh --arm <arm> --hand <hand> --dataset <ds> --emb <em
   [`configs/rl/skrl_ppo.yaml`](../configs/rl/skrl_ppo.yaml); per-hand settings from
   `dexengine.core.hands.HAND_RL_RECIPES`. Every bundle trains from scratch: a campaign launch first proves that the
   bundle's cell and work area are empty.
-- **Workers.** A single-GPU training splits its `NE` environments over `W` synchronized worker processes on the one
-  GPU, under a private CUDA MPS daemon (`nvidia-cuda-mps-control` on the PATH; without it a default launch runs one
-  process and says so). Without a stated `W` the launch runs 4 workers when `NE >= 2048` is divisible by 4 and the
-  GPU has at least 28,000 MiB free, otherwise 2, and prints the choice as `[MPS_LAUNCH]`; `--mps-workers N`
-  (`MPS_WORKERS=N`) states it, and `--mps-workers 1` is one process. Rank 0 writes the training log and the
-  checkpoints; the other ranks write `<stem>_rank<r>.log`. A bundle needs at least one environment per clip in every
-  worker (`NE // W`). Judge, render and replay launches run one process. Several bundles on one GPU:
-  [`docs/cluster.md`](cluster.md).
 - **Modes.** `--mode smoke` boots and checks the environment. `--dry-run` writes the manifest and the trainer argv;
   for train, smoke and judge it then starts each trainer process once in its preflight mode
   (`DEXENGINE_PREFLIGHT_ONLY=1`, CPU only, no Kit, ended with the launcher): its pre-Kit checks and the scene-input
@@ -308,8 +300,7 @@ bash scripts/stage2_ground.sh --arm <arm> --hand <hand> --dataset <ds> --emb <em
      the `assets` tool). The canonical look is look D (`dexengine.record.looks.look_d`: room, lights, exposure,
      materials, props). It is part of every scene: the env applies it once the scene is built and before physics
      starts (`dexengine.rl.env_setup.scene_look`), in training and judging too, and it carries no physics. The switch
-     `look_train_lite` lets training and judge processes leave out its visual-only parts (default off; the shipped
-     recipe `configs/rl/recipe.yaml` sets it on); replay,
+     `look_train_lite` lets training and judge processes leave out its visual-only parts (default off); replay,
      record and render always use the full look. A frame guard (`dexengine.record.looks.look_guard`) kills any frame
      writer that runs without the full look. The record render is the only producer of robot videos. The trainer hands its
      built env to the record session's render function through one seam (`dexengine.rl.session_render`, trainer flag

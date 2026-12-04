@@ -111,8 +111,9 @@ def pod_log_verdict(bundle_text: str, session_text: str) -> tuple[bool, str]:  #
 
 # ledgers beside the checkpoint (run folder): they move with the checkpoint copy so the frozen entry's check reads the
 # training conditions. Name owners: collision preset = rl.launch.records · recipe = rl.launch.run_dir.LEDGER_NAME
-# · extra slots = rl.env_setup.build EXTRA_SLOTS_LEDGER.
-RUN_LEDGERS = ("coll_preset.txt", "hand_recipe.txt", "extra_slots.txt")
+# · extra slots = rl.env_setup.build EXTRA_SLOTS_LEDGER · switches record = rl.launch.records.SWITCHES_RECORD (the
+# relaunch reads it: rl.cell_session.record_switch_args).
+RUN_LEDGERS = ("coll_preset.txt", "hand_recipe.txt", "extra_slots.txt", "switches.json")
 
 
 def load_variants(a) -> tuple[dict, list]:
@@ -200,10 +201,11 @@ def cell_spec(cell: dict, hand: str, main: Path, shadow: Path, base_clips: list)
     }
 
 
-def _run_session(tok, tag, out, launch_args, run, shadow, gpu, mode, k_keep, names):
-    """Dry run, the record session, its verdict and run.json."""
+def _run_session(tok, tag, out, launch_args, run, shadow, gpu, mode, k_keep, names, run_folder):
+    """Dry run, the record session, its verdict and run.json. `run_folder` = the checkpoint copy's run folder (its
+    switches record came with RUN_LEDGERS)."""
     t0 = time.time()
-    _bundle().dryrun(WT, tok, tag, out / "dryrun.out", launch_args)
+    _bundle().dryrun(WT, tok, tag, out / "dryrun.out", run_folder, launch_args)
     run["dryrun_s"] = round(time.time() - t0, 1)
     from dexengine.core.paths import run_root_of  # the launch's dry log folder: its run tree (Request.run_tree)
     from dexengine.rl.launch import records as LR
@@ -359,7 +361,7 @@ def run_spec(
         f"commit={run['commit'][:9]} branch={run['branch']}",
         flush=True,
     )
-    return _run_session(tok, tag, out, launch_args, run, shadow, gpu, mode, k_keep, names)
+    return _run_session(tok, tag, out, launch_args, run, shadow, gpu, mode, k_keep, names, ck.parent.parent)
 
 
 CELL_BATCH_MARK = "[AUG_CELL_BATCH]"
