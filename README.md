@@ -104,9 +104,13 @@ floating-hand embodiment support ([full changelog](CHANGELOG.md)):
 - **Mass-scale batched rendering & CPU/GPU decoupling:** multi-env `TiledCamera` renderer
   (`dexengine/record/render/batched.py`, `V05_BATCH_ENVS=4` = **3.10×** env-FPS at `15.4 GiB` VRAM) and atomic
   filesystem `StageQueue` (`dexengine/record/pipeline/decoupled.py`) decoupling CPU augmentation from GPU rendering.
-- **Stage 3–4 throughput foundations (`v0.5`–`v0.5.4b`):** warm-start v3 + online Auto-MI early-stop, resident
+- **Stage 3–4 throughput foundations:** warm-start v3 + online Auto-MI early-stop, resident
   pose-augmentation collision pool (`coll_pool.py`), grouped Look-D rendering, per-trajectory random look-D caching,
   clip-level resume safety, and in-worker calibration/scene caches.
+- **Physics / trajectory note (from `v0.4` onward):** `v0.5.5` carries forward the stiffer real-world robot arm and
+  hand actuator gains introduced in `v0.4` across all four hands; while this improves sim-to-real physical fidelity,
+  trajectories exhibit noticeably higher high-frequency finger tremor during grasp-hold phases compared to `v0.2.1`
+  (post-grasp tremor suppression is planned for `v0.6`).
 
 ## Citation
 
