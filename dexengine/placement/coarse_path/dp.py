@@ -353,6 +353,35 @@ def _arm_ik(urdf, a, ee, joints, OPG):
     return model, ik, (DI.DT if det else OPG.DT)
 
 
+def _load_pool_cached(pd: Path, tree, desk_rel: float, nx: int, ny: int, nz: int, A: int, n_joints: int):
+    """[V054_DP_POOL_CACHE] LRU-2 cached reach-map shard loader for resident bake/server.py."""
+    from dexengine.placement.reach_map import clearance as _CLR  # noqa: PLC0415
+
+    _CLR.check_desk_top(pd, _VC.desk_top_for(_VC.tree_dataset(tree)))
+    _cache = globals().setdefault("_V054_POOL_CACHE", {})
+    _ck = (str(pd), round(float(desk_rel), 6), nx, ny, nz, A, n_joints)
+    if _ck in _cache:
+        return _cache[_ck]
+    if len(_cache) >= 2:
+        _cache.pop(next(iter(_cache)))
+    sh0 = np.load(pd / "shard_z000.npz")
+    K = sh0["vpe"].shape[-1]
+    VQ = np.empty((nx, ny, nz, A, K, n_joints), np.float16)
+    VOK = np.empty((nx, ny, nz, A, K), bool)
+    for k in range(nz):
+        with np.load(pd / f"shard_z{k:03d}.npz") as sh:
+            VQ[:, :, k] = sh["vq"].reshape(nx, ny, A, K, n_joints)
+            VOK[:, :, k] = (
+                (sh["vpe"].reshape(nx, ny, A, K) < VALLEY_OK_POS_M)
+                & (sh["vre"].reshape(nx, ny, A, K) < VALLEY_OK_ROT_DEG)
+                & (sh["vclr_arm"].reshape(nx, ny, A, K) > desk_rel - VALLEY_DESK_SLACK_M)
+                & (sh["vclr_hand"].reshape(nx, ny, A, K) > desk_rel - VALLEY_DESK_SLACK_M)
+            )
+    res = (K, VQ, VOK)
+    _cache[_ck] = res
+    return res
+
+
 def main() -> int:
     """Stage entry → rc (0 written · 3 rejected · 4 guard failure)."""
     # the solve half imports this module's guards and constants (deferred: no import cycle)
@@ -392,26 +421,7 @@ def main() -> int:
         a, combo, base_xyz, palm_off, wd_inputs, _SCENE, DESK, base
     )
 
-    def _load_pool():
-        """Valley joints VQ and validity VOK of every map cell. Loaded only on the DP path: the reuse path never
-        reads the shards, so its output does not depend on them."""
-        from dexengine.placement.reach_map import clearance as _CLR  # noqa: PLC0415 — owner of the desk-top check
-
-        _CLR.check_desk_top(pd, _VC.desk_top_for(_VC.tree_dataset(a.tree)))  # shard vclr_* = tabletop values
-        sh0 = np.load(pd / "shard_z000.npz")
-        K = sh0["vpe"].shape[-1]
-        VQ = np.empty((nx, ny, nz, A, K, ik.n), np.float16)
-        VOK = np.empty((nx, ny, nz, A, K), bool)
-        for k in range(nz):
-            sh = np.load(pd / f"shard_z{k:03d}.npz")
-            VQ[:, :, k] = sh["vq"].reshape(nx, ny, A, K, ik.n)
-            VOK[:, :, k] = (
-                (sh["vpe"].reshape(nx, ny, A, K) < VALLEY_OK_POS_M)
-                & (sh["vre"].reshape(nx, ny, A, K) < VALLEY_OK_ROT_DEG)
-                & (sh["vclr_arm"].reshape(nx, ny, A, K) > desk_rel - VALLEY_DESK_SLACK_M)
-                & (sh["vclr_hand"].reshape(nx, ny, A, K) > desk_rel - VALLEY_DESK_SLACK_M)
-            )
-        return K, VQ, VOK
+    _load_pool = lambda: _load_pool_cached(pd, a.tree, desk_rel, nx, ny, nz, A, ik.n)
 
     lo3 = np.array([axx[0], axy[0], axz[0]])
 

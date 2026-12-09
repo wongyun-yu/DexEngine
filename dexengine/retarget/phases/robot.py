@@ -165,9 +165,12 @@ def _inproc_enabled() -> bool:
     return os.environ.get("DEXENGINE_RETARGET_INPROC", "0") == "1"
 
 
-def _inproc_worker_init() -> None:
+def worker_init(threads: int = 1) -> None:
+    from dexengine.core import capacity  # noqa: PLC0415
+
     os.environ["MUJOCO_GL"] = _CHILD_MUJOCO_GL
     blas_pin.apply("dexengine.retarget.phases.robot.worker")
+    capacity.worker_init(threads)
 
 
 def _inproc_generate_xml_task(payload: tuple) -> tuple[bool, str]:
@@ -279,7 +282,7 @@ def _run_inproc_pool(phase: str, fn, payloads: list[tuple], skip_existing: bool)
 
     success = 0
     with capacity.sized(STEP, len(payloads), RUN.workers) as cap, ProcessPoolExecutor(
-        max_workers=cap.workers, initializer=_inproc_worker_init
+        max_workers=cap.workers, initializer=worker_init, initargs=cap.initargs
     ) as ex:
         for ok, kind in ex.map(fn, payloads):
             if ok:

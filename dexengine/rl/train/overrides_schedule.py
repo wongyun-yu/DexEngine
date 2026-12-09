@@ -233,7 +233,12 @@ def _pose_rand_threshold_rsi_overrides(args_cli, cfg, total_timesteps):
     # over the first 50% of training, then hold at 1 (final/tight). The
     # residual policy starts near-zero and needs time to learn object
     # manipulation under relaxed thresholds before they tighten.
-    anneal_scale = args_cli.tighten_steps_scale if args_cli.tighten_steps_scale is not None else 0.50
+    _env_ts = os.environ.get("DEXENGINE_WARM_START_TIGHTEN_SCALE", "").strip()
+    if _env_ts:
+        anneal_scale = float(_env_ts)
+        print(f"[WARM_START_V2] tighten_steps_scale overridden via env -> {anneal_scale}")
+    else:
+        anneal_scale = args_cli.tighten_steps_scale if args_cli.tighten_steps_scale is not None else 0.50
     anneal_steps = max(int(total_timesteps * anneal_scale), 1)
     if hasattr(cfg.curriculum, "threshold_tightening"):
         if args_cli.freeze_curriculum:

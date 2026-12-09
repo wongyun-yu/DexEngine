@@ -43,6 +43,7 @@ RENDER_CODE_FILES = (
     "dexengine/record/render/episode.py",
     "dexengine/record/render/episode_frames.py",
     "dexengine/record/render/rig.py",
+    "dexengine/record/render/batched.py",
     *LOOK.CODE_FILES,
     "dexengine/record/looks/rev.py",
     "dexengine/record/render/framing.py",

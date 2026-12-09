@@ -78,6 +78,12 @@ KIND_PARTNER = "force_partner"  # partner decomposition: hand sensor x partner c
 KIND_OBJ_PARTNER = "force_object_partner"  # partner decomposition: object x partner class
 KIND_SEP = "contact_sep"  # partner decomposition: object x hand link minimum separation (not a force)
 FORCE_KINDS = (KIND_TOTAL, KIND_OBJECT, KIND_PARTNER, KIND_OBJ_PARTNER)
+# floating hand only (DEXENGINE_ARM=floating; rollout.channels.wrist_channels): the wrist is a free root, not arm joints
+KIND_WRIST_POSE = "wrist_pose"  # measured hand root (= wrist) pose per hand articulation: env-local xyz + quat wxyz
+KIND_WRIST_TARGET = "wrist_target"  # commanded wrist world target (reference + residual): env-local xyz + quat wxyz
+WRIST_KINDS = (KIND_WRIST_POSE, KIND_WRIST_TARGET)
+#: dimension names of a wrist channel (the same pose layout as the state columns: position then quaternion w, x, y, z)
+WRIST_DIMS = ("x", "y", "z", "qw", "qx", "qy", "qz")
 CONTACT_KINDS = FORCE_KINDS + (KIND_SEP,)
 PARTNER_ENV = "DEXENGINE_COLLECT_FORCE_PARTNER"
 #: recorded in meta collect.partner.env (the decomposition itself is always on)
@@ -237,7 +243,8 @@ def rank_table_class(base):
             ts = sys.modules[base.__module__].traj_select  # the traj_select the canonical recorder uses (no copy)
             n0 = len(self.rows)
             super().end_batch(park_invalid)
-            L, buf, sides = self.length.cpu().numpy(), self.buf.numpy(), self.sides_cols()
+            L, buf = self.length.cpu().numpy(), self.buf.numpy()
+            sides = getattr(self, "_buf_sides_cols", self.sides_cols)()
             for r in self.rows[n0:]:
                 e = int(r[2])
                 self._ep_key.append(float(ts.rank_key(self.RANK_BY, buf[: L[e], e, :], sides, r[7])[0]))

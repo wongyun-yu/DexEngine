@@ -54,7 +54,14 @@ MP4_ARGS = {
     "bitrate": None,
     "pixelformat": "yuv420p",
     "macro_block_size": 8,
-    "ffmpeg_params": ["-crf", "17", "-preset", "veryfast", "-threads", "4"],
+    "ffmpeg_params": [
+        "-crf",
+        "17",
+        "-preset",
+        "veryfast",
+        "-threads",
+        os.environ.get("V05_FFMPEG_THREADS", "4"),  # [V054_FF_THREADS]
+    ],
 }
 QUEUE_FRAMES = 4  # cap of queued frames (1280x720 x2 + 1920x1920 RGB ≈ 16.6 MB per frame -> <= 66 MB)
 # cap of a queue put or finish wait; beyond it the write counts as stalled (measured ≈ 8 s/episode)
@@ -74,33 +81,68 @@ def check_device(dev) -> None:
 
 
 class EpisodeWriter:
-    """mp4 and depth writing of one episode (contract in the module doc)."""
+    """mp4 and depth writing of one episode — 4-way parallel threads (bit-identical bytes, 3x faster flush)."""
 
     def __init__(self, out: Path, n: int, videos: tuple, fps: int, depth_file: str):
-        LG.require(f"render.writer.EpisodeWriter({Path(out).name})")  # no mp4 without the canonical look
+        LG.require(f"render.writer.EpisodeWriter({Path(out).name})")  # [V054E_PARALLEL_WRITER]
         self.out, self.n, self.videos, self.fps, self.depth_file = Path(out), int(n), tuple(videos), fps, depth_file
-        self.q: queue.Queue = queue.Queue(maxsize=QUEUE_FRAMES)
+        self.out.mkdir(parents=True, exist_ok=True)
+        self._vqs: dict[str, queue.Queue] = {v: queue.Queue(maxsize=QUEUE_FRAMES) for v in self.videos}
+        self._dq: queue.Queue = queue.Queue(maxsize=QUEUE_FRAMES)
         self.err: BaseException | None = None
+        self._err_lock = threading.Lock()
+        self._zs = None
         self.depth_info: dict | None = None
-        self.frames = 0  # frames written by the thread
-        self.work = {
-            "mp4": 0.0,
-            "depth": 0.0,
-            "close": 0.0,
-            "zstd": 0.0,
-        }  # thread-side seconds (main reads after wait only)
+        self.frames = 0
+        self._vframes: dict[str, int] = dict.fromkeys(self.videos, 0)
+        self._dframes = 0
+        self._vwork: dict[str, float] = dict.fromkeys(self.videos, 0.0)
+        self._vclose: dict[str, float] = dict.fromkeys(self.videos, 0.0)
+        self._dwork = 0.0
+        self._zwork = 0.0
+        self.work = {"mp4": 0.0, "depth": 0.0, "close": 0.0, "zstd": 0.0}
         self.wait_frames, self.wait_end, self.qmax, self.added = 0.0, 0.0, 0, 0
-        self.nice, self._zs, self._ended, self.aborted = None, None, False, False
-        self.th = threading.Thread(target=self._run, name=f"collect_writer:{self.out.name}", daemon=True)
-        self.th.start()
+        self.nice, self.aborted = os.getpriority(os.PRIO_PROCESS, 0), False
+        self._ths: list[threading.Thread] = []
+        for v in self.videos:
+            th = threading.Thread(
+                target=self._run_video, args=(v,), name=f"collect_wr_{v}:{self.out.name}", daemon=True
+            )
+            th.start()
+            self._ths.append(th)
+        dth = threading.Thread(target=self._run_depth, name=f"collect_wr_depth:{self.out.name}", daemon=True)
+        dth.start()
+        self._ths.append(dth)
+
+    def _set_err(self, e: BaseException) -> None:
+        with self._err_lock:
+            if self.err is None:
+                self.err = e
+
+    def _put_q(self, q: queue.Queue, item) -> None:
+        c = time.perf_counter()
+        try:
+            q.put(item, timeout=STALL_S)
+        except queue.Full:
+            raise SystemExit(f"{MARK} write stalled: queue did not drain for {STALL_S:.0f} s · {self.out}") from None
+        self.wait_frames += time.perf_counter() - c
+        self.qmax = max(self.qmax, q.qsize())
+
+    def _put(self, item) -> None:
+        if item is _END or item is _ABORT:
+            for v in self.videos:
+                self._put_q(self._vqs[v], item)
+            self._put_q(self._dq, item)
+            return
+        for v in self.videos:
+            self._put_q(self._vqs[v], item[v])
+        self._put_q(self._dq, item["depth_m"])
 
     # ── main thread ──────────────────────────────────────────────────────────
     def add(self, cap: dict) -> None:
         LG.require("render.writer.EpisodeWriter.add")
         self._raise_if_failed()
-        item = {v: cap[v] for v in self.videos}
-        item["depth_m"] = cap["depth_m"]
-        self._put(item)
+        self._put(cap)
         self.added += 1
 
     def seal(self) -> None:
@@ -110,15 +152,32 @@ class EpisodeWriter:
     def abort(self) -> None:
         """Stop early (e.g. brightness-gate early abort), closing partial mp4s and skipping zstd compression."""
         self._raise_if_failed()
+        self.aborted = True
         self._put(_ABORT)
 
     def wait(self) -> dict:
         c = time.perf_counter()
-        self.th.join(STALL_S)
+        deadline = c + STALL_S
+        for th in self._ths:
+            rem = max(0.01, deadline - time.perf_counter())
+            th.join(rem)
+            if th.is_alive():
+                raise SystemExit(f"{MARK} write stalled: not done within {STALL_S:.0f} s · {self.out}")
         self.wait_end = time.perf_counter() - c
-        if self.th.is_alive():
-            raise SystemExit(f"{MARK} write stalled: not done within {STALL_S:.0f} s · {self.out}")
         self._raise_if_failed()
+        self.frames = self._dframes
+        if not self.aborted:
+            for v in self.videos:
+                if self._vframes[v] != self.n:
+                    raise SystemExit(
+                        f"{MARK} write failed ({v}): frames {self._vframes[v]} != plan {self.n} · {self.out}"
+                    )
+            if self._dframes != self.n:
+                raise SystemExit(f"{MARK} write failed (depth): frames {self._dframes} != plan {self.n} · {self.out}")
+        self.work["mp4"] = sum(self._vwork.values())
+        self.work["close"] = sum(self._vclose.values())
+        self.work["depth"] = self._dwork
+        self.work["zstd"] = self._zwork
         busy = sum(self.work.values())
         return {
             "depth": self.depth_info,
@@ -134,99 +193,110 @@ class EpisodeWriter:
             "nice": self.nice,
         }
 
-    def _put(self, item) -> None:
-        c = time.perf_counter()
-        try:
-            self.q.put(item, timeout=STALL_S)
-        except queue.Full:
-            raise SystemExit(f"{MARK} write stalled: queue did not drain for {STALL_S:.0f} s · {self.out}") from None
-        self.wait_frames += time.perf_counter() - c
-        self.qmax = max(self.qmax, self.q.qsize())
-
     def _raise_if_failed(self) -> None:
         if self.err is not None:
             raise SystemExit(
                 f"{MARK} write failed (background): {type(self.err).__name__}: {self.err} · {self.out}"
             ) from self.err
 
-    # ── background thread ─────────────────────────────────────────────────────
-    def _run(self) -> None:
-        wr: dict = {}
+    # ── per-camera background video thread ───────────────────────────────────
+    def _run_video(self, v: str) -> None:
+        import imageio
+
+        q = self._vqs[v]
+        clk = time.perf_counter
+        w = None
+        ended = False
+        aborted = False
         try:
-            self.nice = os.getpriority(os.PRIO_PROCESS, 0)
-            self._stream(wr)
-            if self.aborted:
-                if self._zs is not None:
-                    self._zs.abort()
-                    self._zs = None
-                self.depth_info = {"frames": 0, "bytes": 0, "raw_bytes": 0}
-                return
-            c = time.perf_counter()
-            if self._zs is None:
-                raise RuntimeError(f"depth stream never started ({self.frames}/{self.n} frames)")
-            self.depth_info = self._zs.finish()
-            self._zs = None
-            self.work["zstd"] += time.perf_counter() - c
-        except BaseException as e:  # noqa: BLE001 — the main thread re-raises it as SystemExit in wait/add
-            self.err = e
-            if self._zs is not None:
-                with contextlib.suppress(Exception):
-                    self._zs.abort()
-                self._zs = None
-            for w in wr.values():  # clean up the failed writes; the original exception is reported
+            w = imageio.get_writer(str(self.out / f"{v}.mp4"), fps=self.fps, **MP4_ARGS)
+            while True:
+                item = q.get()
+                if item is _END:
+                    ended = True
+                    break
+                if item is _ABORT:
+                    ended = True
+                    aborted = True
+                    break
+                c = clk()
+                w.append_data(item)
+                self._vwork[v] += clk() - c
+                self._vframes[v] += 1
+            c = clk()
+            w.close()
+            w = None
+            self._vclose[v] = clk() - c
+            if aborted:
+                (self.out / f"{v}.mp4").unlink(missing_ok=True)
+            elif self._vframes[v] != self.n:
+                raise RuntimeError(f"{v} frames {self._vframes[v]} != plan {self.n}")
+        except BaseException as e:  # noqa: BLE001
+            self._set_err(e)
+            if w is not None:
                 with contextlib.suppress(Exception):
                     w.close()
-            while not self._ended:  # drain to the end mark so the main thread does not block on the queue
-                self._ended = self.q.get() in (_END, _ABORT)
+            while not ended:
+                ended = q.get() in (_END, _ABORT)
 
-    def _stream(self, wr: dict) -> None:
-        """Take frames, stream them into the mp4s and zstd depth pipe -> close mp4s after end mark."""
-        import imageio
+    # ── background depth + zstd thread ───────────────────────────────────────
+    def _run_depth(self) -> None:
         import numpy as np
 
         from dexengine.record.render import cameras as CC
 
+        q = self._dq
         clk = time.perf_counter
-        self.out.mkdir(parents=True, exist_ok=True)
-        wr.update({v: imageio.get_writer(str(self.out / f"{v}.mp4"), fps=self.fps, **MP4_ARGS) for v in self.videos})
+        zs = None
+        ended = False
+        aborted = False
         frame_shape: tuple[int, ...] | None = None
-        while True:
-            item = self.q.get()
-            if item is _END:
-                self._ended = True
-                break
-            if item is _ABORT:
-                self._ended = True
-                self.aborted = True
-                break
+        try:
+            while True:
+                item = q.get()
+                if item is _END:
+                    ended = True
+                    break
+                if item is _ABORT:
+                    ended = True
+                    aborted = True
+                    break
+                c = clk()
+                d = np.ascontiguousarray(CC.depth_to_png16(item), dtype=np.uint16)
+                if self._dframes >= self.n:
+                    raise IndexError(f"frame {self._dframes} >= plan {self.n}")
+                if frame_shape is None:
+                    frame_shape = d.shape
+                    zs = _open_zstd_stream(self.out / self.depth_file, (self.n, *frame_shape))
+                elif d.shape != frame_shape:
+                    raise ValueError(f"depth frame shape {d.shape} != expected {frame_shape}")
+                c2 = clk()
+                self._dwork += c2 - c
+                assert zs is not None
+                zs.write_frame(d)
+                self._zwork += clk() - c2
+                self._dframes += 1
+            if aborted:
+                if zs is not None:
+                    zs.abort()
+                    zs = None
+                self.depth_info = {"frames": 0, "bytes": 0, "raw_bytes": 0}
+                return
+            if self._dframes != self.n:
+                raise RuntimeError(f"depth frames {self._dframes} != plan {self.n}")
+            if zs is None:
+                raise RuntimeError(f"depth stream never started ({self._dframes}/{self.n} frames)")
             c = clk()
-            for v in self.videos:
-                wr[v].append_data(item[v])
-            c2 = clk()
-            self.work["mp4"] += c2 - c
-            d = np.ascontiguousarray(CC.depth_to_png16(item["depth_m"]), dtype=np.uint16)
-            if self.frames >= self.n:
-                raise IndexError(f"frame {self.frames} >= plan {self.n}")
-            if frame_shape is None:
-                frame_shape = d.shape
-                self._zs = _open_zstd_stream(self.out / self.depth_file, (self.n, *frame_shape))
-            elif d.shape != frame_shape:
-                raise ValueError(f"depth frame shape {d.shape} != expected {frame_shape}")
-            c3 = clk()
-            self.work["depth"] += c3 - c2
-            assert self._zs is not None
-            self._zs.write_frame(d)
-            self.work["zstd"] += clk() - c3
-            self.frames += 1
-        c = clk()
-        for v in self.videos:
-            wr.pop(v).close()
-        if self.aborted:
-            for v in self.videos:
-                (self.out / f"{v}.mp4").unlink(missing_ok=True)
-        self.work["close"] = clk() - c
-        if not self.aborted and self.frames != self.n:
-            raise RuntimeError(f"frames {self.frames} != plan {self.n}")
+            self.depth_info = zs.finish()
+            zs = None
+            self._zwork += clk() - c
+        except BaseException as e:  # noqa: BLE001
+            self._set_err(e)
+            if zs is not None:
+                with contextlib.suppress(Exception):
+                    zs.abort()
+            while not ended:
+                ended = q.get() in (_END, _ABORT)
 
 
 def line(r: dict, out: Path, mode: str) -> str:
@@ -271,6 +341,10 @@ def zstd_threads(cores: int | None = None) -> int:
         from dexengine.core import capacity  # noqa: PLC0415
 
         cores = capacity.cpu_limit()[0]
+    # [V054_ZSTD_THREADS] Allow capping zstd threads on dual-slot pods while keeping canonical ZSTD_LEVEL=12
+    _ov = int(os.environ.get("V05_ZSTD_THREADS", "0") or "0")
+    if _ov > 0:
+        return max(1, min(ZSTD_THREADS_MAX, _ov))
     n = int(cores)
     return max(1, min(ZSTD_THREADS_MAX, n // 2))
 
@@ -475,32 +549,54 @@ def _header_rows(f) -> int:
     return int(rd(f)[0][0])
 
 
-def place(src: Path, dst: Path) -> str | None:
-    """Put depth file src at the dataset place dst: a hard link to a file in the dst folder with byte-identical content
-    (first by name) when there is one, else a copy. Returns the linked file name (None if none)."""
-    import filecmp
+_PLACE_SHA_IDX: dict = {}  # [V054_O1_DEPTH_DEDUP] str(dir) -> {(size, sha256): Path}
 
+
+def _file_sha256(p: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 22), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def place(src: Path, dst: Path) -> str | None:
+    """Put depth file src at the dataset place dst: O(1) SHA-256 hardlink dedup + same-FS hardlink."""
     src, dst = Path(src), Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
+    dkey = str(dst.parent.resolve())
+    idx = _PLACE_SHA_IDX.get(dkey)
+    if idx is None:
+        idx = {}
+        for q in sorted(dst.parent.glob(f"*{EXT}")):
+            if q.name != dst.name:
+                qs = q.stat().st_size
+                idx.setdefault((qs, _file_sha256(q)), q)
+        if len(_PLACE_SHA_IDX) > 32:
+            _PLACE_SHA_IDX.clear()
+        _PLACE_SHA_IDX[dkey] = idx
     size = src.stat().st_size
-    same = next(
-        (
-            q
-            for q in sorted(dst.parent.glob(f"*{EXT}"))
-            if q.name != dst.name and q.stat().st_size == size and filecmp.cmp(src, q, shallow=False)
-        ),
-        None,
-    )
+    sig = (size, _file_sha256(src))
+    same = idx.get(sig)
+    if same is not None and (not same.exists() or same.name == dst.name):
+        same = None
     if same is not None and dst.exists() and os.path.samefile(same, dst):
-        return same.name  # already a link of that file (bundle run again)
+        return same.name
     tmp = dst.with_name(dst.name + ".tmp")
     if tmp.exists():
         tmp.unlink()
     if same is not None:
         os.link(same, tmp)
     else:
-        shutil.copy2(src, tmp)
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copy2(src, tmp)
     os.replace(tmp, dst)
-    if tmp.exists():  # POSIX rename of two names of one file does nothing: remove the left tmp
+    if tmp.exists():
         tmp.unlink()
+    if same is None:
+        idx.setdefault(sig, dst)
     return same.name if same is not None else None

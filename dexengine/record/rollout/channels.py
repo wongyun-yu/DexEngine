@@ -14,7 +14,10 @@ from dexengine.record.rollout.recorder import (
     KIND_PARTNER,
     KIND_SEP,
     KIND_TOTAL,
+    KIND_WRIST_POSE,
+    KIND_WRIST_TARGET,
     MARK,
+    WRIST_DIMS,
     object_force_rows,
 )
 
@@ -164,6 +167,85 @@ def _policy_channels(out, am, ents, scene):
         )
 
 
+def wrist_terms(terms: list, floating: bool) -> list:
+    """[(term name, inner term)] of the action terms that drive a free-root wrist (inner ``takes_world_wrist_target``:
+    the floating-hand inner action; the outer ResidualArmIKAction passes it the world target). Rule: the floating hand
+    (floating=True) needs at least one such term, one per side; an arm body must have none. Either mismatch dies (the
+    body the env built is not the body DEXENGINE_ARM names)."""
+    hits = [(n, getattr(t, "_inner", None) or t) for n, t in terms]
+    hits = [(n, i) for n, i in hits if getattr(i, "takes_world_wrist_target", False)]
+    if not floating:
+        if hits:
+            raise RuntimeError(f"{MARK} arm body but action terms {[n for n, _ in hits]} drive a free-root wrist")
+        return []
+    if not hits:
+        raise RuntimeError(
+            f"{MARK} floating hand: no action term drives a free-root wrist (takes_world_wrist_target) among "
+            f"{[n for n, _ in terms]}: the wrist cannot be recorded"
+        )
+    sides = [str(getattr(i, "_side", "")) for _, i in hits]
+    if len(set(sides)) != len(sides) or not set(sides) <= {"right", "left"}:
+        raise RuntimeError(f"{MARK} floating hand: wrist terms {[n for n, _ in hits]} have sides {sides} (one each)")
+    return hits
+
+
+def wrist_channels(env, floating: bool) -> list[dict]:
+    """Floating hand only (arm: []): per wrist term two channels on its hand articulation —
+    wrist_pose/<entity>   the measured hand root (= wrist = EE, core.floating.root_body) pose, env-local
+                          (both wrist drives: under the joint drive the articulation root is the anchor, so the state
+                          columns' root pose is not the wrist)
+    wrist_target/<entity> the commanded wrist world target (reference + residual, the inner term's _tgt_pos_w ·
+                          _tgt_quat_w; the arm's joint_target analogue), env-local
+    Columns = recorder.WRIST_DIMS. Finger joint targets stay in joint_target/<entity> (the articulation's joints)."""
+    import re
+
+    import torch
+
+    from dexengine.core import floating as FL
+    from dexengine.core.arms import active_hand_name
+
+    am, out = env.action_manager, []
+    hits = wrist_terms([(t, am.get_term(t)) for t in am.active_terms], floating)
+    if not hits:
+        return out
+    org, hand = env.scene.env_origins, active_hand_name()
+    for _n, inner in hits:
+        side, asset = str(inner._side), inner._asset
+        for attr in ("_tgt_pos_w", "_tgt_quat_w"):
+            if not hasattr(inner, attr):
+                raise RuntimeError(f"{MARK} floating wrist term {type(inner).__name__} has no {attr}: no wrist target")
+        key, root = entity_key(env.scene, asset), FL.root_body(hand, side)
+        ids, _nm = asset.find_bodies(re.escape(root), preserve_order=True)
+        if len(ids) != 1:
+            raise RuntimeError(f"{MARK} floating hand {side}: hand root {root!r} matches {len(ids)} bodies of {key}")
+
+        def pose(a=asset, i=int(ids[0])):
+            p = a.data.body_link_pose_w[:, i]
+            return torch.cat([p[:, :3] - org, p[:, 3:7]], dim=-1).float()
+
+        def target(t=inner):
+            return torch.cat([t._tgt_pos_w - org, t._tgt_quat_w], dim=-1).float()
+
+        for kind, rd in ((KIND_WRIST_POSE, pose), (KIND_WRIST_TARGET, target)):
+            out.append(
+                {
+                    "name": f"{kind}/{key}",
+                    "kind": kind,
+                    "width": 7,
+                    "names": list(WRIST_DIMS),
+                    "side": side,
+                    "body": root,
+                    "read": rd,
+                }
+            )
+        print(
+            f"{MARK} floating wrist channels {side}: {KIND_WRIST_POSE}/{key} · {KIND_WRIST_TARGET}/{key} "
+            f"(hand root {root})",
+            flush=True,
+        )
+    return out
+
+
 def _partner_channels(partner, out, n_env):
     """Partner channels: per link and partner class, per partner object (by class) and its link separations."""
     for d in partner.links:
@@ -215,6 +297,9 @@ def channels(env, ents: list[dict]) -> tuple[list[dict], list]:
     scene, out = env.scene, []
     am = env.action_manager
     _policy_channels(out, am, ents, scene)
+    from dexengine.core.arms import active_arm_spec
+
+    out += wrist_channels(env, active_arm_spec().is_floating)  # floating hand only; arm = [] (column list unchanged)
     dec = int(env.cfg.decimation)
     filtered = []
     extras = extra_slot_sensors(env)

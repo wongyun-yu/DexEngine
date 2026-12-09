@@ -198,10 +198,38 @@ def switches_record(tree: Path, run: str) -> Path:
 
 
 def write_switches_record(tree: Path, run: str, launch) -> Path:
-    """Write the switches record of a training run from its training process."""
+    """Write the switches record of a training run from its training process, and beside it the embodiment record
+    (arm and hand of the trainer environment ``launch.env``; read by dexengine.rl.train.warm_start_guard)."""
     from dexengine.rl.tasks import switches  # stdlib only
 
-    return switches.write(switches_record(tree, run), launch.switches, launch.given)
+    out = switches.write(switches_record(tree, run), launch.switches, launch.given)
+    write_embodiment_record(tree, run, launch.env)
+    return out
+
+
+#: File name of a training run's embodiment record, beside its checkpoints folder: {"format", "arm", "hand"}. A warm
+#: start reads it to refuse a donor of another embodiment (dexengine.rl.train.warm_start_guard).
+EMBODIMENT_RECORD = "embodiment.json"
+EMBODIMENT_FORMAT = "dexengine.embodiment/1"
+
+
+def write_embodiment_record(tree: Path, run: str, env: dict) -> Path:
+    """Write the embodiment record of a training run next to its checkpoints: the arm and hand of the trainer
+    environment (``Launch.env`` — the values the trainer process receives). A launch without them dies."""
+    import json  # noqa: PLC0415
+
+    arm, hand = env.get("DEXENGINE_ARM", ""), env.get("DEXENGINE_HAND", "")
+    if not arm or not hand:
+        raise ValueError(
+            f"[launch] embodiment record of {run}: the trainer env has no DEXENGINE_ARM/HAND ({arm!r}, {hand!r})"
+        )
+
+    f = run_dir(run, tree) / EMBODIMENT_RECORD
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(json.dumps({"format": EMBODIMENT_FORMAT, "arm": arm, "hand": hand}) + "\n", encoding="utf-8")
+    os.replace(tmp, f)
+    return f
 
 
 def write_coll_preset(tree: Path, run: str, preset: str, env: dict, train_flags: str, code: Path) -> None:

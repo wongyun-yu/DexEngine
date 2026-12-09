@@ -19,6 +19,7 @@ from pathlib import Path
 
 from dexengine.core.errors import InputMissingError
 from dexengine.record import hooks as record_hooks
+from dexengine.record.session import body as SB
 from dexengine.record.session import kit as KX
 from dexengine.record.session import persist_guard as PG
 from dexengine.record.session.persist import PERSIST_MARK
@@ -30,7 +31,11 @@ PERSIST_RUN_NAME = "__collect_persist__"
 #: fields that differ per clip (left out of the app key): dump argv values and env keys. Anything else that differs
 #: is not put into the same session.
 PER_CLIP_ARGS = ("--videos_out_dir",)
-PER_CLIP_ENV = ("DEXENGINE_SEQ_LIST", "COLLECT_OUT", "COLLECT_PLAN")
+PER_CLIP_ENV = ("DEXENGINE_SEQ_LIST", "COLLECT_OUT", "COLLECT_PLAN", "DEXENGINE_MAIN_ROOT")
+# the body keys (arm · floating wrist drive) stay in the app key: an arm Kit and a floating-hand Kit never share a
+#   session (session.body.BODY_ENV; checked at import, test_session_body)
+if set(SB.BODY_ENV) & set(PER_CLIP_ENV):
+    raise RuntimeError(f"{MARK} body keys {sorted(set(SB.BODY_ENV) & set(PER_CLIP_ENV))} per clip")
 #: render_clips session state: when on, the render function end (finish_render) closes only the env, not the app.
 _PERSIST: dict = {"on": False, "i": 0, "n": 0, "clip": None, "t0": None, "rtx": None}
 
@@ -43,6 +48,7 @@ def render_clip_launch(dump: str, seq_dir: str, plan_path: str) -> tuple[list[st
     from dexengine.record.render import clip_session as RCL
 
     argv, env = load_dump(dump)
+    SB.announce(env)  # the body the dump spawns (floating: marker + plugin check; arm: unchanged)
     argv = KX.apply(argv)
     require(argv, "--kinematic_replay", "--record_session", "--enable_cameras")
     argv = KX.apply_render_threads(argv)
@@ -235,7 +241,12 @@ def _env_reset(env0: dict) -> str:
 #: memory growth watch: after every job the host RSS is compared with its value after the first job; above this factor
 #: the worker takes no further job and closes the app (the caller starts a new worker for the next job). Measured:
 #: clip 1 -> 2 -> 4 at 8.6 -> 9.1 -> 9.2 GB (small growth).
-RSS_GROW_MAX = 1.5
+# [V054_RSS_ENV] Support both env var names cleanly
+RSS_GROW_MAX = float(
+    os.environ.get("DEXENGINE_PERSIST_RSS_GROW_MAX")
+    or os.environ.get("DEXENGINE_COLLECT_PERSIST_RSS_GROW_MAX")
+    or "2.0"
+)
 
 
 def _rss_mib() -> int:

@@ -131,14 +131,27 @@ _PRE_POOL: list = []
 PREWARM_STEP = "dexengine.record.store.lerobot:prewarm"
 
 
+_CKEY_STAT_CACHE: dict = {}  # [V054_CKEY_CACHE] (st_dev, st_ino, st_size, st_mtime_ns) -> sha256
+
+
 def _ckey(p: Path) -> str:
     import hashlib
+    import os as _os
 
+    st = _os.stat(p)
+    sk = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    hit = _CKEY_STAT_CACHE.get(sk)
+    if hit is not None:
+        return hit
     h = hashlib.sha256()
     with open(p, "rb") as f:
         for b in iter(lambda: f.read(1 << 22), b""):
             h.update(b)
-    return h.hexdigest()
+    dig = h.hexdigest()
+    if len(_CKEY_STAT_CACHE) > 8192:
+        _CKEY_STAT_CACHE.clear()
+    _CKEY_STAT_CACHE[sk] = dig
+    return dig
 
 
 def _ffprobe_stream(p: Path, count: bool) -> dict:

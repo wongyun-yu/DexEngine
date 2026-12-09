@@ -19,11 +19,90 @@ import math
 
 from dexengine.core.errors import InputMissingError
 from dexengine.record.render import cameras as CC
+from dexengine.record.render.virtual_body import MARK as VB_MARK
 
 STILL_WARMUP = 16  # same count as the canonical RENDER_STILL_WARMUP default (RTX time accumulation)
 CAM_KEYS = ("head_camera", "front_camera", "collect_ego_left", "collect_ego_right", "collect_exo_front")
 # eyes drawn at render size, cropped to the calibrated window (CC.crop_ego)
 EGO_KEYS = ("collect_ego_left", "collect_ego_right")
+#: floating-hand rig: the head camera has no prim (no robot head); render.virtual_body answers its pose
+VIRTUAL_ONLY_KEYS = ("head_camera",)
+VIRTUAL_MARK = VB_MARK  # owner: render.virtual_body.MARK
+
+
+#: GPU parity check of the virtual body against the arm rig (render.rig.virtual_parity): unset/0 = off (default) ·
+#: 1 = run once in calibrate of an rby1 render (dies over tolerance) · other values die. Marker [VIRTUAL_RIG] parity.
+PARITY_ENV = "DEXENGINE_VIRTUAL_RIG_CHECK"
+PARITY_TOL_M = 1e-4  # PhysX float32 link poses vs float64 FK
+PARITY_TOL_RAD = 1e-4
+
+
+def parity_on() -> bool:
+    import os
+
+    v = os.environ.get(PARITY_ENV, "")
+    if v not in ("", "0", "1"):
+        raise ValueError(f"{PARITY_ENV}={v!r}: unset, 0 (off) or 1 (on) only")
+    return v == "1"
+
+
+def virtual_parity(rig) -> dict:
+    """Arm rig only (BODY_ARM): the virtual body at the measured robot root (canonical base + this clip's dz)
+    against PhysX for three head poses — the three head cameras (position, optical axis, ROS quaternion) and the
+    upper-body points by name (the name sets must be equal: checks the importer merge rule too). Heads are restored.
+    Dies over PARITY_TOL_*."""
+    import numpy as np
+
+    from dexengine.core.arms import active_arm_name, active_hand_name
+    from dexengine.core.floating import BODY_ARM
+    from dexengine.record.render import virtual_body as VB
+
+    if rig.virtual is not None or active_arm_name() != BODY_ARM:
+        raise SystemExit(f"{VIRTUAL_MARK} parity check needs the {BODY_ARM} arm rig (it compares with PhysX)")
+    rig.robot.update(1e-6)
+    origin = rig.scene.env_origins[rig.e].detach().cpu().numpy().astype(float)
+    base = rig.robot.data.root_pos_w[rig.e].detach().cpu().numpy().astype(float) - origin
+    rot = rig.robot.data.root_quat_w[rig.e].detach().cpu().numpy().astype(float)
+    vh = VB.VirtualHead(VB.VirtualBody.canonical(active_hand_name(), rot, base_pos=base), origin)
+    keep = dict(zip(rig.head_names, rig.head_readback(), strict=True))
+    worst = {"pos_m": 0.0, "rot_rad": 0.0, "upper_m": 0.0}
+    for yaw, pitch in ((0.0, rig.canon[rig.head_joint]), (0.3, 0.5), (-0.4, 0.9)):
+        q = {rig.yaw_joint: yaw, rig.head_joint: pitch}
+        rig.set_heads(q)
+        rig._sync_kinematics()
+        vh.set(q)
+        for key in VB.HEAD_CAMS:
+            p, qr, _f, _ = rig.pose(key)
+            pv, qv, _fv, _ = VB.pose_of(vh.camera_T(key))
+            worst["pos_m"] = max(worst["pos_m"], float(np.max(np.abs(p - pv))))
+            worst["rot_rad"] = max(worst["rot_rad"], 2 * math.acos(min(1.0, abs(float(np.dot(qr, qv))))))
+        names, P = rig._upper_points()
+        vn, vp = vh.upper_points()
+        if sorted(names) != sorted(vn):
+            raise SystemExit(f"{VIRTUAL_MARK} parity: upper bodies PhysX {sorted(names)} != virtual {sorted(vn)}")
+        vmap = dict(zip(vn, vp, strict=True))
+        u_err = max(float(np.max(np.abs(pp - vmap[n]))) for n, pp in zip(names, P, strict=True))
+        worst["upper_m"] = max(worst["upper_m"], u_err)
+    rig.set_heads(keep)
+    rig._sync_kinematics()
+    ok = max(worst["pos_m"], worst["upper_m"]) <= PARITY_TOL_M and worst["rot_rad"] <= PARITY_TOL_RAD
+    print(
+        f"{VIRTUAL_MARK} parity {'OK' if ok else 'FAIL'} · base {np.round(base, 5).tolist()} · cameras max "
+        f"{worst['pos_m'] * 1000:.4f} mm / {worst['rot_rad']:.2e} rad · "
+        f"upper bodies max {worst['upper_m'] * 1000:.4f} mm",
+        flush=True,
+    )
+    if not ok:
+        raise SystemExit(f"{VIRTUAL_MARK} parity over tolerance {worst}")
+    return worst
+
+
+def cam_keys(floating: bool) -> tuple[str, ...]:
+    """Camera prims of the record scene: every CAM_KEYS entry for an arm; the floating hand's scene lacks the head
+    camera prim (its pose comes from render.virtual_body)."""
+    return tuple(k for k in CAM_KEYS if k not in VIRTUAL_ONLY_KEYS) if floating else CAM_KEYS
+
+
 #: camera tilt note stored in the render meta (data)
 TILT_NOTE = (
     "intended real-robot calibration tilt — the mount rpy of the calibrated head-camera chain as is (same pose "
@@ -179,10 +258,16 @@ class Rig:
         self.body = None  # body meta (read by desk)
         self.e = env_id
         self.eids = torch.tensor([env_id], device=self.dev)
-        self.cams = {k: self.scene[k] for k in CAM_KEYS}
-        self.active = list(CAM_KEYS)  # cameras render updates (after cams_off: only the cameras read)
+        floating = active_arm_spec().is_floating
+        self.cam_keys = cam_keys(floating)
+        self.cams = {k: self.scene[k] for k in self.cam_keys}
+        self.active = list(self.cam_keys)  # cameras render updates (after cams_off: only the cameras read)
         self.off = None  # record of cameras turned off (no calibrate after it)
         self.view_ref = None  # calibrate reference (render.clip_session.check_view)
+        self.virtual = None  # floating hand: render.virtual_body.VirtualHead (the head and upper body it answers)
+        if floating:
+            self._init_virtual(env_id)
+            return
         pj = active_arm_spec().head_joint_names[-1]
         self.robot = self.jidx = None
         for k in self.scene.keys():  # noqa: SIM118  # InteractiveScene is not a dict: iteration needs keys()
@@ -228,20 +313,112 @@ class Rig:
             lp = "/".join(segs[: segs.index(cand[-1]) + 1])
             self.rel[key] = (self.robot.body_names.index(cand[-1]), np.linalg.inv(usd_T(lp)) @ usd_T(cp))
 
+    def _init_virtual(self, env_id: int) -> None:
+        """Floating hand: an invisible RB-Y1 of the data-world arm at its canonical base supplies the head joints, the
+        head cameras and the upper-body points (render.virtual_body); the ego prims are world prims moved by
+        set_heads. The rest of the rig (pitch fit, framing, stereo check, exo dolly, capture) is the one path."""
+        from dexengine.core.arms import active_hand_name
+        from dexengine.record.render import virtual_body as VB
+
+        body = VB.VirtualBody.canonical(active_hand_name(), VB.scene_robot_rot())
+        self.virtual = VB.VirtualHead(body, self.scene.env_origins[env_id].detach().cpu().numpy().astype(float))
+        self.robot = self.jidx = None
+        self.head_names = tuple(body.head_joints)
+        self.head_joint, self.yaw_joint = self.head_names[-1], self.head_names[0]
+        self.head_ids = None
+        self.canon = {n: float(body.canon[n]) for n in self.head_names}
+        self.default_deg = math.degrees(self.canon[self.head_joint])
+        self.auto_deg = None
+        self.pinned = {}
+        self.framing = None
+        self.rel = None
+        self.set_heads(self.canon)
+        print(
+            f"{VIRTUAL_MARK} floating hand: virtual {body.urdf.rsplit('/', 1)[-1]} base {body.base_pos} rot "
+            f"{body.base_rot_wxyz} · head {self.head_names} canonical "
+            f"{ {n: round(math.degrees(v), 2) for n, v in self.canon.items()} } ° · ego prims = world prims · head "
+            f"camera virtual · upper bodies {body.upper_points()[0]}",
+            flush=True,
+        )
+
+    def sync_stance(self) -> None:
+        """Floating hand: the virtual body stands like the arm body for this clip's dz — the body plan render.body
+        made (rig.body, set by render.episode after BODY.apply). No plan dies. Arm rig: nothing."""
+        if self.virtual is None:
+            return
+        if not self.body or not self.body.get("virtual"):
+            raise InputMissingError(
+                f"{VIRTUAL_MARK} no floating body plan on the rig (BODY.apply runs before calibrate)"
+            )
+        from dexengine.record.render import virtual_body as VB
+
+        self.virtual.body.set_stance(self.body, VB.stance_chain())
+        self.set_heads(dict(self.virtual.q))
+        print(
+            f"{VIRTUAL_MARK} stance {self.body['method']} dz {self.body['root_z_offset_m']:+.4f} m · base x "
+            f"{self.virtual.body.stance['base_dx']:+.5f} m",
+            flush=True,
+        )
+
     def set_head(self, deg: float) -> None:
         self.set_heads({self.head_joint: math.radians(deg)})
 
     def set_heads(self, rad: dict) -> None:
-        """Write head joints {name: rad} (state and target)."""
+        """Write head joints {name: rad} (state and target). Floating hand: the virtual head takes the values and the
+        two ego world prims move to its eyes (OpenGL convention, as the exo dolly writes)."""
         import torch
 
-        ids = [self.robot.joint_names.index(n) for n in rad]
-        pos = torch.tensor([[float(v) for v in rad.values()]], device=self.dev)
-        self.robot.write_joint_state_to_sim(pos, torch.zeros_like(pos), joint_ids=ids, env_ids=self.eids)
+        if self.virtual is not None:
+            import numpy as np
+
+            from dexengine.robots.usd import head_camera as HC
+
+            vkey = (
+                tuple(sorted((k, float(v)) for k, v in rad.items())),
+                id(getattr(self.virtual.body, "stance", None)),
+            )
+            if getattr(self, "_v05_vhead_key", None) == vkey:
+                return
+            self.virtual.set(rad)
+            for key in EGO_KEYS:
+                T = self.virtual.camera_T(key)
+                Rc = T[:3, :3] / np.linalg.norm(T[:3, :3], axis=0)
+                q = HC.mat_to_quat_wxyz(Rc)
+                self.cams[key].set_world_poses(
+                    torch.tensor(T[:3, 3], dtype=torch.float32, device=self.dev).unsqueeze(0),
+                    torch.tensor(q, dtype=torch.float32, device=self.dev).unsqueeze(0),
+                    convention="opengl",
+                    env_ids=self.eids,
+                )
+            self._v05_vhead_key = vkey
+            return
+
+        self._v054e_clear_fresh()  # [V054E_RIG_BATCH_D2H]
+        jmap = getattr(self, "_v054e_jmap", None)
+        if jmap is None:
+            jmap = {n: i for i, n in enumerate(self.robot.joint_names)}
+            self._v054e_jmap = jmap
+        rkey = tuple((n, float(v)) for n, v in rad.items())
+        cached = getattr(self, "_v05_head_buf", None)
+        if cached is not None and cached[0] == rkey:
+            ids, pos, zeros = cached[1], cached[2], cached[3]
+        else:
+            ids = [jmap[n] for n in rad]
+            pos = torch.tensor([[float(v) for v in rad.values()]], device=self.dev)
+            zeros = torch.zeros_like(pos)
+            self._v05_head_buf = (rkey, ids, pos, zeros)
+        self.robot.write_joint_state_to_sim(pos, zeros, joint_ids=ids, env_ids=self.eids)
         self.robot.set_joint_position_target(pos, joint_ids=ids, env_ids=self.eids)
+
+    def _v054e_clear_fresh(self) -> None:
+        self._v054e_fresh_head = None
+        self._v054e_fresh_pose = None
 
     def _sync_kinematics(self) -> None:
         """Push written head joints through PhysX kinematics without paying a 5-camera RTX render."""
+        self._v054e_clear_fresh()
+        if self.virtual is not None:
+            return  # the virtual head has no PhysX state: set_heads wrote the camera prims already
         self.env.sim.physics_sim_view.update_articulations_kinematic()
 
     def _ego_at(self, q):
@@ -252,27 +429,89 @@ class Rig:
         return p, qr, f
 
     def render(self, n: int = STILL_WARMUP) -> None:
+        self._v054e_clear_fresh()
         for _ in range(1 + n):
             self.env.sim.render()
         for k in self.active:
             self.cams[k].update(0.0, force_recompute=True)
 
+    @staticmethod
+    def _v054e_quat_to_mat(q):  # [V054E_RIG_POSE_NUMPY] exact wxyz -> 3x3 rotation matrix (float64)
+        import numpy as np
+
+        w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+        n2 = w * w + x * x + y * y + z * z
+        if n2 > 0.0:
+            s = 2.0 / n2
+        else:
+            return np.eye(3, dtype=np.float64)
+        wx, wy, wz = s * w * x, s * w * y, s * w * z
+        xx, xy, xz = s * x * x, s * x * y, s * x * z
+        yy, yz, zz = s * y * y, s * y * z, s * z * z
+        return np.array(
+            [
+                [1.0 - (yy + zz), xy - wz, xz + wy],
+                [xy + wz, 1.0 - (xx + zz), yz - wx],
+                [xz - wy, yz + wx, 1.0 - (xx + yy)],
+            ],
+            dtype=np.float64,
+        )
+
+    @staticmethod
+    def _v054e_mat_to_quat(R):
+        import numpy as np
+
+        m00, m01, m02 = float(R[0, 0]), float(R[0, 1]), float(R[0, 2])
+        m10, m11, m12 = float(R[1, 0]), float(R[1, 1]), float(R[1, 2])
+        m20, m21, m22 = float(R[2, 0]), float(R[2, 1]), float(R[2, 2])
+        tr = m00 + m11 + m22
+        if tr > 0.0:
+            s = math.sqrt(tr + 1.0) * 2.0
+            q = np.array([0.25 * s, (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s], dtype=np.float64)
+        elif m00 >= m11 and m00 >= m22:
+            s = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+            q = np.array([(m21 - m12) / s, 0.25 * s, (m01 + m10) / s, (m02 + m20) / s], dtype=np.float64)
+        elif m11 >= m22:
+            s = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+            q = np.array([(m02 - m20) / s, (m01 + m10) / s, 0.25 * s, (m12 + m21) / s], dtype=np.float64)
+        else:
+            s = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+            q = np.array([(m10 - m01) / s, (m02 + m20) / s, (m12 + m21) / s, 0.25 * s], dtype=np.float64)
+        n = float(np.linalg.norm(q))
+        return q / n if n > 0.0 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    def _v054e_pose_from_T(self, Tc):
+        import numpy as np
+
+        Rc = Tc[:3, :3] / np.linalg.norm(Tc[:3, :3], axis=0)
+        fwd = -Rc[:, 2]
+        q_ros = self._v054e_mat_to_quat(Rc * np.array([1.0, -1.0, -1.0], dtype=np.float64))
+        return Tc[:3, 3].copy(), q_ros.astype(float), fwd, math.degrees(math.asin(max(-1.0, min(1.0, -float(fwd[2])))))
+
     def pose(self, key):
         import numpy as np
         import torch
 
-        import isaaclab.utils.math as mu
-
+        if self.virtual is not None:
+            return self._v054e_pose_from_T(self.virtual.camera_T(key))
         li, rel_T = self.rel[key]
-        self.robot.update(1e-6)  # joints written without a physics step -> push the buffer timestamps to reread PhysX
-        Tl = np.eye(4)
-        Tl[:3, :3] = mu.matrix_from_quat(self.robot.data.body_quat_w[self.e, li].unsqueeze(0))[0].cpu().numpy()
-        Tl[:3, 3] = self.robot.data.body_pos_w[self.e, li].detach().cpu().numpy().astype(float)
-        Tc = Tl @ rel_T
-        Rc = Tc[:3, :3] / np.linalg.norm(Tc[:3, :3], axis=0)  # remove the USD scale
-        fwd = -Rc[:, 2]  # USD camera optical axis = -Z
-        q_ros = mu.quat_from_matrix(torch.tensor(Rc @ np.diag([1.0, -1.0, -1.0])).unsqueeze(0))[0].numpy()
-        return Tc[:3, 3].copy(), q_ros.astype(float), fwd, math.degrees(math.asin(-float(fwd[2])))
+        fp = getattr(self, "_v054e_fresh_pose", None)
+        if fp is not None and key in fp:
+            pos3, quat4 = fp.pop(key)
+        else:
+            self.robot.update(1e-6)
+            pq = (
+                torch.cat((self.robot.data.body_pos_w[self.e, li], self.robot.data.body_quat_w[self.e, li]))
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float64)
+            )
+            pos3, quat4 = pq[:3], pq[3:]
+        Tl = np.eye(4, dtype=np.float64)
+        Tl[:3, :3] = self._v054e_quat_to_mat(quat4)
+        Tl[:3, 3] = pos3
+        return self._v054e_pose_from_T(Tl @ rel_T)
 
     def rgb(self, key):
         import numpy as np
@@ -382,6 +621,9 @@ class Rig:
         if self.off is not None:
             raise SystemExit("[COLLECT_CAM] calibrate after the cameras were turned off: front_camera cannot be read")
         d, kz = self.desk(), CC.zed_intrinsics()
+        if parity_on():
+            virtual_parity(self)
+        self.sync_stance()
         self.set_head(self.default_deg)
         self.render(2)
         _, _, _, canon_meas = self.pose("head_camera")
@@ -424,14 +666,49 @@ class Rig:
                 "margin_frac": CC.EXO_MARGIN_FRAC,
                 "upper_links": names,
             },
+            **({"virtual_body": self.virtual.meta()} if self.virtual is not None else {}),
         }
+
+    def apply_cached_cal(self, snap: dict) -> dict:
+        """[V054_CAL_CACHE] Apply exact orig_camera calibration cached in persist_kit worker RAM (0 RTX renders!)."""
+        import copy
+
+        import numpy as np
+        import torch
+
+        self.sync_stance()
+        self.pinned = dict(snap["pinned"])
+        self.auto_deg = snap["auto_deg"]
+        self.framing = copy.deepcopy(snap["framing"])
+        self.view_ref = copy.deepcopy(snap["view_ref"])
+        self.exo_pos_w = np.asarray(snap["exo_pos_w"], float).copy()
+        self.set_heads(self.pinned)
+        self._sync_kinematics()
+        c1 = snap["exo_pos_w"]
+        q0 = snap["exo_q0"]
+        self.cams["collect_exo_front"].set_world_poses(
+            torch.tensor(c1, dtype=torch.float32, device=self.dev).unsqueeze(0),
+            torch.tensor(q0, dtype=torch.float32, device=self.dev).unsqueeze(0),
+            convention="opengl",
+            env_ids=self.eids,
+        )
+        head_deg = {n: round(math.degrees(v), 2) for n, v in self.pinned.items()}
+        print(
+            f"[COLLECT_CAM] cached orig_camera applied · head {head_deg} "
+            f"· exo Δ={snap['view_ref']['delta']:.4f} m (0 calibrate renders)",
+            flush=True,
+        )
+        return copy.deepcopy(snap["cal"])
 
     def _upper_points(self):
         """Upper-body points of the exo dolly (world): robot articulation links whose name contains an
-        EXO_UPPER_BODY_KEYS entry."""
+        EXO_UPPER_BODY_KEYS entry. Floating hand: the virtual body's (the same key rule on the bodies of its URDF)."""
         import numpy as np
 
         from isaaclab.assets import Articulation
+
+        if self.virtual is not None:
+            return self.virtual.upper_points()
 
         arts = [
             self.scene[k]
@@ -449,16 +726,29 @@ class Rig:
         return names, np.vstack(pts)
 
     def head_readback(self) -> list[float]:
-        """Head joint values as drawn now (rad, head_names order), read back from PhysX (measured, not commanded)."""
+        """Head joint values as drawn now (rad, head_names order), read back from PhysX (measured, not commanded).
+        Floating hand: the virtual head's values (no dynamics: drawn = written)."""
+        if self.virtual is not None:
+            return self.virtual.readback()
+        fh = getattr(self, "_v054e_fresh_head", None)  # [V054E_RIG_HEAD_FAST]
+        if fh is not None:
+            self._v054e_fresh_head = None
+            return fh
         self.robot.update(1e-6)
-        q = self.robot.data.joint_pos[self.e]
-        return [float(q[i]) for i in self.head_ids]
+        q = self.robot.data.joint_pos[self.e, self.head_ids].detach().cpu().tolist()
+        return [float(v) for v in q]
 
     def head_meta(self, frames: list) -> dict:
-        """The head of render_meta: owner of the stored state's head joints (store.meta.render_head reads it)."""
-        return {"joints": list(self.head_names), "pinned_rad": dict(self.pinned), "frame_rad": frames}
+        """The head of render_meta: owner of the stored state's head joints (store.meta.render_head reads it). The
+        floating rig marks its head as the virtual body's (no state column carries it)."""
+        out = {"joints": list(self.head_names), "pinned_rad": dict(self.pinned), "frame_rad": frames}
+        if self.virtual is not None:
+            from dexengine.record.render.virtual_body import HEAD_SOURCE
 
-    def rgb_gpu(self, key: str):
+            out["source"] = HEAD_SOURCE
+        return out
+
+    def rgb_gpu(self, key: str, *, clone: bool = True):
         """Cropped RGB uint8 tensor on GPU (clone so subsequent renders cannot alias it; 0 D2H transfer)."""
         import torch
 
@@ -471,7 +761,8 @@ class Rig:
         if fr.dtype != torch.uint8:
             fr = (fr * 255.0).clamp_(0.0, 255.0).to(torch.uint8)
         fr = fr[..., :3]
-        return (CC.crop_ego(fr) if key in EGO_KEYS else fr).clone()
+        out = CC.crop_ego(fr) if key in EGO_KEYS else fr
+        return out.clone() if clone else out.contiguous()
 
     def capture_gpu(self, n: int = STILL_WARMUP, cams: tuple[str, ...] = ("egoL",)) -> dict:
         """Render n steps and return only the requested cameras as GPU uint8 tensors (no depth/unused D2H)."""
@@ -482,10 +773,35 @@ class Rig:
 
     def capture(self, n: int = STILL_WARMUP) -> dict:
         """Draw the current state (head = automatic pitch) n more times, then capture egoL, egoR (RGB uint8), depth_m
-        (left eye, float) and exo."""
+        (left eye, float) and exo via GPU-side slice/crop + single batched async D2H sync."""
+        import numpy as np  # [V054E_RIG_CAPTURE_SYNC1]
+        import torch
+
         self.set_heads(self.pinned)
         self.render(n)
-        out = {"egoL": self.rgb("collect_ego_left"), "egoR": self.rgb("collect_ego_right"), "depth_m": self.depth()}
-        if CC.exo_on():  # exo off (render.cameras.EXO_ENV=0): that camera's render output is off; not read
-            out["exo"] = self.rgb("collect_exo_front")
-        return out
+        cam_keys = [("egoL", "collect_ego_left"), ("egoR", "collect_ego_right")]
+        if CC.exo_on():
+            cam_keys.append(("exo", "collect_exo_front"))
+        gpu_bufs = {name: self.rgb_gpu(key, clone=False) for name, key in cam_keys}
+        dep = self.cams["collect_ego_left"].data.output["distance_to_image_plane"][self.e].detach().squeeze()
+        gpu_bufs["depth_m"] = CC.crop_ego(dep).contiguous()
+
+        state_c = None
+        if self.virtual is None:
+            self.robot.update(1e-6)
+            li_ego = self.rel["collect_ego_left"][0]
+            head_q_g = self.robot.data.joint_pos[self.e, self.head_ids].detach()
+            ego_pq_g = torch.cat(
+                (self.robot.data.body_pos_w[self.e, li_ego], self.robot.data.body_quat_w[self.e, li_ego])
+            ).detach()
+            state_c = torch.cat((head_q_g, ego_pq_g)).contiguous().to("cpu", non_blocking=True)
+
+        cpu_bufs = {k: t.to("cpu", non_blocking=True) for k, t in gpu_bufs.items()}
+        if str(self.dev).startswith("cuda"):
+            torch.cuda.synchronize(self.dev)
+        if state_c is not None:
+            nh = len(self.head_ids)
+            st_np = state_c.numpy().astype(np.float64)
+            self._v054e_fresh_head = [float(st_np[j]) for j in range(nh)]
+            self._v054e_fresh_pose = {"collect_ego_left": (st_np[nh : nh + 3].copy(), st_np[nh + 3 : nh + 7].copy())}
+        return {k: t.numpy() for k, t in cpu_bufs.items()}

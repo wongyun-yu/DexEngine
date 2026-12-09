@@ -75,6 +75,56 @@ def prepare_post_state(*, agent, exp_dir, runner, args_cli):
     return (_ckpt_path_at, _voc_flush_on, best_frozen_completion, best_frozen_return, last_eval_iter, original_post)
 
 
+def _auto_mi_early_stop_check(iteration, *, diag, args_cli, frozen_eval_snapshot):
+    """Online PPO convergence/plateau early-stop (DEXENGINE_AUTO_MI=1), rank-synchronized at checkpoint boundaries."""
+    if os.environ.get("DEXENGINE_AUTO_MI", "0").strip() not in ("1", "true", "True"):
+        return
+    if getattr(frozen_eval_snapshot, "_stop", False):
+        return
+    from skrl import config as _skrl_cfg  # noqa: PLC0415
+
+    _is_rank0 = (not _skrl_cfg.torch.is_distributed) or int(_skrl_cfg.torch.rank) == 0
+    _mi_min = int(os.environ.get("DEXENGINE_AUTO_MI_MIN", "600") or 600)
+    _sat_done = float(os.environ.get("DEXENGINE_AUTO_MI_SAT_DONE", "0.85") or 0.85)
+    _plat_delta = float(os.environ.get("DEXENGINE_AUTO_MI_PLATEAU_DELTA", "0.015") or 0.015)
+    _plat_min_done = float(os.environ.get("DEXENGINE_AUTO_MI_PLATEAU_MIN_DONE", "0.35") or 0.35)
+    _min_eps = int(os.environ.get("DEXENGINE_AUTO_MI_MIN_EPS", "100") or 100)
+    _want_stop = False
+    _reason = ""
+    if _is_rank0 and diag is not None:
+        _hist = getattr(frozen_eval_snapshot, "_auto_mi_hist", None)
+        if _hist is None:
+            _hist = []
+            frozen_eval_snapshot._auto_mi_hist = _hist
+        _eps = int(diag.get("chunk_episodes", 0) or 0)
+        _early = int(diag.get("chunk_early", 0) or 0)
+        if _eps >= _min_eps:
+            _done_rate = max(0.0, min(1.0, 1.0 - (_early / max(1, _eps))))
+            _hist.append((int(iteration), _done_rate))
+            if int(iteration) >= _mi_min:
+                if _done_rate >= _sat_done:
+                    _want_stop = True
+                    _reason = f"saturated(done={_done_rate:.1%} >= {_sat_done:.1%})"
+                elif len(_hist) >= 3 and int(iteration) >= _mi_min + 200 and _done_rate >= _plat_min_done:
+                    _d0, _d1, _d2 = _hist[-3][1], _hist[-2][1], _hist[-1][1]
+                    if max(_d1 - _d0, _d2 - _d1, _d2 - _d0) < _plat_delta:
+                        _want_stop = True
+                        _reason = f"plateau(done={_d0:.1%}->{_d1:.1%}->{_d2:.1%}, delta<{_plat_delta:.1%})"
+            print(
+                f"    [AUTO_MI] iter {iteration}: chunk_done={_done_rate:.1%} (eps={_eps}) min_iter={_mi_min}"
+                + (f" -> STOP ({_reason})" if _want_stop else ""),
+                flush=True,
+            )
+    if _skrl_cfg.torch.is_distributed:
+        from dexengine.rl.train.dist_mps import sync_stop_flag  # noqa: PLC0415
+
+        _want_stop = sync_stop_flag(_want_stop, _skrl_cfg.torch.device)
+    if _want_stop:
+        frozen_eval_snapshot._auto_mi_stop = int(iteration)
+        frozen_eval_snapshot._auto_mi_reason = _reason
+        frozen_eval_snapshot._stop = True
+
+
 def _mem_restart_check(iteration, *, args_cli, frozen_eval_snapshot):
     """Planned-restart check (``DEXENGINE_MEM_RESTART_FREE_GB``).
 
@@ -211,6 +261,7 @@ def _check_update_finite(
                 frozen_eval_snapshot(iteration, evals_per_clip=int(args_cli.eval_evals_per_clip))
             else:
                 _mem_restart_check(iteration)
+            _auto_mi_early_stop_check(iteration, diag=None, args_cli=args_cli, frozen_eval_snapshot=frozen_eval_snapshot)
             if getattr(frozen_eval_snapshot, "_stop", False):
                 raise _Exp1EarlyStop()
             return result
@@ -323,13 +374,12 @@ def _print_snapshot_metrics(
     if not args_cli.no_frozen_eval:
         _fe_epc = int(args_cli.eval_evals_per_clip)
         frozen_eval_snapshot(iteration, evals_per_clip=_fe_epc)
-        # Exp-1 early stop: flag set inside frozen_eval_snapshot AFTER env
-        # restore; raise here to unwind cleanly out of runner.run().
+        _auto_mi_early_stop_check(iteration, diag=diag, args_cli=args_cli, frozen_eval_snapshot=frozen_eval_snapshot)
         if getattr(frozen_eval_snapshot, "_stop", False):
             raise _Exp1EarlyStop()
     else:
-        # In-training eval off (the canonical setting): the planned-restart check still runs at this interval.
         _mem_restart_check(iteration)
+        _auto_mi_early_stop_check(iteration, diag=diag, args_cli=args_cli, frozen_eval_snapshot=frozen_eval_snapshot)
         if getattr(frozen_eval_snapshot, "_stop", False):
             raise _Exp1EarlyStop()
 

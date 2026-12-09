@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dexengine"
-version = "0.4.0"
+version = "0.5.5"
 requires-python = ">=3.11"
 description = "DexEngine: scaling human hand-object demonstrations into physically executable whole-robot data."
 readme = "README.md"

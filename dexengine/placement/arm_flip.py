@@ -139,6 +139,14 @@ def unresolved(info) -> bool:
     return info is not None and info["verdict"] != VERDICT_REPLACED and info["feasible"] < FEASIBLE_MIN
 
 
+def _call_dls(ik, T_tgt, iters, lam, null_alpha, q0):
+    """Use `_dls_fast(..., use_graph=False)` when available (ArmIK/DetArmIK), else fall back to `_dls`."""
+    fn = getattr(ik, "_dls_fast", None)
+    if fn is not None:
+        return fn(T_tgt, iters, lam, null_alpha, q0, use_graph=False)
+    return ik._dls(T_tgt, iters, lam, null_alpha, q0)
+
+
 def _side_stream(ik, device, torch):
     """The second CUDA stream of `_track` (one per IK, kept so the IK's graph cache sees one stable stream) · None off
     the GPU."""
@@ -167,7 +175,7 @@ def _track(ik, Tt, Q0, f0, torch):
     QQ = torch.zeros((T, M, ik.n), dtype=Q0.dtype, device=Q0.device)
 
     def step(f, Q):
-        Q, _, _, _ = ik._dls(Tt[f : f + 1].expand(M, -1, -1).contiguous(), TRACK_ITERS, 1e-2, 0.0, Q)
+        Q, _, _, _ = _call_dls(ik, Tt[f : f + 1].expand(M, -1, -1).contiguous(), TRACK_ITERS, 1e-2, 0.0, Q)
         QQ[f] = Q
         return Q
 
@@ -196,12 +204,12 @@ def _flip_seeds(q64, fa, _t, fb, ik, Tt, torch, dev, dt_):
     seeds = [q64[fa]]
     Q = _t(q64[fb : fb + 1])
     for f in range(fb - 1, fa - 1, -1):
-        Q, _, _, _ = ik._dls(Tt[f : f + 1], TRACK_ITERS, 1e-2, 0.0, Q)
+        Q, _, _, _ = _call_dls(ik, Tt[f : f + 1], TRACK_ITERS, 1e-2, 0.0, Q)
     seeds.append(Q[0].cpu().numpy().astype(np.float64))
     g = torch.Generator(device=dev)
     g.manual_seed(RNG_SEED)
     rq = ik.lo + (ik.hi - ik.lo) * torch.rand((N_RAND, ik.n), dtype=dt_, device=dev, generator=g)
-    rq, rpe, rre, _ = ik._dls(Tt[fa : fa + 1].expand(N_RAND, -1, -1).contiguous(), SEED_ITERS, 1e-2, 0.0, rq)
+    rq, rpe, rre, _ = _call_dls(ik, Tt[fa : fa + 1].expand(N_RAND, -1, -1).contiguous(), SEED_ITERS, 1e-2, 0.0, rq)
     okr = ((rpe < SEED_POS_M) & (rre < SEED_ROT_DEG)).cpu().numpy()
     for qq in rq.cpu().numpy().astype(np.float64)[okr]:
         if len(seeds) >= N_SEEDS:
@@ -269,7 +277,7 @@ def fix(ik, Tt, q, *, err_mm_fn, err_mm_max, stretch_fn, stretch_max, polish_ite
     M = len(seeds)
     info["n_seeds"] = M
     QQ = _track(ik, Tt, _t(np.stack(seeds)), fa, torch)  # (M,T,n)
-    qp, pe, re, _ = ik._dls(Tt.repeat(M, 1, 1), polish_iters, 1e-2, 0.0, QQ.reshape(M * T, ik.n))
+    qp, pe, re, _ = _call_dls(ik, Tt.repeat(M, 1, 1), polish_iters, 1e-2, 0.0, QQ.reshape(M * T, ik.n))
     qp = qp.reshape(M, T, ik.n).cpu().numpy().astype(np.float64)
     pe = pe.reshape(M, T).cpu().numpy()
     re = re.reshape(M, T).cpu().numpy()

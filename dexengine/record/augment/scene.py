@@ -307,6 +307,14 @@ def check_tree_combo(ti: dict, combo: str, tree) -> None:
     """When the tree stamped a combo (task_info.combo) it must equal the resolved combo."""
     got = ti.get("combo")
     if got is not None and str(got) != combo:
+        # [V054_ARTIC_LEGACY_COMBO] Dec-4 rby1_wuji2_artic trees stamped base combo 'rby1_wuji2'
+        if (
+            combo.endswith("_artic")
+            and str(got) == combo[: -len("_artic")]
+            and f"/{combo}/" in str(tree)
+            and any(b.get("kind") == "joint" for b in (ti.get("qpos_layout") or ()))
+        ):
+            return
         die(f"tree stamp combo={got!r} != resolved combo {combo!r}: {tree}")
 
 

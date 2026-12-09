@@ -70,6 +70,7 @@ def _draw_episodes(todo, skip, T, summ, raw_env, S, loaded, traj_of, LR, out, pl
             raise InputMissingError(
                 f"{MARK} episode {i} look D comes after a random look: there is no way back to look D"
             )
+        ep_rq = ep.get("redraw") or plan.get("redraw")
         extra = {
             "look": dict(
                 name=ep["look"],
@@ -81,7 +82,7 @@ def _draw_episodes(todo, skip, T, summ, raw_env, S, loaded, traj_of, LR, out, pl
                     if plan.get("per_look") == "fixed" and not plan.get("brightness_force_full")
                     else {}
                 ),
-                **({"redraw": plan["redraw"]} if plan.get("redraw") else {}),
+                **({"redraw": ep_rq} if ep_rq else {}),
             ),
             "episode_index": ep.get("index", i),
             "round": plan["round"],
@@ -111,6 +112,17 @@ def _loaded_trees(plan, clip_names):
 
         SC.assets_root()  # check the random-look asset root (AUGVIS_ASSETS, no default) before the first render
     return loaded
+
+
+def _plan_todo_for_phase(ph: str | None, plan: dict, LR, summ: dict) -> list[dict]:
+    if ph == "choose_and_d":
+        if LR is not None and not getattr(LR, "_v054g_loaded_allow", False):
+            return []
+        d_eps = [dict(e, index=idx) for idx, e in enumerate(plan["episodes"] or []) if e["look"] == "D"]
+        if d_eps:
+            summ["drawn_looks"] = "D"
+        return d_eps
+    return [] if ph in HEAD_PHASES else plan["episodes"]
 
 
 def render_clip(
@@ -162,7 +174,7 @@ def render_clip(
         LR = LRN.look_run_cls()(S, out / "_look")
         summ["looks"] = LR.measure(T, plan)
         LRN.save_allow(LR, plan, summ["looks"])
-    todo, skip = PK.resume(jpath, summ, [] if ph in HEAD_PHASES else plan["episodes"])  # worker retry
+    todo, skip = PK.resume(jpath, summ, _plan_todo_for_phase(ph, plan, LR, summ))  # worker retry
     if any(e["look"] != "D" for e in todo):  # random look in a drawing session = head session allow file only
         if ph != "fixed":
             raise SystemExit(f"{MARK} random look drawn in a per_look={ph!r} session: fixed only")
@@ -281,6 +293,9 @@ def choose_phase(S, plan: dict, loaded: list[str], summ: dict, raw_env) -> list[
     return EPI.aug_episodes(orig["name"], row0, chosen, int(plan["deck"]["n_rows"])), LR
 
 
+_V054_ORIG_CAL_CACHE: dict = {}  # [V054_ORIG_CAL_CACHE] (clip, orig_traj_path, mtime_ns) -> cal snapshot
+
+
 def orig_camera(S, plan: dict, loaded: list[str], summ: dict, raw_env, measure: bool) -> tuple[dict, object]:
     """Augment session head, shared by the choice session (choose_phase) and the later sessions of a new session per
     look (per_look=fixed): load the original to fix the camera (load_traj -> calibrate; later trajectories check this
@@ -290,12 +305,60 @@ def orig_camera(S, plan: dict, loaded: list[str], summ: dict, raw_env, measure: 
     from dexengine.record.render import episode as CR
 
     orig = plan["trajs"][0]
+    _op = Path(orig["traj"])
+    try:
+        _ost = os.stat(_op)
+        _ckey = (
+            plan.get("clip"),
+            str(_op),
+            _ost.st_size,
+            _ost.st_mtime_ns,
+            int(getattr(getattr(S, "args_cli", None), "scene_aerial", 0) or 0),
+        )
+    except OSError:
+        _ckey = None
+    # [V054_ORIG_CAL_HIT] On fixed drawing sessions (measure=False), reuse exact cached calibration in worker RAM!
+    if (
+        not measure
+        and _ckey is not None
+        and _ckey in _V054_ORIG_CAL_CACHE
+        and os.environ.get("V05_CACHE_ORIG_CAM", "1") == "1"
+    ):
+        from dexengine.record.render import clip_session as RCL
+        from dexengine.record.render import rig as RIG
+
+        snap = _V054_ORIG_CAL_CACHE[_ckey]
+        S.rig = RIG.Rig(raw_env, S.args_cli)
+        S.cal = S.rig.apply_cached_cal(snap)
+        S.off = RCL.cams_off(S.rig)
+        # Leave S.prims0 = None so the first CR.load_traj sets it AFTER BODY.apply (exact prim_oracle match!)
+        return snap["ev"], None
+
     tm = dict.fromkeys(CR.TM_KEYS, 0.0)
     T = CR.load_traj(
         S, loaded.index(orig["name"]), orig["name"], orig["traj"], tm, camera_only=True, scene=measure
     )  # discarded
     # same measuring path as candidates and render
     ev = CR.ego_view_meta(S.cal, check_view(S.rig, T["groups"]), T["grasp"])
+    # Save exact calibration snapshot in persist_kit worker RAM for subsequent sessions of this clip
+    if _ckey is not None:
+        try:
+            import copy as _copy
+
+            if len(_V054_ORIG_CAL_CACHE) > 16:
+                _V054_ORIG_CAL_CACHE.clear()
+            _V054_ORIG_CAL_CACHE[_ckey] = {
+                "cal": _copy.deepcopy(S.cal),
+                "pinned": dict(S.rig.pinned),
+                "auto_deg": S.rig.auto_deg,
+                "framing": _copy.deepcopy(S.rig.framing),
+                "view_ref": _copy.deepcopy(S.rig.view_ref),
+                "exo_pos_w": S.rig.exo_pos_w.copy(),
+                "exo_q0": list(S.cal["exo"]["quat_opengl_wxyz"]),
+                "ev": _copy.deepcopy(ev),
+            }
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
     LR = None
     # allow from the original (before removal, look D): head sessions only
     if measure and plan["random_per_traj"] > 0:

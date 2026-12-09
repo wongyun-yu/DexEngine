@@ -346,7 +346,8 @@ def place_distractors(stage, spec: dict, ctx: dict, man: dict, root: Path) -> tu
             dropped.append({"key": key, "why": why or f"no spot ({TRIES} tries — swept volume · occlusion · overlap)"})
             continue
         t_op.Set(Gf.Vec3d(hit[0] - cxb, hit[1] - cyb, d["top_z"] - lo[2]))
-        maps = rebind_model_materials(stage, path, f"d{j}_{safe}")
+        _lk_tag = "".join(c if c.isalnum() or c == "_" else "_" for c in str(spec.get("name", "x")))  # [V054F_PH_TAG]
+        maps = rebind_model_materials(stage, path, f"{_lk_tag}_d{j}_{safe}")
         placed.append(
             dict(
                 key=key,

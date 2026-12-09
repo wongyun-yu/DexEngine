@@ -122,49 +122,106 @@ def code_sha() -> str:
     return h.hexdigest()
 
 
+def _fast_tree_sig(found: list[tuple[str, Path]], hand: str, arm: str, ds: str, csha: str) -> str:
+    """[V054C_STMT_CACHE] EFS-safe fast signature: root dir mtime_ns + entry count + stated_k stat + code_sha."""
+    import hashlib
+
+    parts = [csha, hand, arm, ds]
+    sp = path(hand, arm, ds)
+    try:
+        sst = os.stat(sp)
+        parts.append(f"stated|{sst.st_size}|{sst.st_mtime_ns}")
+    except OSError:
+        parts.append("stated|missing")
+    for emb, root in found:
+        try:
+            rst = os.stat(root)
+            n_ent = len(os.listdir(root))
+            parts.append(f"{emb}|{root}|{rst.st_mtime_ns}|{n_ent}")
+        except OSError:
+            parts.append(f"{emb}|{root}|missing")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+
 def cache_path(hand: str, arm: str, ds: str) -> Path:
+    # [V054C_STMT_CACHE] Include code_sha()[:8] so different code versions never thrash each other!
     p = path(hand, arm, ds)
-    return p.with_name(f"stmt_scan_cache__{arm}_{hand}__{ds}.json")
+    return p.with_name(f"stmt_scan_cache__{arm}_{hand}__{ds}__{code_sha()[:8]}.json")
 
 
 def scan(hand: str, arm: str, ds: str) -> tuple[dict[str, int], list[str], dict[str, int]]:
-    """(slots per clip, tree roots, joints per clip), cached on disk and once per process."""
+    """(slots per clip, tree roots, joints per clip), cached on disk (code_sha-isolated + flock) and in RAM."""
+    import fcntl
     import hashlib
     import time as _t
 
     t0 = _t.perf_counter()
     found, _c = tree_roots(hand, arm, ds)
-    key = hashlib.sha256("|".join((tree_fingerprint(found), code_sha(), hand, arm, ds)).encode()).hexdigest()
+    csha = code_sha()
+    fast_mode = os.environ.get("V05_STMT_CACHE_FAST", "1") == "1"
+    fsig = _fast_tree_sig(found, hand, arm, ds, csha)
+    if fast_mode and fsig in _SCANNED:
+        return _SCANNED[fsig]
+    cp = cache_path(hand, arm, ds)
+
+    def _try_read_hit(want_key: str | None) -> tuple | None:
+        try:
+            doc = json.loads(cp.read_text()) if cp.is_file() else {}
+        except (OSError, ValueError):
+            return None
+        if fast_mode and doc.get("fast_sig") == fsig and doc.get("counts"):
+            return (doc["counts"], doc["roots"], doc["arts"]), doc.get("key") or fsig
+        if want_key is not None and doc.get("key") == want_key and doc.get("counts"):
+            return (doc["counts"], doc["roots"], doc["arts"]), want_key
+        return None
+
+    def _log_hit(hkey: str, out: tuple, tag: str) -> tuple:
+        msg = f"{STMT_CACHE_MARK} hit {hkey[:16]} · {hand} × {ds} · clips {len(out[0])}"
+        print(f"{msg} · {_t.perf_counter() - t0:.1f} s ({tag})", flush=True)
+        return out
+
+    hit = _try_read_hit(None)
+    if hit is not None:
+        _SCANNED[fsig] = hit[0]
+        return _log_hit(hit[1], hit[0], "fast")
+
+    key = (
+        fsig
+        if fast_mode
+        else hashlib.sha256("|".join((tree_fingerprint(found), csha, hand, arm, ds)).encode()).hexdigest()
+    )
     if key in _SCANNED:
         return _SCANNED[key]
-    cp = cache_path(hand, arm, ds)
-    try:
-        doc = json.loads(cp.read_text()) if cp.is_file() else {}
-    except (OSError, ValueError):
-        doc = {}
-    if doc.get("key") == key:
-        out = (doc["counts"], doc["roots"], doc["arts"])
-        print(
-            f"{STMT_CACHE_MARK} hit {key[:16]} · {hand} × {ds} · clips {len(out[0])} · {_t.perf_counter() - t0:.1f} s",
-            flush=True,
-        )
-    else:
+
+    # Single-flight lock: prevent multi-pod cold-miss stampede on the same (hand, ds, code_sha)
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    lock_p = cp.with_name(f".{cp.name}.lock")
+    with open(lock_p, "w") as lkf:
+        fcntl.flock(lkf, fcntl.LOCK_EX)
+        hit = _try_read_hit(key)
+        if hit is not None:
+            _SCANNED[fsig] = _SCANNED[key] = hit[0]
+            return _log_hit(hit[1], hit[0], "after-lock")
         arts: dict[str, int] = {}
         counts, roots = count(hand, arm, ds, arts)
         out = (counts, roots, arts)
         try:
-            cp.parent.mkdir(parents=True, exist_ok=True)
             tmp = cp.with_name(f".{cp.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({"key": key, "counts": counts, "roots": roots, "arts": arts}, sort_keys=True))
+            tmp.write_text(
+                json.dumps(
+                    {"key": key, "fast_sig": fsig, "counts": counts, "roots": roots, "arts": arts},
+                    sort_keys=True,
+                )
+            )
             os.replace(tmp, cp)
-        except OSError as e:  # the values were just counted; the next run counts again
+        except OSError as e:
             print(f"{STMT_CACHE_MARK} ⚠ cache write failed {cp}: {e}", flush=True)
         print(
             f"{STMT_CACHE_MARK} miss {key[:16]} · {hand} × {ds} · clips {len(counts)} · "
             f"counted in {_t.perf_counter() - t0:.1f} s",
             flush=True,
         )
-    _SCANNED[key] = out
+    _SCANNED[fsig] = _SCANNED[key] = out
     return out
 
 

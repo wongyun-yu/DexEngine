@@ -67,7 +67,7 @@ SETTING_PATH = "/app/extensions/"  # carb path of the kit file's [settings.app.e
 TMARK = "[KIT_THREADS]"
 #: render-stage worker cap: 64 cores / 16 sessions = 4 cores per session (measured work < 4 cores) · carb and
 #: TBB 8 each = twice that as margin
-RENDER_THREADS = 8
+RENDER_THREADS = int(os.environ.get("V05_RENDER_THREADS", "8") or "8")  # [V054_KIT_THREADS]
 #: carb settings that carry the cap (path -> value): carb.tasking workers · omni.tbb global cap
 RENDER_THREAD_SETTINGS = (
     ("/plugins/carb.tasking.plugin/threadCount", RENDER_THREADS),

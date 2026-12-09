@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -86,6 +87,8 @@ def judge_script(
         + (["--aug-cells-chunk", chunk] if chunk else [])
         + (["--place-reselect", str(rsf)] if rsf else [])
     )
+    _m_sh = re.search(r"_(s\d+)$", work.name)
+    _ntag = f"-{_m_sh.group(1)}" if _m_sh else ""
     return "\n".join(
         [
             "set -o pipefail",
@@ -93,8 +96,8 @@ def judge_script(
             "source configs/placement/canon_env.sh || exit 2",
             ". scripts/_isaac_py.sh || exit 2",
             "PYI=$(isaac_py) || exit 2",
-            f"exec bash scripts/capped.sh -m {q(mem)} -n augcells-{mode}-{os.getpid()}-{int(time.time())} -- "
-            "nice -n 19 ionice -c3 "
+            f"exec bash scripts/capped.sh -m {q(mem)} -n augcells-{mode}-{os.getpid()}-{int(time.time())}{_ntag} -- "
+            "nice -n 10 "  # [V054_JUDGE_NICE10]
             f'timeout -k 60 {int(timeout_s)} "$PYI" dexengine/placement/judge/core.py {" ".join(map(q, head))} '
             f"$CANON_JUDGE_FLAGS {' '.join(map(q, tail))}",
         ]
@@ -115,9 +118,10 @@ def judge_env(cond: dict, gpu: str) -> dict:
     )
 
 
-def run_judge(cond: dict, mode: str, bundle: Path, clips: list[str], gpu: str, chunk: str, mem: str) -> dict:
+def _run_judge_one(cond: dict, mode: str, bundle: Path, clips: list[str], gpu: str, chunk: str, mem: str, shard_tag: str = "") -> dict:
     """One judge run: rc 0 ∧ clips of the DONE line = list ∧ end marker lines = list (same set) -> measured seconds."""
-    work = bundle / "_judge" / f"{mode}_{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}_{os.getpid()}"
+    _sfx = f"_{shard_tag}" if shard_tag else ""
+    work = bundle / "_judge" / f"{mode}_{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}_{os.getpid()}{_sfx}"
     work.mkdir(parents=True)
     cf = work / "clips.txt"
     cf.write_text("".join(f"{c}\n" for c in clips))
@@ -146,6 +150,40 @@ def run_judge(cond: dict, mode: str, bundle: Path, clips: list[str], gpu: str, c
     boot = sec - sum(per.values())
     say(f"judge {mode} DONE clips {len(clips)} · total {sec:.0f} s · per clip {per} · boot etc. {boot:.0f} s")
     return {"work": str(work), "sec": round(sec, 1), "per_clip": per, "boot_sec": round(boot, 1), "rc": r.returncode}
+
+
+def run_judge(cond: dict, mode: str, bundle: Path, clips: list[str], gpu: str, chunk: str, mem: str) -> dict:
+    """Clip-sharded parallel judge runner (V05_JUDGE_SHARDS); bitwise invariant per clip."""
+    _n_shards = max(1, int(os.environ.get("V05_JUDGE_SHARDS", "2") or "2"))
+    if _n_shards <= 1 or len(clips) < _n_shards * 3:
+        return _run_judge_one(cond, mode, bundle, clips, gpu, chunk, mem)
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dexengine.core import capacity
+
+    shards = [clips[s::_n_shards] for s in range(_n_shards)]
+    say(f"judge {mode} SHARDED x{_n_shards} · clips {len(clips)} ({[len(x) for x in shards]}) · GPU {gpu}")
+    t0_all = time.time()
+    with (
+        capacity.sized("dexengine.record.augment.cells_steps", len(shards), _n_shards) as cap,
+        ThreadPoolExecutor(max_workers=cap.workers) as ex,
+    ):
+        futs = [
+            ex.submit(
+                _run_judge_one,
+                cond, mode, bundle, sc, gpu,
+                (f"{chunk}s{si}" if chunk else ""),
+                mem, f"s{si}",
+            )
+            for si, sc in enumerate(shards)
+        ]
+        outs = [f.result() for f in futs]
+    wall_all = time.time() - t0_all
+    per_all = {}
+    for o in outs:
+        per_all.update(o["per_clip"])
+    say(f"judge {mode} SHARDED x{_n_shards} DONE clips {len(clips)} · wall {wall_all:.0f} s · shards {len(outs)}")
+    return {"work": outs[0]["work"], "shards": outs, "sec": round(wall_all, 1), "per_clip": per_all, "boot_sec": round(max(o["boot_sec"] for o in outs), 1), "rc": 0}
 
 
 # ── stage state (skipped only with the same fingerprint)

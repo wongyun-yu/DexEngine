@@ -121,6 +121,8 @@ NEEDS: dict[str, Need] = {
     "dexengine.placement.judge.guard_pool": unmeasured(4),
     "dexengine.record.augment.coll_gate": Need(2.7, 1.9, 16, measured="coll_gate_post_sim"),
     "dexengine.record.augment.place_gen": Need(2.0, 2.3, 6, measured="generation_sim"),
+    "dexengine.record.augment.coll_pool": unmeasured(6),
+    "dexengine.record.augment.cells_steps": unmeasured(4, "io"),
     "dexengine.record.augment.prefetch": unmeasured(2, "thread"),
     "dexengine.record.text.sources": unmeasured(8, "process"),
     "dexengine.record.text.api": unmeasured(8, "io"),

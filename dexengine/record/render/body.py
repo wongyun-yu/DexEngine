@@ -57,15 +57,25 @@ def _rpy(r, p, y):
     return _rot((0, 0, 1), y) @ _rot((0, 1, 0), p) @ _rot((1, 0, 0), r)
 
 
+_V054E_CHAIN_CACHE: dict = {}  # [V054E_BODY_CACHE]
+_V054E_SOLVE_CACHE: dict = {}
+_V054E_BODY_MESH_CACHE: dict = {}
+
+
 def chain(urdf: str | None = None, posture: dict | None = None) -> dict:
     """Torso chain of the arm URDF (base -> torso_* joints, in order), limits, visual mesh name per link, canonical
     posture."""
+    import copy
+
     if urdf is None or posture is None:
         from dexengine.core.arms import active_arm_spec  # noqa: PLC0415 — the arm skeleton owns URDF and posture
         from dexengine.core.paths import repo_rel_path  # noqa: PLC0415
 
         sk = active_arm_spec().skeleton
         urdf, posture = urdf or str(repo_rel_path(sk.vendor_urdf)), posture or dict(sk.posture)
+    _ck = (str(urdf), tuple(sorted((str(k), float(v)) for k, v in posture.items())))
+    if _ck in _V054E_CHAIN_CACHE:
+        return copy.deepcopy(_V054E_CHAIN_CACHE[_ck])
     root = ET.parse(urdf).getroot()
     joints = {j.find("child").get("link"): j for j in root.iter("joint")}
     seq = []
@@ -98,13 +108,15 @@ def chain(urdf: str | None = None, posture: dict | None = None) -> dict:
             if m is not None:
                 mesh[m.get("filename").rsplit("/", 1)[-1].rsplit(".", 1)[0]] = ln.get("name")
     parent = {c: j.find("parent").get("link") for c, j in joints.items()}
-    return {
+    _res = {  # [V054E_CHAIN_STORE]
         "seq": seq,
         "q0": {s["name"]: float(posture[s["name"]]) for s in seq},
         "mesh": mesh,
         "parent": parent,
         "urdf": urdf,
     }
+    _V054E_CHAIN_CACHE[_ck] = copy.deepcopy(_res)
+    return _res
 
 
 def fk(ch: dict, q: dict) -> dict:
@@ -133,6 +145,17 @@ def solve(ch: dict, dz: float, none_ok: bool = False) -> dict | None:
     """Torso solution whose chest pose (child link of the last pitch joint) = canonical + (0, 0, dz) (relative to base)
     with the smallest base x shift. No solution dies (None with none_ok). Returns q (all joints), base_dx (base x
     shift) and the check errors."""
+    import copy  # [V054E_SOLVE_CACHE_FN]
+
+    _sk = (str(ch.get("urdf", "")), tuple(sorted(ch["q0"].items())), round(float(dz), 9), bool(none_ok))
+    if _sk in _V054E_SOLVE_CACHE:
+        return copy.deepcopy(_V054E_SOLVE_CACHE[_sk])
+    _sol_out = _v054e_solve_uncached(ch, dz, none_ok)
+    _V054E_SOLVE_CACHE[_sk] = copy.deepcopy(_sol_out)
+    return _sol_out
+
+
+def _v054e_solve_uncached(ch: dict, dz: float, none_ok: bool = False) -> dict | None:
     import numpy as np
 
     j1, j2, j3 = pitch_joints(ch)
@@ -323,7 +346,10 @@ def apply_torso(raw_env, binds, body: dict) -> dict:
     asset, src = _source(vis)
     T0 = fk(ch, ch["q0"])
     d = deltas(ch, sol["q"], sol["base_dx"], body["root_z_offset_m"])
-    holder = UsdGeom.Xform.Define(stage, vis.GetParent().GetPath().AppendChild("collect_body"))
+    _hp = vis.GetParent().GetPath().AppendChild("collect_body")
+    if stage.GetPrimAtPath(_hp).IsValid():
+        stage.RemovePrim(_hp)
+    holder = UsdGeom.Xform.Define(stage, _hp)
     moved, vis_err = [], 0.0
     for c in vis.GetPrototype().GetChildren():
         ln = ch["mesh"].get(c.GetName())
@@ -377,11 +403,26 @@ def body_boxes(raw_env, binds, body: dict) -> dict:
     if body["method"] == "torso":
         d = deltas(ch, body["_sol"]["q"], body["_sol"]["base_dx"], body["root_z_offset_m"])
     V = np.array(UsdGeom.Xformable(vis).GetLocalTransformation()).T
+    import os as _os  # [V054E_BODY_MESH_CACHE_FN]
+
+    _asset_key = None
+    try:
+        _a_path, _a_prim = _source(vis)
+        if _a_path and _os.path.isfile(str(_a_path)):
+            _asset_key = (str(_a_path), str(_a_prim))
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+        _asset_key = None
     out = {}
     for c in vis.GetPrototype().GetChildren():
         loc = np.array(UsdGeom.Xformable(c).GetLocalTransformation()).T
         M = R @ (link_delta(ch, d, ch["mesh"][c.GetName()]) if d is not None else V) @ loc
-        P, F = mesh_points(c, faces=True)
+        _mk = (_asset_key, c.GetName()) if _asset_key is not None else None
+        if _mk is not None and _mk in _V054E_BODY_MESH_CACHE:
+            P, F = _V054E_BODY_MESH_CACHE[_mk]
+        else:
+            P, F = mesh_points(c, faces=True)
+            if _mk is not None:
+                _V054E_BODY_MESH_CACHE[_mk] = (P, F)
         if len(P):
             P = P @ M[:3, :3].T + M[:3, 3]
             out[c.GetName()] = (P.min(0), P.max(0), P, F)
@@ -397,18 +438,28 @@ def apply(raw_env, binds, st, aerial: bool, write_states, desk: dict | None = No
     import numpy as np
     import torch
 
+    from dexengine.core.arms import active_arm_spec
     from dexengine.record.render import desk_stretch as DS
 
+    if active_arm_spec().is_floating:
+        return apply_floating(raw_env, st, aerial, write_states, reuse)
     body = plan(raw_env, binds, st, aerial)
     sh = shifted(st, binds, body)
     if reuse is not None and (
         body["method"] != reuse["method"] or abs(body["root_z_offset_m"] - reuse["root_z_offset_m"]) > CONST_TOL_M
     ):
-        raise SystemExit(
-            f"{MARK} body plan differs from the previous trajectory {body['method']} "
-            f"{body['root_z_offset_m']:+.5f} != "
-            f"{reuse['method']} {reuse['root_z_offset_m']:+.5f}"
-        )
+        if body["method"] == "torso" and reuse["method"] == "torso":
+            print(
+                f"{MARK} multi-dz torso rebuild {reuse['root_z_offset_m']:+.5f} -> {body['root_z_offset_m']:+.5f}",
+                flush=True,
+            )
+            reuse = None
+        else:
+            raise SystemExit(
+                f"{MARK} body plan differs from the previous trajectory {body['method']} "
+                f"{body['root_z_offset_m']:+.5f} != "
+                f"{reuse['method']} {reuse['root_z_offset_m']:+.5f}"
+            )
     if DS.world_moved(body):
         body["relative_check_max_m"] = check_relative(raw_env, binds, st, sh, write_states)
     if body["method"] == "torso":
@@ -456,3 +507,66 @@ def apply(raw_env, binds, st, aerial: bool, write_states, desk: dict | None = No
         flush=True,
     )
     return sh, meta, boxes
+
+
+#: the dataset of the process (the dump's judge env) — the floating stance is a dataset rule
+DATASET_ENV = "DEXENGINE_DATASET"
+
+
+def floating_dz() -> float:
+    """dz of a floating clip = the stance the floating anchor wrote into the clip's adopted record, by its one owner
+    (placement.floating_anchor.stance_z_off of the process's dataset). No robot root exists to measure it on; a
+    process without a dataset dies (never a default height)."""
+    from dexengine.placement.floating_anchor import stance_z_off  # noqa: PLC0415
+    from dexengine.rl.tasks import env_flags  # noqa: PLC0415
+
+    ds = (env_flags.get(DATASET_ENV) or "").strip()
+    if not ds:
+        raise SystemExit(f"{MARK} floating hand: {DATASET_ENV} unset — the virtual body's stance is a dataset rule")
+    return stance_z_off(ds)
+
+
+def floating_plan(dz: float, aerial: bool) -> dict:
+    """Body plan of the floating hand for dz: the arm render's rule (desk_stretch.decide) on the body arm's torso chain
+    (render.virtual_body.stance_chain) — the invisible RB-Y1 stands like the arm body (torso solve: base on the floor,
+    chest at the rollout root + dz). Methods that move the world instead (world_shift · desk_stretch) die: the floating
+    scene is anchored to the desk by stage 2 and the virtual body stands by the torso solve only."""
+    from dexengine.record.render import desk_stretch as DS  # noqa: PLC0415
+    from dexengine.record.render import virtual_body as VB  # noqa: PLC0415
+
+    ch = VB.stance_chain()
+    body = DS.decide(dz, aerial, ch)
+    if body["method"] not in ("none", "torso"):
+        raise SystemExit(
+            f"{MARK} floating hand dz {dz:+.4f} m: plan {body['method']} — the virtual body needs none|torso"
+        )
+    return dict(body, _chain=ch, virtual=True)
+
+
+def apply_floating(raw_env, st, aerial: bool, write_states, reuse: dict | None = None):
+    """BODY.apply for the floating hand -> (trajectory unchanged, meta, no body visual boxes): the plan of the clip's
+    dz (floating_plan) for the invisible virtual body (render.rig reads it from rig.body: Rig.sync_stance); no visual
+    layer to rebuild. A previous trajectory of the session with another plan dies."""
+    import numpy as np
+    import torch
+
+    dz = floating_dz()
+    body = floating_plan(dz, aerial)
+    if reuse is not None and (
+        reuse.get("method") != body["method"] or abs(reuse["root_z_offset_m"] - body["root_z_offset_m"]) > CONST_TOL_M
+    ):
+        raise SystemExit(f"{MARK} floating body plan {body['method']} {dz:+.5f} differs from the previous trajectory")
+    write_states(torch.from_numpy(np.ascontiguousarray(st[0:1])).to(raw_env.device))
+    meta = {k: v for k, v in body.items() if not k.startswith("_")}
+    tq = meta.get("torso_rad")
+    print(
+        f"{MARK} floating {meta['method']} · root z offset {dz:+.4f} m (virtual RB-Y1, stance of {DATASET_ENV})"
+        + (
+            f" · torso { {k: round(v, 4) for k, v in tq.items()} } rad · base x {meta['base_shift_m'][0]:+.5f} m"
+            if tq
+            else ""
+        )
+        + " · no body visual",
+        flush=True,
+    )
+    return st, meta, {}

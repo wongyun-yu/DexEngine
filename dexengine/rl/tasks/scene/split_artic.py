@@ -33,7 +33,7 @@ Assets
 ``<combo>_split/{<combo>_split_R.usd, <combo>_split_L.usd}`` (not flattened, so instancing stays alive and the
 U1DEIN/OOM wall is avoided). The path rule lives in :func:`split_usd_pair` (pure derivation; :func:`split_usd_paths`
 requires existence on top of it) and the generator uses the same rule. The floating hand (``DEXENGINE_ARM=floating``)
-bakes only this pair without a merged version (experiments/ablations/floating_hand/build_floating_usd.sh); the
+bakes only this pair without a merged version (dexengine/rl/assets/build_floating_usd.sh); the
 per-side URDF places are :func:`split_urdf_pair`.
 """
 
@@ -107,7 +107,7 @@ def split_urdf_pair(combo_urdf) -> tuple[pathlib.Path, pathlib.Path]:
     """Combo URDF place -> the floating hand's per-side URDF ``(R, L)`` places; pure derivation. The URDFs live in **the
     same folder** (``<dir>/<combo>.urdf`` -> ``<dir>/<combo>_split_{R,L}.urdf``, keeping the depth of the relative mesh
     paths ``../../…``).
-    The generator experiments/ablations/floating_hand/make_floating_urdf.py writes through this function."""
+    The generator dexengine/rl/assets/make_floating_urdf.py writes through this function."""
     src = pathlib.Path(combo_urdf)
     right, left = (src.parent / f"{src.stem}_split_{t}.urdf" for _side, t in SPLIT_SIDE_TAGS)
     return right, left

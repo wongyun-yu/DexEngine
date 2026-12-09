@@ -168,10 +168,11 @@ def gate(a, m: dict, c: dict, clip: str, cp: str) -> tuple[str | None, bool]:
 
 
 def canon_stop(m: dict, cp: str, nm: str, fov: frozenset[str]) -> tuple[str | None, bool]:
-    """Generation record m · canonical cell problem cp (augment.stage.canon_problem) -> (reason to stop without
-    rollout | None, rule applied). Off-screen (nm ∈ fov) ∧ cp ∧ passing variants >= 1 does not stop. Otherwise the
-    old rule (canonical cell dropped or 0 passing -> stop)."""
-    if cp and nm in fov and any(v["status"] == "ok" for v in m["variants"] if v["k"] != 0):
+    """Generation record m · canonical cell problem cp -> (reason to stop without rollout | None, no_ref applied)."""
+    import os as _os
+
+    _allow_noref = _os.environ.get("V05_POSEAUG_ALLOW_NOREF", "0") == "1"
+    if cp and (nm in fov or _allow_noref) and any(v["status"] == "ok" for v in m["variants"] if v["k"] != 0):
         return None, True
     if cp or not any(v["status"] == "ok" for v in m["variants"]):
         return cp or "", False

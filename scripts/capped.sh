@@ -26,7 +26,7 @@ NAME=${NAME:-cap-$(date +%s)-$$}
 # unscoped only when the caller **states** that an outer cgroup holds the memory cap (CAPPED_OUTER_CGROUP=<owner of that
 # cap>, e.g. slurm). Without that statement it dies (no silent fallback). The slice and the failed-scope cleanup below
 # need that manager too, so this branch ends before them.
-if ! command -v systemd-run > /dev/null 2>&1; then
+if ! command -v systemd-run > /dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
   [ -n "${CAPPED_OUTER_CGROUP:-}" ] || { echo "[capped] ✗ no systemd-run: under an outer cgroup cap state CAPPED_OUTER_CGROUP=<owner>" >&2; exit 2; }
   echo "[CAPPED_OUTER] no systemd-run · memory cap = outer cgroup ($CAPPED_OUTER_CGROUP) · runs without scope $NAME (asked $MEM)" >&2
   exec "$@"

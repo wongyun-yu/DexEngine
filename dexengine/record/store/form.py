@@ -44,6 +44,7 @@ import json
 import numpy as np
 
 from dexengine.core.errors import input_missing
+from dexengine.record.store import embodiment as SE
 from dexengine.record.store.lerobot import ABSENT
 
 MARK = "[COLLECT_FORM]"
@@ -400,6 +401,23 @@ def _dyn_pairs(meta: dict, clip: str) -> dict:
     return {DPM.LINE_KEY: DPM.line_statement(meta, clip)}
 
 
+def _targets(cols, names, robots, order, L, out) -> list[str]:
+    """Joint target form column (out[TARGET + ROBOT], reordered; NaN when not recorded) -> its absent marks."""
+    tg, tn = _robot(cols, names, TARGET, robots)
+    out[TARGET + ROBOT] = (
+        _reorder(tg, tn, order, "joint target")
+        if tg is not None
+        else np.full((L, len(order)), np.nan, dtype=np.float32)
+    )
+    return [TARGET + ROBOT] * (tg is None)
+
+
+def _line_extras(meta: dict, clip: str, order: list[str]) -> dict:
+    """Episode line tail: dynamic pairs, then the robot embodiment (store.embodiment: the floating state rule + field;
+    {} for an arm)."""
+    return {**_dyn_pairs(meta, clip), **SE.episode_fields(order, meta["env"].get("arm"), clip)}
+
+
 def form_episode(ep: dict, entities: list[dict], meta: dict, clip: str, K: int, J: int = 0) -> dict:
     """store.store episode columns (after render_fix) -> form columns. J = articulated-object width (statement;
     0 = no such features, then recorded articulated objects are an error).
@@ -420,15 +438,10 @@ def form_episode(ep: dict, entities: list[dict], meta: dict, clip: str, K: int, 
         "frame_index": cols["frame_index"],
         JOINT + ROBOT: _reorder(st, jn, order, "joint state"),
     }
-    nm, absent = {JOINT + ROBOT: order}, []
-    tg, tn = _robot(cols, names, TARGET, robots)
-    out[TARGET + ROBOT] = (
-        _reorder(tg, tn, order, "joint target")
-        if tg is not None
-        else np.full((L, len(order)), np.nan, dtype=np.float32)
-    )
-    nm[TARGET + ROBOT] = order
-    absent += [TARGET + ROBOT] * (tg is None)
+    absent = _targets(cols, names, robots, order, L, out)
+    wc, wn = SE.wrist_features(cols, meta["env"].get("arm"), clip)  # floating wrist (store.embodiment)
+    out.update(wc)
+    nm = {JOINT + ROBOT: order, TARGET + ROBOT: order, **wn}
     present = {k[len(OBJ) :] for k in cols if k.startswith(OBJ)}
     supports = {
         o: [float(x) for x in np.asarray(cols[OBJ + o])[0]] for o in sorted(present) if o.startswith(SUPPORT_PREFIX)
@@ -477,6 +490,6 @@ def form_episode(ep: dict, entities: list[dict], meta: dict, clip: str, K: int, 
         supports=supports,
         **{SUPPORT_OBJECTS_KEY: sobj},
         **({JOINT_NAMES_KEY: jnames} if J else {}),
-        **_dyn_pairs(meta, clip),
+        **_line_extras(meta, clip, order),
     )
     return {"cols": out, "names": nm, "absent": absent, "line": line, "joints": order, "width": out[ACTION].shape[1]}

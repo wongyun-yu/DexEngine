@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -143,8 +144,10 @@ def pick_one(region_npz: Path, dataset: str, n: int | None = None, fov: dict | N
     cells = [(int(c[0]), int(c[1]), int(c[2]), float(z)) for c, z in zip(R["cells"], R["dz"], strict=True)]
     i0 = canon_i(R)
     seed = AP.clip_seed(dataset, clip)
+    _env_max = int(os.environ.get("V05_POSEAUG_CELLS_MAX", "0") or 0)
     if fov is None:
-        got = AP.pick_cells(cells, cells[i0], seed, n)
+        _n_eff = n if n is not None else (max(int(AP.SAMPLE["cells"]), _env_max) if _env_max > 0 else None)
+        got = AP.pick_cells(cells, cells[i0], seed, _n_eff)
         return {
             "clip": clip,
             "judge_fp": R["judge_fp"],
@@ -156,7 +159,8 @@ def pick_one(region_npz: Path, dataset: str, n: int | None = None, fov: dict | N
     from dexengine.record.render import framing as CF
 
     sc = fov_scores(R, cells, fov)
-    got = AP.pick_cells(cells, cells[i0], seed, AP.SAMPLE_FOV_CELLS if n is None else n, key=AP.fov_key(seed, sc))
+    _n_fov = (max(int(AP.SAMPLE_FOV_CELLS), _env_max) if _env_max > 0 else AP.SAMPLE_FOV_CELLS) if n is None else n
+    got = AP.pick_cells(cells, cells[i0], seed, _n_fov, key=AP.fov_key(seed, sc))
     vis = sum(sc[c][0] >= CF.VIS_RULE["in_min"] for c in got[1:])
     return {
         "clip": clip,

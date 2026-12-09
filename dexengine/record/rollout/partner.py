@@ -15,7 +15,8 @@ Partner class rule (read from the stage; no name table):
   classes, on top of the collision truth table's prim classification
   (dexengine.rl.tasks.scene.collision_check._classify_env: robot links RH/RA/LH/LA/OTHER, DESK, DISC, SUP):
     (1) robot bodies -> relative to the sensor side own_side (own hand, own arm) · other_side (other hand, arm) ·
-        torso (the rest of the robot)
+        torso (the rest of the robot) — on the floating hand (DEXENGINE_ARM=floating: no arm, no torso) the rest of
+        the robot is robot_other (link_class floating=True; the class names the body the record really has)
     (2) robot bodies -> hand_right · hand_left (same hand link rule as force_object: hand_object_contact.links) ·
         robot_other
     common: DESK -> desk · DISC -> support_disc · SUP -> support_object · outside the envs -> world ·
@@ -43,15 +44,20 @@ _ENV = re.compile(r"/env_(\d+)/")
 
 
 # ── pure arithmetic (CPU testable) ───────────────────────────────────────────────────────
-def link_class(desc: dict, side: str) -> str:
-    """(1) filter description -> partner class relative to the hand link (sensor side)."""
+#: class of the robot bodies outside both sides: the torso on an arm body; the floating hand has no torso
+REST_CLASS = {False: "torso", True: "robot_other"}
+
+
+def link_class(desc: dict, side: str, floating: bool = False) -> str:
+    """(1) filter description -> partner class relative to the hand link (sensor side). floating = the body is the
+    floating hand (no torso: the rest of the robot is REST_CLASS[True])."""
     if desc["kind"] == "robot":
         g = desc["group"]
         if g in SIDE_GROUPS[side]:
             return "own_side"
         if g in SIDE_GROUPS["left" if side == "right" else "right"]:
             return "other_side"
-        return "torso"
+        return REST_CLASS[bool(floating)]
     return desc["label"]
 
 
@@ -248,8 +254,10 @@ class PartnerReader:
     def __init__(self, env, sensors: list, objects: list, hoc):
         """sensors = [(sensor key, ContactSensor)] (the same as force_total) · objects = [(object key, asset)] (the same
         as force_object)."""
+        from dexengine.core.arms import active_arm_spec
         from dexengine.rl.tasks.mdp import hand_object_contact as HOC
 
+        self.floating = active_arm_spec().is_floating  # no torso on the floating hand (link_class)
         self.env, self.n, self.dt = env, int(env.num_envs), float(env.physics_dt)
         self.filt = stage_filters(env.scene)
         hand_links = {s: {nm for nm, _g in lst} for s, lst in hoc.links.items()}
@@ -272,7 +280,7 @@ class PartnerReader:
                 raise RuntimeError(
                     f"[COLLECT_REC] partner: side of sensor {key} bodies cannot be decided {sorted(groups)}"
                 )
-            cls, oh = onehot([link_class(d, side) for d in self.filt])
+            cls, oh = onehot([link_class(d, side, self.floating) for d in self.filt])
             self.links.append(
                 {
                     "key": key,

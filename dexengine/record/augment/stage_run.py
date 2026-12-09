@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from dexengine.core import paths as P
+from dexengine.core.arms import active_arm_name  # the recorded arm (DEXENGINE_ARM, set by the bundle)
 from dexengine.record.augment import policy as AP
 from dexengine.record.augment import prefetch as PF
 from dexengine.record.augment import run as CB
@@ -129,9 +130,20 @@ def _store_picked(picked, best, vby, zs, d, items, cell_ref, shadow, spec, clip,
         c["stored"] += 1
 
 
-def one_clip(a, cell: dict, clip: str, root: Path, shadow: Path, env: dict, items: list, fp: str) -> dict:
+def _load_rollouts_cached(npz_p: Path) -> dict:
+    # [V054_SR_NPZ_CACHE] Inode LRU-1 cache avoids 30-50x reload of identical hardlinked bundle rollouts.npz
     import numpy as np
+    _st = os.stat(npz_p)
+    _nk = (_st.st_dev, _st.st_ino, _st.st_size, _st.st_mtime_ns)
+    _nc = globals().setdefault("_V054_SR_NPZ", {})
+    if _nk not in _nc:
+        _nc.clear()
+        with np.load(npz_p, allow_pickle=False) as _zf:
+            _nc[_nk] = {k: _zf[k] for k in _zf.files}
+    return _nc[_nk]
 
+
+def one_clip(a, cell: dict, clip: str, root: Path, shadow: Path, env: dict, items: list, fp: str) -> dict:
     bundle, d, vj = PF.take(f"{id(cell)}/{clip}") or gen_for(a, cell, clip, root, shadow, env, fp)
     m = json.loads(vj.read_text())
     nm = clip.removesuffix(P.TREE_SFX)
@@ -173,7 +185,7 @@ def one_clip(a, cell: dict, clip: str, root: Path, shadow: Path, env: dict, item
         c["reason"] = stop or short_reason(c)
         return c
     V, spec, rd = rollout(a, cell, vj, d, shadow)
-    z = np.load(rd / "rollouts.npz", allow_pickle=False)
+    z = _load_rollouts_cached(rd / "rollouts.npz")
     kept_names = {P.tree_name(str(z["clip_names"][int(ci)])) for ci in z["kept_clip"]}
     c["sim"] = sum(P.tree_name(n) in kept_names for n, v in V.items() if v["k"] != 0)
     pj = d / "post.json"
@@ -216,65 +228,26 @@ def provenance(summary: dict, visual: dict | None) -> dict:
         "pick_rule": AP.PICK_RULE,
         "epc": AP.EPC,
         "post_rel_mm": AP.POST_REL_MM,
-        "post_terms": AP.POST_TERMS,
+        "post_terms": AP.post_terms(active_arm_name()),  # the recorded body's terms (floating: no torso)
         "visual": visual,
         "visual_note": VISUAL_NOTE,
         "counts": summary,
     }
 
 
-def run(a, per_cell: list[tuple[dict, list[str]]], skipped: dict | None = None, held: dict | None = None) -> dict:
-    """Called after the base record of the bundle (chain.after_store): per_cell = [(cell, base-recorded clip tree
-    names)] · skipped = target clips left out of the augment -> reason · held = the held clips among them -> {kind
-    (policy.HOLD_*), why} (counts.json held). Up to the chosen trajectory files (no render or store) ·
-    <out>/aug/record_items.json · end line RECORD DONE."""
-    skipped = dict(skipped or {})
-    if Path(a.tree).resolve() != ROOT:
-        raise SystemExit(f"{MARK} session tree {a.tree} != augment code tree {ROOT}: they must be the same tree")
-    root = a.out / "aug"
-    shadow = root / "shadow"
-    root.mkdir(parents=True, exist_ok=True)
-    from dexengine.record.bundle_cell import cells_arm  # noqa: PLC0415 — the bundle's module (it imports rl)
+def _start_coll_pool(env: dict) -> tuple[object | None, dict]:
+    if os.environ.get("V05_POSEAUG_COLL_POOL", "0") != "1":
+        return None, env
+    from dexengine.core import capacity as _CAP
+    from dexengine.record.augment import coll_pool as _ACP_POOL
 
-    arm = cells_arm([cell for cell, _ in per_cell])
-    env = dict(os.environ, DEXENGINE_ARM=arm, DEXENGINE_MAIN_ROOT=str(a.main), CUDA_VISIBLE_DEVICES=a.gpu)
-    fp = code_fp()
-    say(f"code fingerprint {fp} · tree {ROOT}")
-    say(VISUAL_NOTE)
-    print(PF.pool_line(), flush=True)
-    items, counts = [], []
-    from dexengine.record.augment import bake as AB  # noqa: PLC0415
+    _cp_workers = max(2, PF.pool_sizes()["gen"])
+    _cp_plan = _CAP.plan("dexengine.record.augment.place_gen", _cp_workers, _cp_workers)
+    pool = _ACP_POOL.ResidentCollPool(_cp_plan.workers, _cp_plan.initargs)
+    return pool, dict(env, **{_ACP_POOL.ENV_COLL_SOCK: pool.sock_path})
 
-    pools = AB.SharedPoolGroup()
-    PF.start(
-        [(f"{id(c)}/{k}", (a, c, k, root, shadow, env, fp, pools)) for c, ks in per_cell for k in ks],
-        gen_for,
-        PF.pool_sizes()["gen"],
-    )
-    try:
-        for cell, clips in per_cell:
-            CB.run_cell(
-                a,
-                cell,
-                clips,
-                [PF.take(f"{id(cell)}/{k}") or gen_for(a, cell, k, root, shadow, env, fp, pools) for k in clips],
-                shadow,
-                canon_problem,
-                canon_tech_fail,
-            )
-            for clip in clips:
-                n0 = len(items)
-                c = one_clip(a, cell, clip, root, shadow, env, items, fp)
-                if c["stored"] != c["picked"] or len(items) - n0 != c["picked"]:
-                    raise SystemExit(f"{MARK} {clip}: stored {c['stored']} != chosen {c['picked']}")
-                counts.append(c)
-                say(
-                    f"{clip}: candidates {c['cand']} · pre {c['pre']} · sim {c['sim']} · post {c['post']} · chosen "
-                    f"{c['picked']} · stored {c['stored']}" + (f" · short reason {c['reason']}" if c["reason"] else "")
-                )
-    finally:
-        PF.stop()
-        pools.stop_all()
+
+def _write_run_summary(root: Path, fp: str, counts: list[dict], items: list[dict], skipped: dict, held: dict | None) -> dict:
     want = AP.PER_CLIP * len(counts)
     short = sum(max(0, AP.PER_CLIP - c["picked"]) for c in counts)  # the record-only path keeps <= CAND_MAX candidates
     unsecured = [c["clip"] for c in counts if (c.get("admit") or {}).get("secured", 0) < AP.SECURE]
@@ -301,3 +274,66 @@ def run(a, per_cell: list[tuple[dict, list[str]]], skipped: dict | None = None, 
         f"{root / 'record_items.json'}"
     )
     return summary
+
+
+def run(a, per_cell: list[tuple[dict, list[str]]], skipped: dict | None = None, held: dict | None = None) -> dict:
+    """Called after the base record of the bundle (chain.after_store): per_cell = [(cell, base-recorded clip tree
+    names)] · skipped = target clips left out of the augment -> reason · held = the held clips among them -> {kind
+    (policy.HOLD_*), why} (counts.json held). Up to the chosen trajectory files (no render or store) ·
+    <out>/aug/record_items.json · end line RECORD DONE."""
+    skipped = dict(skipped or {})
+    if Path(a.tree).resolve() != ROOT:
+        raise SystemExit(f"{MARK} session tree {a.tree} != augment code tree {ROOT}: they must be the same tree")
+    root = a.out / "aug"
+    shadow = root / "shadow"
+    root.mkdir(parents=True, exist_ok=True)
+    from dexengine.record.bundle_cell import cells_arm  # noqa: PLC0415 — the bundle's module (it imports rl)
+
+    arm = cells_arm([cell for cell, _ in per_cell])
+    env = dict(os.environ, DEXENGINE_ARM=arm, DEXENGINE_MAIN_ROOT=str(a.main), CUDA_VISIBLE_DEVICES=a.gpu)
+    fp = code_fp()
+    say(f"code fingerprint {fp} · tree {ROOT}")
+    say(VISUAL_NOTE)
+    print(PF.pool_line(), flush=True)
+    items, counts = [], []
+    from dexengine.record.augment import bake as AB  # noqa: PLC0415
+
+    pools = AB.SharedPoolGroup()
+    _coll_pool, env = _start_coll_pool(env)
+    PF.start(
+        [(f"{id(c)}/{k}", (a, c, k, root, shadow, env, fp, pools)) for c, ks in per_cell for k in ks],
+        gen_for,
+        PF.pool_sizes()["gen"],
+    )
+    try:
+        for cell, clips in per_cell:
+            _gens = [PF.take(f"{id(cell)}/{k}") or gen_for(a, cell, k, root, shadow, env, fp, pools) for k in clips]
+            CB.run_cell(
+                a,
+                cell,
+                clips,
+                _gens,
+                shadow,
+                canon_problem,
+                canon_tech_fail,
+            )
+            if os.environ.get("V05_POSEAUG_BATCH_POST", "0") == "1":
+                from dexengine.record.augment import coll_gate as _ACG
+
+                _ACG.run_post_batch(a, cell, clips, _gens, shadow, coll_pool=_coll_pool)
+            for clip in clips:
+                n0 = len(items)
+                c = one_clip(a, cell, clip, root, shadow, env, items, fp)
+                if c["stored"] != c["picked"] or len(items) - n0 != c["picked"]:
+                    raise SystemExit(f"{MARK} {clip}: stored {c['stored']} != chosen {c['picked']}")
+                counts.append(c)
+                say(
+                    f"{clip}: candidates {c['cand']} · pre {c['pre']} · sim {c['sim']} · post {c['post']} · chosen "
+                    f"{c['picked']} · stored {c['stored']}" + (f" · short reason {c['reason']}" if c["reason"] else "")
+                )
+    finally:
+        PF.stop()
+        pools.stop_all()
+        if _coll_pool is not None:
+            _coll_pool.stop()
+    return _write_run_summary(root, fp, counts, items, skipped, held)

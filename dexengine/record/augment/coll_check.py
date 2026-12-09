@@ -6,6 +6,7 @@ Owns the gate marker MARK. Part of the augment cache fingerprint (AUG_CODE_FILES
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -18,13 +19,34 @@ from dexengine.core.errors import InputMissingError
 MARK = "[AUG_COLL]"
 #: hand-hand is outside the gate: the minimum hand-hand distance of the executed poses is only recorded. The post gate
 #: rule is policy.post_ok.
-HH_RECORD = True
+HH_RECORD = os.environ.get("V05_POSEAUG_SKIP_HH", "0") != "1"
 #: hand-hand distance frame stride (same for pre and post): measured every this many frames (for the record).
 HH_STRIDE = 2
 HH_DISTMAX = 0.03
 
 
 _HH: dict = {}
+_NPZ_CACHE: dict = {}
+
+
+def _load_rollouts_cached(run_dir: str):
+    # [V054_NPZ_INODE_LRU1] Key by (st_dev, st_ino) with LRU-1 and native dtype (fixes 15-30 GB leak).
+    p = Path(run_dir) / "rollouts.npz"
+    st = os.stat(p)
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key not in _NPZ_CACHE:
+        _NPZ_CACHE.clear()
+        with np.load(p, allow_pickle=False) as z:
+            _NPZ_CACHE[key] = {
+                "entities": json.loads(str(z["entities"])),
+                "clip_names": [str(x) for x in z["clip_names"]],
+                "kept_clip": np.asarray(z["kept_clip"], np.int64),
+                "kept_offset": np.asarray(z["kept_offset"], np.int64),
+                "kept_length": np.asarray(z["kept_length"], np.int64),
+                "kept_rank": np.asarray(z["kept_rank"], np.int64),
+                "states": np.asarray(z["states"]),
+            }
+    return _NPZ_CACHE[key]
 
 
 def _hh_model(tree: Path, ds: str, main: Path):
@@ -89,18 +111,34 @@ def pre_one(arg) -> dict:
     c, shadow, name, kind = arg
     from dexengine.placement.collision import hand_surface as HSF
     from dexengine.placement.collision import idle_arm as IA
+    from dexengine.record.augment import floating as AF
 
     main = Path(c["main"])
     root = main if kind == "canon" else Path(shadow)
     tree = root / c["trees_rel"] / name
+    if AF.on(c["arm"]):  # floating: hand / object / desk / support · crossing (no arm q)
+        t0 = time.time()
+        ok, why = AF.collision_check(c["arm"], c["hand"], tree, c["zoff"])
+        return {
+            "name": name,
+            "kind": kind,
+            "ok": ok,
+            "why": why,
+            "sec": round(time.time() - t0, 1),
+            "hh_min_mm": None,
+            "hh_sec": 0.0,
+        }
     names, q, base = {}, {}, None
     for s in ("right", "left"):
         names[s], q[s], b = _ik(root / c["ik_rel"][s] / f"{name}.npz")
         base = b if base is None else base
     ok, why, sec = _check(c, tree, q)
-    fing = HSF.guard_finger_q(tree, c["hand"], idle=IA.idle_sides_of_tree(tree))
     t0 = time.time()
-    hh = hand_hand_min_mm(tree, c["ds"], main, names, q, fing, base)
+    if HH_RECORD and os.environ.get("V05_POSEAUG_SKIP_HH", "0") != "1":
+        fing = HSF.guard_finger_q(tree, c["hand"], idle=IA.idle_sides_of_tree(tree))
+        hh = hand_hand_min_mm(tree, c["ds"], main, names, q, fing, base)
+    else:
+        hh = None
     return {
         "name": name,
         "kind": kind,
@@ -127,13 +165,20 @@ def _exec_cols(ents: list) -> dict:
 def post_one(arg) -> dict:
     c, shadow, run, j = arg
     from dexengine.placement.collision import hand_surface as HSF
+    from dexengine.record.augment import floating as AF
 
-    z = np.load(Path(run) / "rollouts.npz", allow_pickle=False)
-    col = _exec_cols(json.loads(str(z["entities"])))
+    if AF.on(c["arm"]):
+        raise SystemExit(
+            f"{MARK} post gate of the floating hand is not wired: the executed wrist poses (rollout.channels "
+            "wrist_pose) + fingers need the floating term values (dexengine.placement) — no silent pass"
+        )
+
+    z = _load_rollouts_cached(str(run))
+    col = _exec_cols(z["entities"])
     ci = int(z["kept_clip"][j])
     name = str(z["clip_names"][ci])
     off, L = int(z["kept_offset"][j]), int(z["kept_length"][j])
-    S = np.asarray(z["states"][off : off + L], np.float64)
+    S = np.asarray(z["states"][off : off + L], np.float64)  # [V054_SLICE_F64]
     tree = Path(shadow) / c["trees_rel"] / name
     names, q, fing, base = {}, {}, {}, None
     for s in ("right", "left"):
@@ -151,5 +196,6 @@ def post_one(arg) -> dict:
 
         vals = FG.values(c["arm"], c["hand"], tree, q, c["zoff"], fingers=fing)
     sec = round(time.time() - t0, 1)
-    hh = hand_hand_min_mm(tree, c["ds"], Path(c["main"]), names, q, fing, base) if HH_RECORD else None
+    _do_hh = HH_RECORD and os.environ.get("V05_POSEAUG_SKIP_HH", "0") != "1"
+    hh = hand_hand_min_mm(tree, c["ds"], Path(c["main"]), names, q, fing, base) if _do_hh else None
     return {"name": name, "j": j, "rank": int(z["kept_rank"][j]), "L": L, "values": vals, "hh_min_mm": hh, "sec": sec}

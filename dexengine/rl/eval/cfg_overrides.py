@@ -387,10 +387,12 @@ def _eval_obs_v2_and_power(cfg, args_cli):
         apply_obs_v2(cfg, args_cli, "eval_cfg_overrides")
 
     # Strip the RewardPower term (it saturates and carries no signal on the full robot), as in training.
-    if (
-        bool(getattr(args_cli, "strip_power_reward", 0))
-        and hasattr(cfg, "rewards")
-        and getattr(cfg.rewards, "power", None) is not None
-    ):
-        cfg.rewards.power = None
-        print("[eval_cfg_overrides] STRIP power reward (audit: saturated-dead on full robot)")
+    from dexengine.rl.tasks.mdp.actions import arm_plant as _AP
+    if (bool(getattr(args_cli, "strip_power_reward", 0)) or _AP.enabled()) and hasattr(cfg, "rewards"):
+        _stripped = []
+        for _pw_name in ("power", "power_left"):
+            if getattr(cfg.rewards, _pw_name, None) is not None:
+                setattr(cfg.rewards, _pw_name, None)
+                _stripped.append(_pw_name)
+        if _stripped:
+            print(f"[eval_cfg_overrides] STRIP power reward ({', '.join(_stripped)}; real_impedance/audit)")

@@ -75,6 +75,8 @@ ENV_VARS: dict[str, str] = {
     "fields: dexengine.rl.tasks.switches.RLSwitches)",
     "DEXENGINE_MEM_GIB": "memory budget [GiB] process pools plan for when the machine's limit cannot be read "
     "(a container hiding its cgroup, a Slurm job whose request is not in memory.max); owner dexengine.core.capacity",
+    "DEXENGINE_FH_ANCHOR": "floating hand, joint wrist drive: anchor-pose rule ('' = start reference wrist | 'minmid'; "
+    "owner dexengine.rl.tasks.floating_hand.anchor)",
     "DEXENGINE_POOL_LOCK": "reach maps used as locked inputs although their wrist inputs are stale or unrecorded: "
     "comma list of <map dir>@<12 hex of sha256(meta.npz)> (owner dexengine.placement.reach_map.store; unset = none)",
 }

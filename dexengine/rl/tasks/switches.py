@@ -60,7 +60,7 @@ def _sw(default, env: str, doc: str, unset=_UNSET, before=_UNSET):
 class RLSwitches:
     """Every switch of the RL task package; the defaults are the values used when a launch does not set them."""
 
-    # plugins (the arm and hand ids belong to dexengine.core.config.ENV_VARS; arm 'floating' needs the plugin)
+    # plugins (the arm and hand ids belong to dexengine.core.config.ENV_VARS; arm 'floating' is built in, no plugin)
     plugins: str = _sw("", "DEXENGINE_PLUGINS", "comma-separated experiment modules imported before any cfg (hooks)")
     fh_nan_reset: bool = _sw(
         False, "DEXENGINE_FH_NAN_RESET", "floating hand: reset envs whose reward turns NaN", unset=""

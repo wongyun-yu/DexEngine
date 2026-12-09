@@ -12,12 +12,13 @@ from dexengine.record.render import writer as CW
 def capture_frames(steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, hv, hv_sides, first_cap):
     """Frame loop of one episode: per step write the state, capture (first FIRST_WARMUP renders, later FRAME_RENDERS),
     feed the background writer and the visibility / head-view tallies. Returns (first_cap, aborted)."""
-    from dexengine.record.render.episode import FIRST_WARMUP, FRAME_RENDERS  # this module's caller (loaded)
+    from dexengine.record.render.episode import FRAME_RENDERS, first_warmup_renders  # this module's caller (loaded)
 
+    first_w = first_warmup_renders()
     for i, st in enumerate(steps):
         c = clk()
         write(st)
-        cap = rig.capture(FIRST_WARMUP if i == 0 else FRAME_RENDERS)
+        cap = rig.capture(first_w if i == 0 else FRAME_RENDERS)
         heads.append(rig.head_readback())
         if i == 0:
             first_cap = clk() - c
@@ -50,10 +51,10 @@ def episode_meta(T, look_settle, steps, cal, rig, heads, vis_meta, S, extra):
     extra fields)."""
     from dexengine.record.render import framing as CF
     from dexengine.record.render.episode import (  # this module's caller (loaded)
-        FIRST_WARMUP,
         FPS,
         FRAME_RENDERS,
         ego_view_meta,
+        first_warmup_renders,
     )
     from dexengine.record.store import meta as HU  # numpy: after AppLauncher only ([PRE_APP])
 
@@ -70,7 +71,7 @@ def episode_meta(T, look_settle, steps, cal, rig, heads, vis_meta, S, extra):
         counts=None,
         depth_frames=None,
         depth_file=None,  # filled after the write join
-        first_warmup=FIRST_WARMUP,
+        first_warmup=first_warmup_renders(),
         frame_renders=FRAME_RENDERS,
         camera=cal,
         head=rig.head_meta(heads),

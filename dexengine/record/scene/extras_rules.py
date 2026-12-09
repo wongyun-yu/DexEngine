@@ -90,6 +90,44 @@ def occ_rows(rows: list[dict], pts: dict, cams: dict, tg, fps: float, n_hand: in
     return out
 
 
+def _collect_cam_positions(write, usteps: list[int], cam_fn) -> dict:
+    """Measure camera positions at each unique step; when cam_fn provides _v05_fast_at (cached _LAST_POSES), verify
+    exact match (<1e-5 m) on first & last step and reuse cached kinematics for all intermediate steps."""
+    import os
+
+    import numpy as np
+
+    fast_at = getattr(cam_fn, "_v05_fast_at", None)
+    if fast_at is not None and os.environ.get("V05_FAST_OCC", "1") == "1" and len(usteps) >= 2:
+        probes = (usteps[0], usteps[-1])
+        ok = True
+        for t in probes:
+            write(t)
+            live = {k: np.asarray(v, float).reshape(3) for k, v in cam_fn().items()}
+            pred = fast_at(t)
+            if pred is None or sorted(pred) != sorted(live):
+                ok = False
+                break
+            if any(float(np.max(np.abs(np.asarray(pred[k], float).reshape(3) - live[k]))) > 1e-5 for k in live):
+                ok = False
+                break
+        if ok:
+            at = {}
+            for t in usteps:
+                pred = fast_at(t)
+                if pred is None:
+                    ok = False
+                    break
+                at[t] = {k: np.asarray(v, float).reshape(3) for k, v in pred.items()}
+            if ok:
+                return at
+    at = {}
+    for t in usteps:
+        write(t)
+        at[t] = {k: np.asarray(v, float).reshape(3) for k, v in cam_fn().items()}
+    return at
+
+
 def gate(
     write, steps, cands: list[dict], pts: dict, origin: np.ndarray, shift_z: float, cam_fn, per: dict, fps: float
 ) -> None:
@@ -100,10 +138,7 @@ def gate(
 
     if not cands:
         return
-    at: dict = {}
-    for t in sorted(set(steps)):
-        write(t)
-        at[t] = {k: np.asarray(v, float).reshape(3) for k, v in cam_fn().items()}
+    at = _collect_cam_positions(write, sorted(set(steps)), cam_fn)
     names = sorted(at[steps[0]])
     if any(sorted(v) != names for v in at.values()):
         raise OccludeError(f"{MARK} occlusion gate: camera names differ between steps")
@@ -185,14 +220,22 @@ class RobotPtsError(RuntimeError):
     """Robot surface samples cannot be made."""
 
 
+_V054G_MESH_SAMPLE_CACHE: dict = {}  # [V054G_ROBOT_PTS_CACHE]
+_V054G_ROBOT_PTS_CACHE: dict = {}
+
+
 def _body_samples(body, xc, inv, sample_m):
     """Surface samples (body frame) of the visible render meshes under one rigid body (child bodies pruned)."""
+    import hashlib
+    import os
+
     import numpy as np
 
     from pxr import Usd, UsdGeom, UsdPhysics
 
     from dexengine.placement.scene import ref_hand_geom as RH
 
+    use_cache = os.environ.get("V05_CACHE_ROBOT_PTS", "1") == "1"
     pts = []
     it = iter(Usd.PrimRange(body, Usd.TraverseInstanceProxies()))
     for p in it:
@@ -211,13 +254,30 @@ def _body_samples(body, xc, inv, sample_m):
         if not len(V) or not len(cnt):
             continue
         M = np.array(xc.GetLocalToWorldTransform(p) * inv, dtype=float)  # row-vector form
+        mkey = None
+        if use_cache:
+            h = hashlib.blake2b(digest_size=12)
+            h.update(np.ascontiguousarray(V).tobytes())
+            h.update(np.ascontiguousarray(cnt).tobytes())
+            h.update(np.ascontiguousarray(idx).tobytes())
+            h.update(np.ascontiguousarray(M).tobytes())
+            mkey = (h.digest(), float(sample_m))
+            hit = _V054G_MESH_SAMPLE_CACHE.get(mkey)
+            if hit is not None:
+                pts.append(hit)
+                continue
         Vb = np.c_[V, np.ones(len(V))] @ M
         Vb = Vb[:, :3]
         F, s = [], 0
         for c in cnt:
             F += [(idx[s], idx[s + j], idx[s + j + 1]) for j in range(1, c - 1)]
             s += c
-        pts.append(RH.mesh_samples(Vb, np.asarray(F, dtype=int), sample_m))
+        arr = RH.mesh_samples(Vb, np.asarray(F, dtype=int), sample_m)
+        if mkey is not None:
+            if len(_V054G_MESH_SAMPLE_CACHE) > 512:
+                _V054G_MESH_SAMPLE_CACHE.clear()
+            _V054G_MESH_SAMPLE_CACHE[mkey] = arr
+        pts.append(arr)
     return pts
 
 
@@ -233,9 +293,22 @@ def robot_local_points(raw_env, binds, sample_m: float, prim_path, select=None, 
     import omni.usd
     from pxr import Usd, UsdGeom, UsdPhysics
 
+    use_rcache = False  # exact per-mesh M.tobytes() cache only
+    if use_rcache:
+        rb = [b for b in binds if b.kind == "artic" and not b.name.startswith("object")]
+        rkey = (
+            tuple((b.name, prim_path(raw_env, b.name), tuple(b.asset.body_names)) for b in rb),
+            float(sample_m),
+        )
+        rhit = _V054G_ROBOT_PTS_CACHE.get(rkey)
+        if rhit is not None:
+            by_nm = {b.name: b.asset for b in rb}
+            return [(by_nm[nm], bi, arr) for nm, bi, arr in rhit]
+
     stage = omni.usd.get_context().get_stage()
     xc = UsdGeom.XformCache()
     out = []
+    cache_rows = []
     for b in binds:
         if not (select(b) if select is not None else (b.kind == "artic" and not b.name.startswith("object"))):
             continue
@@ -255,9 +328,16 @@ def robot_local_points(raw_env, binds, sample_m: float, prim_path, select=None, 
             inv = xc.GetLocalToWorldTransform(body).GetInverse()
             pts = _body_samples(body, xc, inv, sample_m)
             if pts:
-                out.append((a, bi, np.concatenate(pts)))
+                arr = np.concatenate(pts)
+                out.append((a, bi, arr))
+                if use_rcache:
+                    cache_rows.append((b.name, bi, arr))
     if not out and require:
         raise RobotPtsError("0 robot render mesh samples: the rollout overlap cannot be measured")
+    if use_rcache and cache_rows:
+        if len(_V054G_ROBOT_PTS_CACHE) > 8:
+            _V054G_ROBOT_PTS_CACHE.clear()
+        _V054G_ROBOT_PTS_CACHE[rkey] = cache_rows
     return out
 
 

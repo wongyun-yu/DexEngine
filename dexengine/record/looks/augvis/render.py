@@ -81,19 +81,8 @@ class _Run:
         # on the first random look of an aug round). Then the exo place = the value calibrate put (rig.exo_pos_w, the
         # input of the same set_world_poses).
         exo_cam = rig.cams["collect_exo_front"] if CAMS.exo_on() else None
-        for t in range(0, st.shape[0], STRIDE) if sw else []:
-            self.write(t)
-            for a in arts:
-                a.update(1e-6)
-                B = a.data.body_pos_w[0].detach().cpu().numpy().astype(float)
-                pts = [B]
-                for i0, i1 in pairs[id(a)]:
-                    n = max(2, int(np.linalg.norm(B[i1] - B[i0]) / SW.SEG_M) + 1)
-                    pts.append(B[i0] + np.linspace(0, 1, n)[:, None] * (B[i1] - B[i0]))
-                sw.add(np.concatenate(pts), SW.R_LINK)
-            for b, r in zip(self.objs, orad, strict=True):
-                b.asset.update(1e-6)
-                sw.add(b.asset.data.root_pos_w[0:1].detach().cpu().numpy().astype(float), r)
+        if sw:
+            self._stamp_swept_steps(sw, st.shape[0], arts, pairs, orad)
         if sw:
             for pts, r in SW.support_samples((self.look["supports"] or {}).get("discs", []), desk, desk["origin"]):
                 sw.add(pts, r)
@@ -104,8 +93,10 @@ class _Run:
                 else np.asarray(rig.exo_pos_w, float)
             )
             for t in sight_steps:
-                self.write(t)
-                eye = rig.pose("collect_ego_left")[0]
+                eye = self._fast_ego_pos(t)
+                if eye is None:
+                    self.write(t)
+                    eye = rig.pose("collect_ego_left")[0]
                 tg = [self.per["object"][t][i] for i in range(len(self.per["object"][t]))]
                 if len(self.per["hand"][t]):
                     tg.append(np.asarray(self.per["hand"][t]).mean(0))
@@ -129,6 +120,78 @@ class _Run:
             f"{sw.free_frac() if sw else None} · sight lines {len(sightlines)} · {self.t_swept:.1f} s",
             flush=True,
         )
+
+    def _fast_ego_pos(self, t: int):
+        """Cached ego_left position for build_swept sightlines (verified against TRK._LAST_POSES)."""
+        import os
+
+        import numpy as np
+
+        from dexengine.record.render import track as _TRK
+
+        if os.environ.get("V05_FAST_SWEPT", "1") != "1":
+            return None
+        rig = self.rig
+        if getattr(rig, "virtual", None) is not None:
+            return np.asarray(rig.pose("collect_ego_left")[0], float)
+        lp = _TRK._LAST_POSES
+        if lp is None or lp[0] != self.clip or t >= lp[1] or not getattr(rig, "rel", None):
+            return None
+        rname = next((b.name for b in self.binds if b.asset is rig.robot), None)
+        pm = lp[2].get(rname) if rname else None
+        if pm is None or pm["body_pos"] is None or pm["body_quat"] is None:
+            return None
+        li, rel_T = rig.rel["collect_ego_left"]
+        R = rig._v054e_quat_to_mat(pm["body_quat"][t, li])
+        return pm["body_pos"][t, li] + R @ np.asarray(rel_T[:3, 3], dtype=np.float64)
+
+    def _stamp_swept_steps(self, sw, n_steps: int, arts, pairs, orad) -> None:
+        import os
+
+        import numpy as np
+
+        from dexengine.record.render import track as _TRK
+
+        art_binds = [b for b in self.binds if b.kind == "artic" and not b.name.startswith("object")]
+        lp = _TRK._LAST_POSES
+        poses = (
+            lp[2]
+            if os.environ.get("V05_FAST_SWEPT", "1") == "1"
+            and lp is not None
+            and lp[0] == self.clip
+            and lp[1] == n_steps
+            and all(b.name in lp[2] and lp[2][b.name]["body_pos"] is not None for b in art_binds)
+            and all(b.name in lp[2] and lp[2][b.name]["root_pos"] is not None for b in self.objs)
+            else None
+        )
+        for t in range(0, n_steps, STRIDE):
+            if poses is None:
+                self.write(t)
+                for a in arts:
+                    a.update(1e-6)
+                    B = a.data.body_pos_w[0].detach().cpu().numpy().astype(float)
+                    pts = [B] + [
+                        B[i0]
+                        + np.linspace(0, 1, max(2, int(np.linalg.norm(B[i1] - B[i0]) / SW.SEG_M) + 1))[:, None]
+                        * (B[i1] - B[i0])
+                        for i0, i1 in pairs[id(a)]
+                    ]
+                    sw.add(np.concatenate(pts), SW.R_LINK)
+                for b, r in zip(self.objs, orad, strict=True):
+                    b.asset.update(1e-6)
+                    sw.add(b.asset.data.root_pos_w[0:1].detach().cpu().numpy().astype(float), r)
+            else:
+                for b in art_binds:
+                    B = poses[b.name]["body_pos"][t]
+                    pts = [B] + [
+                        B[i0]
+                        + np.linspace(0, 1, max(2, int(np.linalg.norm(B[i1] - B[i0]) / SW.SEG_M) + 1))[:, None]
+                        * (B[i1] - B[i0])
+                        for i0, i1 in pairs[id(b.asset)]
+                    ]
+                    sw.add(np.concatenate(pts), SW.R_LINK)
+                for b, r in zip(self.objs, orad, strict=True):
+                    sw.add(poses[b.name]["root_pos"][t : t + 1], r)
 
     # ── measurement tools ──
     def back_project(self, depth, eye, q):
@@ -181,10 +244,13 @@ class _Run:
             cap = self.capture_at(fr)
             eye, q = self.rig.pose("collect_ego_left")[:2]
             masks = {}
+            import os as _os
+
+            _hid_n = int(_os.environ.get("V05_MEASURE_DEPTH_RENDERS", "2") or str(WARM))  # [V054G_FAST_DEPTH_MASK]
             for nm, paths in (("om", self.obj_paths), ("rm", self.robot_paths)):
                 for p in paths:
                     UsdGeom.Imageable(stage.GetPrimAtPath(p)).MakeInvisible()
-                hid = self.capture_at(fr)
+                hid = self.capture_at(fr, n=_hid_n)
                 for p in paths:
                     UsdGeom.Imageable(stage.GetPrimAtPath(p)).MakeVisible()
                 d0, d1 = np.nan_to_num(cap["depth_m"], posinf=99), np.nan_to_num(hid["depth_m"], posinf=99)

@@ -285,6 +285,9 @@ def _line_on_tree(rec, arm, hand, ds, shift, r, dz, scene, m, desk, src, link, c
 # ---- one episode ---------------------------------------------------------------------------------------------
 def episode_line(rec: dict, arm: str, hand: str, ds: str) -> tuple[dict | None, str]:
     """Extracted record -> (sidecar line, '') | (None, reason it is missing)."""
+    from dexengine.record.store import embodiment as SE
+
+    SE.require_arm_name(arm, "store.scene_episode.episode_line (robot base · torso · head chain)")
     from dexengine.record.render import body as CB
     from dexengine.record.render import desk_stretch as DS
     from dexengine.record.store import meta as CM

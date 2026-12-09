@@ -44,6 +44,7 @@ import argparse
 import os
 import sys
 
+from dexengine.record.session import body as SB  # the dump's robot body (stdlib only)
 from dexengine.record.session import kit as KX  # Kit extension settings (stdlib only, before AppLauncher)
 from dexengine.record.session import persist_kit as PK  # Kit side of the Kit-reuse worker (render_clips; stdlib header)
 from dexengine.record.session.runner import (
@@ -144,6 +145,7 @@ def main() -> None:
             f"left early (DONE {_STATE['done']})"
         )
     argv, env = load_dump(a.dump)
+    SB.announce(env)  # the body the dump spawns (floating: marker + plugin check before Kit; arm: unchanged)
     argv = KX.apply(argv)  # Kit registry off · shared extension folder (marker [KIT_EXT])
     if a.stage == "record":
         sys.meta_path.insert(0, PostImport({"gymnasium": KX.check_applied}))

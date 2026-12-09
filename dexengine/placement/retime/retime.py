@@ -186,6 +186,22 @@ def _arm_path(a, Q, s, stretch, DT):
     return path_tol, s, stretch, bool(rep["ok"])
 
 
+def time_map(tau, s, DT: float, safety: float, T_new: int, T: int | None = None) -> dict:
+    """The stored time map of a tree npz (keys below, _resample_tree) — the one writer of these keys. The floating
+    hand's Stage 2 (no arm retime) stores the identity map through it (placement.floating_anchor)."""
+    tau = np.asarray(tau, np.float64)
+    n = len(tau) if T is None else int(T)  # T = original frame count (= len(tau) by the warp's contract)
+    return {
+        "retime_s": np.asarray(s, np.float64),
+        TAU_KEY: tau,
+        "retime_dt": np.float64(DT),
+        "retime_safety": np.float64(safety),
+        "retime_src_idx": np.interp(np.arange(T_new) * DT, tau, np.arange(n, dtype=np.float64)).astype(
+            np.float32
+        ),
+    }
+
+
 def _resample_tree(T_new, DT, MCV, z, tau, s, hqd, _lay_pass, tree, a, T, path_tol):
     """Resample the tree on the time map tau and store the map in the npz (retime_s, retime_tau, retime_dt,
     retime_safety, retime_src_idx)."""
@@ -203,11 +219,7 @@ def _resample_tree(T_new, DT, MCV, z, tau, s, hqd, _lay_pass, tree, a, T, path_t
     #   retime_safety   scalar   float64  the safety factor that produced s
     #   retime_arm_path_tol  scalar float64  with --arm-path plant:<tol> only: the command-path tolerance used
     # Contact derivation uses p_pre = retime_src_idx, p_base = p_pre - P (P = the f0 pad).
-    out["retime_s"] = s.astype(np.float64)
-    out[TAU_KEY] = tau.astype(np.float64)
-    out["retime_dt"] = np.float64(DT)
-    out["retime_safety"] = np.float64(a.safety)
-    out["retime_src_idx"] = np.interp(new_t, tau, np.arange(T, dtype=np.float64)).astype(np.float32)
+    out.update(time_map(tau, s, DT, a.safety, T_new, T))
     if path_tol is not None:  # the tolerance _arm_path used (one parse of --arm-path)
         out["retime_arm_path_tol"] = np.float64(path_tol)
     return new_t, out

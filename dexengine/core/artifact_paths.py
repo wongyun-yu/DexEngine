@@ -411,17 +411,35 @@ def overlay_manifest_check(paths: list[str], root: str | None) -> str:
             "writes it for the overlays it bakes",
         }[rule]
         raise FileNotFoundError(f"[OVERLAY_MANIFEST] overlay manifest missing {mf} — {how}")
-    with open(mf, "rb") as fh:
-        raw = fh.read()
-    man = json.loads(raw)["overlays"]
+    # [V054C_OV_CACHE] Cache manifest JSON & per-USD MD5 by (path, size, mtime_ns) in worker RAM
+    _mcache = globals().setdefault("_V054C_OV_MAN_CACHE", {})
+    _mst = os.stat(mf)
+    _mk = (mf, _mst.st_size, _mst.st_mtime_ns)
+    if _mk in _mcache:
+        raw, man = _mcache[_mk]
+    else:
+        with open(mf, "rb") as fh:
+            raw = fh.read()
+        man = json.loads(raw)["overlays"]
+        if len(_mcache) > 8:
+            _mcache.clear()
+        _mcache[_mk] = (raw, man)
+    _fcache = globals().setdefault("_V054C_OV_MD5_CACHE", {})
     bad = []
     for p in ovs:
         k = overlay_manifest_key(p)
-        with open(p, "rb") as fh:
-            md5 = hashlib.md5(fh.read()).hexdigest()
+        _pst = os.stat(p)
+        _pk = (str(p), _pst.st_size, _pst.st_mtime_ns)
+        md5 = _fcache.get(_pk)
+        if md5 is None:
+            with open(p, "rb") as fh:
+                md5 = hashlib.md5(fh.read()).hexdigest()
+            if len(_fcache) > 2048:
+                _fcache.clear()
+            _fcache[_pk] = md5
         want = man.get(k, {}).get("md5")
         if md5 != want:
-            bad.append(f"{k}(measured {md5[:8]} {os.path.getsize(p)} B · manifest {want[:8] if want else 'none'})")
+            bad.append(f"{k}(measured {md5[:8]} {_pst.st_size} B · manifest {want[:8] if want else 'none'})")
     if bad:
         fix = {
             "canonical": "for a stale copy, copy the canonical overlays again; after a new bake, rerun "

@@ -59,19 +59,92 @@ def plan_rows(seq_dir, sequence: str | None) -> SlotPlan:
     return plan
 
 
+_PLAN_CLIP_CACHE: dict = {}  # worker-RAM cache for _plan_clip (0 heavy imports; monkeypatch-safe)
+
+
+def _plan_clip_key(tree: str, ti_path: str) -> tuple | None:
+    if os.environ.get("V05_CACHE_EXTRA_SLOTS_PLAN", "1") != "1":
+        return None
+    try:
+        st = os.stat(ti_path)
+    except OSError:
+        return None
+    return (
+        os.path.realpath(tree),
+        st.st_mtime_ns,
+        st.st_size,
+        os.environ.get("DEXENGINE_MAIN_ROOT", ""),
+        os.environ.get("DEXENGINE_OVERLAY_MANIFEST", ""),
+        id(_xs.slot_rows),
+        id(_xs.clip_rows),
+        id(_xs.held_intervals),
+        id(_oh.usd_file),
+        id(_pr.spawn_dropped),
+        id(_cs.statement_fp),
+        id(_xv.source_dir),
+    )
+
+
 def _plan_clip(plan: SlotPlan, tree: str, q: str) -> str:
     """Add clip q's slot rows to `plan`; return the clip's collider statement fingerprint."""
-    with open(os.path.join(tree, "task_info.json"), encoding="utf-8") as f:
+    ti_path = os.path.join(tree, "task_info.json")
+    ckey = _plan_clip_key(tree, ti_path)
+    if ckey is not None and (hit := _PLAN_CLIP_CACHE.get(ckey)) is not None:
+        dset, out, sens, drop, rows, sig_rows, fp, src_path, src_stat = hit
+        src_ok = True
+        if src_path is not None:
+            try:
+                sst = os.stat(src_path)
+                src_ok = (sst.st_mtime_ns, sst.st_size) == src_stat
+            except OSError:
+                src_ok = False
+        if src_ok and all(os.path.isfile(r["usd"]) for r in rows):
+            plan.dsets.add(dset)
+            plan.sensitive[q] = sens
+            if drop:
+                plan.dropped[q] = list(drop)
+            for c, names in out.items():
+                plan.routed[c] += len(names)
+            plan.rows.append([dict(r) for r in rows])
+            plan.sig_rows.append(list(sig_rows))
+            return fp
+    with open(ti_path, encoding="utf-8") as f:
         ti = json.load(f)
-    plan.dsets.add(str(ti.get("dataset_name") or ""))
+    dset = str(ti.get("dataset_name") or "")
+    plan.dsets.add(dset)
     slots, out = _xs.slot_rows(tree, ti)  # above K_MAX fails here; shares outside the slots are counted
     _split_static_extras(plan, out, ti, tree, q)
-    plan.rows.append([_slot_row(tree, ti, q, r) for r in slots])
+    rows = [_slot_row(tree, ti, q, r) for r in slots]
+    plan.rows.append(rows)
     # ledger signature rows: a placement variant's are its source's (the classification is the source's; a brushed
     # extra the placement rule dropped at the variant's place is not in the signature — extra_slots_variant)
     src = _xv.source_dir(tree, ti)
-    plan.sig_rows.append(_xs.slot_rows(src)[0] if src else slots)
-    return _cs.statement_fp(str(ti["dataset_name"]), slots)
+    sig_rows = _xs.slot_rows(src)[0] if src else slots
+    plan.sig_rows.append(sig_rows)
+    fp = _cs.statement_fp(str(ti["dataset_name"]), slots)
+    if ckey is not None:
+        src_path, src_stat = None, None
+        if src:
+            sp = os.path.join(str(src), "task_info.json")
+            try:
+                sst = os.stat(sp)
+                src_path, src_stat = sp, (sst.st_mtime_ns, sst.st_size)
+            except OSError:
+                pass
+        if len(_PLAN_CLIP_CACHE) > 2048:
+            _PLAN_CLIP_CACHE.clear()
+        _PLAN_CLIP_CACHE[ckey] = (
+            dset,
+            {c: list(v) for c, v in out.items()},
+            plan.sensitive[q],
+            list(plan.dropped[q]) if q in plan.dropped else None,
+            [dict(r) for r in rows],
+            list(sig_rows),
+            fp,
+            src_path,
+            src_stat,
+        )
+    return fp
 
 
 def _slot_row(tree: str, ti: dict, q: str, r: dict) -> dict:

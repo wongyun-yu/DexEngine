@@ -4,6 +4,194 @@ Every version lists its changes in behaviour or output against the version befor
 written here in the same commit as the code that makes it. Changes that leave every output unchanged are listed last
 in their version.
 
+## v0.5.5 (from v0.5.4b)
+
+`v0.5.5` merges the floating hand into the arm framework and introduces Stage-4 inference, VRAM, rendering, and
+mass-scale pipeline accelerations. `DEXENGINE_ARM=floating` is a built-in embodiment that runs every stage through
+the arm's code path, branching only where an arm is assumed, so arm-agnostic changes (the v0.5 trainer, caches,
+stores, writers) serve both bodies. Arm outputs do not change. The pipeline cache keys (`CODE_FILES`,
+`AUG_CODE_FILES`, the render code set) change, so cached pieces recompute once.
+
+### Stage-4 acceleration, inference & mass-scale efficiency
+
+All new runtime accelerations preserve output schema, dataset codec (`libx264 -crf 17 -preset veryfast`, `zstd -12`),
+and physical/visual parity (single-env tiled render verified at **41.0–41.4 dB RGB PSNR, 0.00004 mm depth MAE**;
+exactness oracles enforce zero semantic drift). Opt-in switches leave legacy defaults intact unless enabled.
+
+- **Zero-compile eager BF16 frozen-policy inference (`dexengine/rl/agents/token_policies.py`, `dexengine/rl/eval/run.py`, `dexengine/rl/train/frozen_eval_run.py`):**
+  - Enabled eager BF16 + packed-`bmm` + Flash/CuDNN `F.scaled_dot_product_attention` (`_trunk_infer_eager_bf16`) as the
+    default fast path when `DEXENGINE_TOKEN_FROZEN_BF16=1`, delivering **2.26×–4.26×** faster policy trunk inference
+    across `B=128..4096` with **0.0 s** cold-start compile latency (eliminating the ~60 s `torch.compile` warmup tax on
+    short single-clip rollouts; set `DEXENGINE_TOKEN_FROZEN_COMPILE=1` to opt into dynamic `torch.compile`).
+  - Switched frozen replay / evaluation loops (`rl/eval/run.py`, `rl/train/frozen_eval_run.py`) to
+    `torch.inference_mode()` with `.clone()` safety before buffer writes.
+- **Bucketed active-env policy masking & fused rollout sync (`dexengine/rl/judge/rollouts_batch.py`):**
+  - Added opt-in active-environment policy slicing (`V05_ACTIVE_ENV_POLICY=1`): when `PARK` is enabled, slices policy
+    forward passes to bucketed active counts (`16..4096`), eliminating wasted forward compute on parked environments.
+  - Fused `newly_done.any()` and `next_done[:batch_size].all()` into a single GPU-to-host sync check per step.
+- **400× CUDA pinned-memory & 800× warmup-buffer reduction (`dexengine/rl/eval/traj_record.py`, `dexengine/record/rollout/recorder.py`):**
+  - Replaced full-episode pinned host tensors (`~20.56 GiB` at `NE=4096`) with a **2-slot double-buffered pinned DMA
+    staging ring** (`~50 MiB`, **~400×** less pinned RAM) feeding a pageable host buffer, releasing staging and trajectory
+    buffers immediately on `finalize()`.
+  - Added compact warmup-pass recording (`V05_COMPACT_WARMUP_BUF=1`, `14 * len(sides)` columns, **~800×** smaller) while
+    preserving bit-exact `ep_table`, `ep_score`, and `ep_rank_key` (with `_buf_sides_cols()` keeping `AugRecorder` intact).
+- **Pure-lossless single-env Stage-4 render accelerations (`dexengine/record/render/{cameras,episode,episode_frames,rig}.py`, `dexengine/record/scene/extras_rules.py`, `dexengine/record/looks/{augvis/render,rev,look_run}.py`, `dexengine/record/render/{clip,clip_phases}.py`):**
+  - **`TiledCameraCfg` drop-in (`V05_TILED_CAMERA=1`)**: Switches collect cameras to Isaac Lab `TiledCameraCfg` for a
+    **1.10×–1.48×** single-env render speedup at **41.0–41.4 dB RGB PSNR / ≤1 mm depth max**.
+  - **Cached occlusion & sightline oracle (`V05_FAST_OCC=1`)**: Caches `_LAST_POSES` with a 2-step `<1e-5 m` exactness
+    oracle for `OCC.gate` and `build_swept` sightlines (`~25–50 s → 0.02 s` per clip).
+  - **Configurable renderer warmup (`V05_FIRST_WARMUP`)**: Exposes the first-frame path-tracer warmup count (default
+    `32`; `8` verified `0 mm` depth / `>41 dB` RGB).
+  - **Zero-allocation head calibration & floating-hand skip (`rig.py`)**: Reuses GPU `[1, K]` joint index/target buffers
+    (`_v05_head_buf`) and skips redundant virtual-head updates (`_v05_vhead_key`).
+  - **Batched random-look spare-card redraws (`V05_BATCH_REDRAW=1`)**: Groups spare-card `LOOK_REDRAW` clips into a
+    single grouped session per wave (`redraw_grouped_random`) while preserving full `redraw_problems` compatibility.
+- **Mass-scale multi-env batched renderer (`dexengine/record/render/batched.py`, `dexengine/record/cache.py`):**
+  - Added `BatchedRig`, `clone_room_prims`, `validate_env_spacing` (`>= 12 m` zero-bleed room spacing),
+    `plan_render_waves`, and `render_wave` (`V05_BATCH_ENVS=4` sweet spot: **3.10×** env-FPS at `15.4 GiB` VRAM on a
+    `48 GiB` GPU, single `sim.render()` + batched async D2H copy per step across `K` isolated Look-D rooms).
+  - Registered `dexengine/record/render/batched.py` in `RENDER_CODE_FILES` and `capture_batch` in the look-guard test.
+- **CPU/GPU decoupled Stage-4 pipeline (`dexengine/record/pipeline/decoupled.py`):**
+  - Added atomic `O_CREAT|O_EXCL` filesystem `StageQueue` (`pending → cpu_claimed → gpu_ready → gpu_claimed → done`),
+    stale-claim reclamation (`reclaim_stale`), `run_cpu_worker`, `run_gpu_worker`, and `gpu_env_defaults`, allowing CPU
+    augmentation/prep workers and GPU render workers to scale independently without GPU idle stalls.
+- **Per-trajectory Stage-4 cache & resume fixes (`dexengine/record/looks/look_d.py`, `dexengine/record/render/{clip,clip_all,episode}.py`):**
+  - Added deterministic per-trajectory random look-D caching (`per_traj_random`) and clip-level resume safety so
+    interrupted Stage-4 renders reuse verified completed clips instead of restarting from clip 0.
+
+### Floating hand as an embodiment (core + RL)
+
+- The floating body (wrench and virtual-joint wrist drives, anchors, reset) lives as a built-in package under `dexengine/rl/tasks/floating_hand/`. The URDF generator and the USD bake
+  moved to `dexengine/rl/assets/`. The bake sources `scripts/_isaac_env.sh` (IsaacLab location, venv, EULA) and puts
+  the tree on `PYTHONPATH`, as the combo bake does.
+- `hooks.floating_hand()` registers the built-in body when `DEXENGINE_ARM=floating` and prints
+  `[HOOKS] floating hand: built-in body`. No plugin switch is needed. Recorded launch environments continue to resolve cleanly.
+- `core.floating` is the single identity owner:
+  - `DATA_WORLD_ARM = floating`: the floating hand reads its own data world.
+  - `BODY_ARM = rby1` / `body_arm()`: base pose, robot spot, mounts and source URDF.
+  - `SUPPORTED_HANDS` adds xhand_pro and dg5f_s. Their USD bakes run on GPU; a missing bake dies.
+- `combo_for(hand, "floating")` returns `floating_<hand>`.
+- Physics parity with the arm version. A CPU test resolves both robot configs for all four hands under the launcher's
+  own plant defaults (`sysid_default.apply`); only arm and wrist keys may differ.
+  - Gravity now acts on the floating hand; the wrench's load observer carries the weight. The paper's floating rows
+    ran weightless.
+  - The realistic finger plant (`configs/rl/finger_plant_<hand>.yaml`) is the floating hand's launch default for
+    all four hands, matching the arm configuration. The arm plant and its observation stay arm-only.
+  - The hand links take the arm body's identified-plant link damping for the same hand and profile
+    (`arm_plant._floating_hand_link_damping`; 0 for all four hands).
+- Training runs write `embodiment.json`. A warm start from a donor of the other embodiment dies.
+
+### Stage 1 → 2: the floating data world (human demonstration + desk, no arm stages)
+
+- `stage2_ground.sh --arm floating` keeps f0 and the desk rules. It replaces the arm placement search, arm IK, arm
+  retime and gate with a closed-form anchor (`dexengine.placement.floating_anchor`, marker `[FH_ANCHOR]`):
+  - **Yaw:** z × (R − L wrists) for two hands, wrist → main object for one hand. An undefined facing dies.
+  - **xy:** the hand + object bbox centre goes to `X_WORK = -0.28`, clamped to the dataset desk box.
+  - **Height:** `robot_z_off = stance_z_off(dataset)`, the first dz cell of the arm judge's policy (taco −0.1925 m).
+  - An oracle test checks the yaw against the arm path's adopted yaw: median 0°, p95 18° on 114 taco rows.
+- The unchanged bake, body and wrist steps and the contact derivation write `trees/floating_<hand>/` with an identity
+  time map. `retime.time_map` is the single writer of those keys.
+- `final_guard.check_floating` is the branch's final check. The floating world is lenient where only the arm body
+  needs a rule: the invisible RB-Y1 has no collision, so it keeps no standing spot (`coords.robot_keepout` gives the
+  floating hand a radius-0 disc). Objects on the desk and the hand above the desk top are still checked.
+- The floating world has its own final ledger, `overfit/hands/<hand>/ledger_floating/status_final_<axis>.tsv`.
+  `stage2_ground.sh --arm floating --fold` (or `python -m dexengine.placement.floating_anchor --fold-chunk DIR`)
+  folds the anchor rows into it (OK → ADOPTED), and a floating combo's training roster reads it. The arm body's
+  ledger and roster do not change.
+
+### Stage 4: record, pose augmentation, render and store
+
+- **Session:** reads the body from the canonical dump and prints `[COLLECT_SESSION] body: floating hand`. Arm and
+  floating Kits never share a session.
+- **Recorder:** on floating, adds `wrist_pose/<hand artic>` (the measured hand-root pose) and
+  `wrist_target/<hand artic>` (the commanded wrist target). Partner class `robot_other` replaces `torso`.
+- **Pose augmentation:** keeps the arm's variant counts, region, admit ladder and farthest-point ranking. A floating
+  variant is a rigid shift of scene + hands under the fixed virtual RB-Y1 (`record.augment.floating`):
+  - it bakes body and wrist only;
+  - its speed gate is the finger budget plus wrist-speed invariance;
+  - it has no torso term;
+  - visibility uses the shared `render.fov` rule.
+  The bake context of a floating tree comes from the anchor's adopted record.
+- **Cameras:** an invisible RB-Y1 (`record/render/virtual_body.py`) stands where the arm body stands for the clip's
+  stance. The arm render's static torso solve and head FK supply the ego L/R eyes, the head camera and the exo
+  upper-body points. Pitch fit, framing, exo dolly, intrinsics and camera names are the one rig path. The exo stays
+  fixed per clip, as in the arm data. Parity against pinocchio is ≤ 1e-5 m / 1e-6 rad; `DEXENGINE_VIRTUAL_RIG_CHECK=1`
+  compares it with PhysX on an rby1 render.
+- **Store:** floating stores carry `robot_embodiment`, finger joints, `observation.wrist_pose.<e>` and
+  `action.wrist_target.<e>`. Merges and the scene layout die on a floating/arm mix.
+
+## v0.5.4b (from v0.5.4)
+
+- **Static-extras USD cache mutation fix & legacy articulated tree combo guard (`dexengine/record/scene/extras_apply.py`, `dexengine/record/augment/scene.py`):**
+  - Saved original pre-`_place()` USD paths before caching static extras in `extras_apply.py` (`V054_EXV_CACHE_V2`),
+    preventing repeated `_place()` calls from seeing mutated `object_render.usd` paths on multi-clip renders.
+  - Accepted legacy articulated trees stamped with the base combo in `augment/scene.py` (`V054_ARTIC_LEGACY_COMBO`) only
+    when the resolved combo ends with `_artic`, the tree path contains `/<combo>/`, and `qpos_layout` declares a `joint` block.
+
+## v0.5.4 (from v0.5.3)
+
+`v0.5.4` optimizes Stage-4 rendering, scene-cache reuse, prefetch, and LeRobot dataset storage while preserving the
+canonical video/depth codec (`libx264 -crf 17 -preset veryfast`, `zstd -12`) and schema (`merge_check.shape_diff == []`).
+Measured render difference against `v0.4` on the parity check set: **RGB PSNR 40.53 dB · depth MAE 0.002 mm** (same
+physical trajectories and sensor poses; non-zero pixel delta arises solely from RTX path-tracer Monte Carlo noise
+across grouped Look-D sessions).
+
+- **Same-Look Look-D grouping & dryrun caching (`dexengine/record/render/{clip,clip_all}.py`, `dexengine/record/episodes.py`):**
+  - Grouped Look-D pose variants into one fixed-look render session (`V05_GROUP_LOOK_D`, default `1`), cached identical
+    `dryrun()` outputs per `(cell_folder, seq_root, extra_slots, main_r, gpu)`, sorted clips by variant count to minimize
+    `persist_kit` restarts, and handled symlinked sequence roots (`V054_SYMLINK_SEQDIR`).
+- **In-worker RAM caches & calibration reuse (`dexengine/record/render/{clip_phases,clip_session,episode,rig,visibility}.py`, `dexengine/record/scene/extras_apply.py`, `dexengine/record/looks/look_run.py`):**
+  - Added in-worker `orig_camera` calibration reuse (`V05_CACHE_ORIG_CAM`), `IDLE.measure` cache (`V05_CACHE_IDLE`),
+    `EXV.apply` cache (`V05_CACHE_EXV`), swept-volume cache (`V05_CACHE_SWEPT`), and cross-round `allow.json` reuse.
+- **Store, writer, prefetch & memory hygiene (`dexengine/record/store/{store,lerobot}.py`, `dexengine/record/render/writer.py`, `dexengine/record/augment/{coll_check,coll_pool,prefetch,stage_run,cells_steps}.py`, `dexengine/placement/{final_guard,coarse_path/dp,judge/guard_pool}.py`, `dexengine/record/session/{kit,persist_kit}.py`, `dexengine/rl/eval/run.py`):**
+  - Hardlinked identical media/force files in `store.py` (`V054_STORE_OPT`), added configurable writer/encoder/zstd thread
+    caps (`V05_RENDER_THREADS`, `V05_FFMPEG_THREADS`, `V05_ZSTD_THREADS`), skipped throwaway PPO/skrl Runner init in
+    `rl/eval/run.py` for `--kinematic_replay --record_session`, fixed `prefetch.py` concurrency (`V05_PREFETCH_CONCURRENT`),
+    added `pen_cross_guard_fast_reject` in `final_guard.py`, inode-keyed LRU caches + `malloc_trim(0)` in `coll_check`/`coll_pool`/`stage_run`/`dp`,
+    and `gc.freeze()` + `nice -n 10` before fork in `cells_steps`/`guard_pool`.
+
+## v0.5.3 (from v0.5.2)
+
+- **Persistent Kit resume safety & `app_key` guard (`dexengine/record/session/{launch,persist_kit}.py`):**
+  - Guarded per-episode `SUP`/`EXV` log checks on `resumed_all` runs and unlinked marks-defective `render_clip` JSON
+    files before exit (`launch.py`).
+  - Kept `--sequence_dir` in `persist_kit.py` `app_key` (`PER_CLIP_ARGS`) so persistent workers cleanly restart when
+    switching between original and shadow sequence roots.
+
+## v0.5.2 (from v0.5.1)
+
+- **Sharded Judge-L & batched live confirmation (`dexengine/placement/judge/aug_cells.py`, `dexengine/record/augment/cells_steps.py`):**
+  - Batched `_track_live` confirmation in `aug_cells.py` (`V05_POSEAUG_CONFIRM_BATCH`, default `128`) with wave floor `80`.
+  - Added clip-level parallel sharding for Judge-L in `cells_steps.py` (`V05_JUDGE_SHARDS`).
+
+## v0.5.1 (from v0.5)
+
+- **Multi-dz torso rebuild & stall guard (`dexengine/record/render/{body,episode}.py`, `dexengine/record/session/launch.py`):**
+  - Rebuilt torso visual holder in-place when consecutive episodes in one session carry different `root_z_offset_m`
+    values (`body.py`), refreshed `S.body0` per trajectory (`episode.py`), and made `launch.py` `STALL_S` configurable
+    via `V05_COLLECT_STALL_S` (default `1200`).
+
+## v0.5 (from v0.4)
+
+`v0.5` accelerates Stage-3 RL convergence and Stage-4 kinematic/pose-augmentation throughput without relaxing physical
+constraints, contact thresholds, or success criteria:
+
+- **Stage-3 RL warm-start v3 & online Auto-MI (`dexengine/rl/train/{trainer_build,overrides_schedule,post_hook,summary,auto_mi}.py`):**
+  - Added `DEXENGINE_WARM_START_CKPT` same-embodiment and bimanual-to-unimanual (`trunk_{l,r}._idx_k`) weight and
+    running-statistic transfer with dead-feature variance clamping, fresh optimizer/cosine schedule, and log-std reset
+    (`DEXENGINE_WARM_START_LOG_STD`, `DEXENGINE_WARM_START_SP_*`, `DEXENGINE_WARM_START_TIGHTEN_SCALE`).
+  - Added online PPO saturation/plateau early-stop (`DEXENGINE_AUTO_MI`) and dataset-agnostic clip-feature budget
+    estimator (`auto_mi.py`) synchronized across ranks at checkpoint boundaries.
+- **Stage-2 / Stage-4 ArmIK & pose-augmentation throughput (`dexengine/placement/{arm_flip,coarse_path/dp_solve,judge/{accept,aug_cells,confirm,gate,track}}.py`, `dexengine/record/augment/{cells_pick,cells_steps,coll_check,coll_gate,coll_pool,place_gen,run,stage_run,stage,bake}.py`):**
+  - Switched 14 `ArmIK` call sites to `_dls_fast` (bitwise-exact DLS solve).
+  - Added adaptive multi-wave Judge-L early stop (`V05_POSEAUG_CELLS_*`), `--no-ref` pv00 fallback (`V05_POSEAUG_ALLOW_NOREF`),
+    resident collision worker pool (`coll_pool.py`, `V05_POSEAUG_COLL_POOL`), smart pre-bake ordering and duplicate pv00 skip,
+    bundle-batched post-gate (`V05_POSEAUG_BATCH_POST`), and optional `contact_all` sidecar aliasing (`bake.py`).
+- **Runtime & evaluation compatibility (`dexengine/rl/eval/cfg_overrides.py`, `dexengine/record/session/persist_kit.py`, `scripts/capped.sh`):**
+  - Stripped saturated `power`/`power_left` reward terms in eval when `arm_plant` is enabled; accepted canonical `K_TOP`
+    marker in `stage.py`; honored `CAPPED_OUTER_CGROUP` in `scripts/capped.sh`; made `persist_kit.py` `RSS_GROW_MAX`
+    configurable via `DEXENGINE_PERSIST_RSS_GROW_MAX`.
+
 ## v0.4 (from v0.2.1)
 
 `v0.4` brings DexEngine from `v0.2.1` to realistic robot/hand physics across all four hands, substantially higher

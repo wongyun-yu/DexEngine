@@ -413,6 +413,23 @@ def ensure_render_only(cells: list[dict], main: Path) -> None:
             os.environ["DEXENGINE_MAIN_ROOT"] = old
 
 
+#: meta/collect.json controller text of the floating hand (no arm joints: the wrist is a free root tracked to
+#: action.wrist_target — rollout.channels.wrist_channels); the arm text is the literal in main's source dict
+CONTROLLER_FLOATING = (
+    "free-root wrist tracked to action.wrist_target (wrist world target, controller setpoint; drive = "
+    "DEXENGINE_FH_WRIST) · fingers PD joint position control — action.joint_target = absolute target · action = policy "
+    "output"
+)
+
+
+def controller_text(arm: str, arm_text: str) -> str:
+    """The controller statement of the recorded body: arm_text on an arm (unchanged) · CONTROLLER_FLOATING on the
+    floating hand (core.floating.is_floating decides)."""
+    from dexengine.core import floating as FL
+
+    return CONTROLLER_FLOATING if FL.is_floating(arm) else arm_text
+
+
 def main() -> int:
     ap = _parser()
     a = ap.parse_args()
@@ -474,6 +491,7 @@ def main() -> int:
         "round_switch": rnd,
         "loader": CM.loader_meta(CRN.FPS),
     }
+    source["controller"] = controller_text(arm, source["controller"])  # floating hand: its own statement
     if a.until == "record":
         return record_done(a, plan, items, source, want)
     from dexengine.record.render import clip_all as CCA

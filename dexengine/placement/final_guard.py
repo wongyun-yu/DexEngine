@@ -105,7 +105,45 @@ def check(
 
     with _tree_scene(tree):
         ctx, desk_xy, fingers = _inputs(arm, hand, tree, q, qpos=qpos, fingers=fingers)
-        return SCL.pen_cross_guard(ctx, q, z_off, desk_xy, fingers=fingers, supports=SSF.scene_supports(tree))
+        _sups = SSF.scene_supports(tree)
+        # [V054_FAST_REJECT] Mathematically exact coarse-subset reject (zero false rejects, zero false accepts)
+        _ok_fast, _why_fast = SCL.pen_cross_guard_fast_reject(
+            ctx, q, z_off, desk_xy, fingers=fingers, supports=_sups
+        )
+        if not _ok_fast:
+            return False, _why_fast
+        return SCL.pen_cross_guard(ctx, q, z_off, desk_xy, fingers=fingers, supports=_sups)
+
+
+def check_floating(arm: str, hand: str, tree, z_off: float) -> tuple[bool, str]:
+    """The floating hand's final check of one baked tree (no arm: no arm joints, no arm proxies) -> (ok, first
+    violation reason). The arm-independent terms only, each through its owner:
+      robot_z_off must be floating_anchor.stance_z_off(<dataset of the tree>) (the dataset's standard arm stance);
+      place_rule.baked_check (objects on the desk; the invisible body keeps no spot — coords.robot_keepout);
+      desk_lite.measure (a recorded hand under the desk top inside the desk box).
+    NOT covered: hand↔object and hand↔hand mesh penetration (collision.pen_cross_guard needs the arm context)."""
+    import json as _json  # noqa: PLC0415
+
+    from dexengine.core.floating import SUPPORTED_HANDS, is_floating  # noqa: PLC0415
+    from dexengine.placement.scene import desk_lite as DL  # noqa: PLC0415
+    from dexengine.placement.scene import place_rule as PR  # noqa: PLC0415
+
+    if not is_floating(arm) or hand not in SUPPORTED_HANDS:
+        raise ValueError(f"check_floating: arm={arm!r} hand={hand!r} is not a floating hand ({SUPPORTED_HANDS})")
+    tree = Path(tree)
+    ti = _json.loads((tree / "task_info.json").read_text())
+    from dexengine.placement.floating_anchor import stance_z_off  # noqa: PLC0415
+
+    want = stance_z_off(ti["dataset_name"])
+    if abs(float(z_off) - want) > 1e-9:
+        raise ValueError(f"check_floating: robot_z_off={z_off} — the floating anchor writes the stance {want}")
+    why, _depth = PR.baked_check(tree, ti, arm=arm)
+    if why:
+        return False, f"place_rule:{why}"
+    dl = DL.measure(tree, ti)["why"]
+    if dl:
+        return False, f"desk_lite:{dl}"
+    return True, ""
 
 
 def values(arm: str, hand: str, tree, q: dict, z_off: float, *, qpos=None, fingers: dict | None = None) -> dict:

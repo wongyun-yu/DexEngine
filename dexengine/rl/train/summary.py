@@ -12,7 +12,13 @@ def run_and_report(*, _dist_rank, _fast_diag_flush, diag, exp_dir, frozen_eval_s
     try:
         runner.run()
     except _Exp1EarlyStop:
-        if getattr(frozen_eval_snapshot, "_mem_restart", None) is not None:
+        if getattr(frozen_eval_snapshot, "_auto_mi_stop", None) is not None:
+            print(
+                f"  [AUTO_MI] converged early at iter {frozen_eval_snapshot._auto_mi_stop} "
+                f"({getattr(frozen_eval_snapshot, '_auto_mi_reason', '')}) — final checkpoint saved.",
+                flush=True,
+            )
+        elif getattr(frozen_eval_snapshot, "_mem_restart", None) is not None:
             print(
                 f"  [MEM_RESTART] iter {frozen_eval_snapshot._mem_restart}: planned restart — the launcher's "
                 f"automatic resume continues from this iteration's checkpoint.",

@@ -367,10 +367,18 @@ def run_spec(
 CELL_BATCH_MARK = "[AUG_CELL_BATCH]"
 
 
-def rollable(m: dict, problem, tech) -> bool:
-    """Is this a generation record that one_clip takes to rollout? Not for a canonical cell technical failure (job
-    failure, one_clip kills it), a dropped canonical cell or 0 passing variants (that clip moves on without rollout)."""
-    return not tech(m) and not problem(m) and any(v["status"] == "ok" for v in m["variants"])
+def rollable(m: dict, problem, tech, fov_set: frozenset[str] | None = None) -> bool:
+    """Include both canonical-ok clips AND --orig-fov-out / --no-ref clips in bundle batching (0 stray sessions!)."""
+    if tech(m):
+        return False
+    _cp = problem(m)
+    if _cp:
+        _allow_noref = os.environ.get("V05_POSEAUG_ALLOW_NOREF", "0") == "1"
+        _nm = str(m.get("clip", ""))
+        if not (_allow_noref or (fov_set is not None and _nm in fov_set)):
+            return False
+        return any(v["status"] == "ok" for v in m["variants"] if v["k"] != 0)
+    return any(v["status"] == "ok" for v in m["variants"])
 
 
 def link_run(gd: Path, rd: Path) -> None:
@@ -411,12 +419,14 @@ def run_ok(rj: Path) -> bool:
 
 
 def run_cell(a, cell: dict, clips: list[str], gens: list[tuple], shadow: Path, problem, tech) -> int:
-    """gens = per clip (bundle, work place d, generation record vj) · problem/tech = augment.stage canon_problem /
-    canon_tech_fail -> clips batched (0 = not batched: fewer than 2 clips to roll)."""
+    """Batch ALL rollable clips (including fov-out and no-ref clips) into ONE single IsaacLab rollout session."""
+    from dexengine.record.render import fov as _FOW
+
+    _fov_set = _FOW.owner_set(a)
     rows = [
         (c, d, vj)
         for c, (_b, d, vj) in zip(clips, gens, strict=True)
-        if rollable(json.loads(Path(vj).read_text()), problem, tech) and not (Path(d) / "run").exists()
+        if rollable(json.loads(Path(vj).read_text()), problem, tech, _fov_set) and not (Path(d) / "run").exists()
     ]
     if len(rows) < 2:
         return 0

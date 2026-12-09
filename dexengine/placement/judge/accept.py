@@ -384,7 +384,7 @@ class AcceptMixin:
         CH = 49152
         _qs, _ps, _rs, _ms = [], [], [], []
         for c0 in range(0, len(q0), CH):
-            qp_, pe_, red_, mg_ = S["ik"]._dls(rows[c0 : c0 + CH], 8, 1e-2, 0.0, q0[c0 : c0 + CH])
+            qp_, pe_, red_, mg_ = S["ik"]._dls_fast(rows[c0 : c0 + CH], 8, 1e-2, 0.0, q0[c0 : c0 + CH], use_graph=False)
             _qs.append(qp_.cpu().numpy())
             _ps.append(pe_.cpu().numpy())
             _rs.append(red_.cpu().numpy())

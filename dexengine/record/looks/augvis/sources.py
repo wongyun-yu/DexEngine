@@ -244,18 +244,27 @@ ASSET_GEN = {
 }
 
 
+_V054C_ASSET_GEN_CACHE: dict = {}  # [V054C_ASSET_GEN_CACHE]
+
+
 def asset_gen_line(root) -> str:
-    """The marker line when the asset root holds the canonical generation: its SHA256SUMS has the canonical sha256 and
-    row count, every listed file is there and their sizes add up to the canonical bytes. A missing SHA256SUMS, another
-    list or a missing file dies. When the files were fetched (manifest `created`) is not compared: a copy or another
-    fetch of the same files passes. File contents are checked by `augvis.assets --verify`."""
+    """The marker line when the asset root holds the canonical generation (cached in RAM by SHA256SUMS stat)."""
+    import os as _os
+
     r = Path(root)
-    if not (r / "SHA256SUMS").is_file():
+    sf = r / "SHA256SUMS"
+    if not sf.is_file():
         raise SystemExit(
             f"[AUG_VIS] assets {root}: SHA256SUMS missing — the generation is recognised by that list "
             f"(canonical {ASSET_GEN['name']})"
         )
-    raw = (r / "SHA256SUMS").read_bytes()
+    _st = _os.stat(sf)
+    _use_cache = _os.environ.get("V05_CACHE_ASSET_GEN", "0") == "1"
+    _ck = (str(r), _st.st_size, _st.st_mtime_ns, id(ASSET_GEN)) if _use_cache else None
+    _hit = _V054C_ASSET_GEN_CACHE.get(_ck) if _ck is not None else None
+    if _hit is not None:
+        return _hit
+    raw = sf.read_bytes()
     rows = [ln.split("  ", 1)[1] for ln in raw.decode("utf-8").splitlines() if ln.strip()]
     missing = [f for f in rows if not (r / f).is_file()]
     got = {
@@ -265,7 +274,10 @@ def asset_gen_line(root) -> str:
     }
     want = {k: ASSET_GEN[k] for k in got}
     if got == want and not missing:
-        return f"[AUG_VIS] assets canonical {ASSET_GEN['name']} · files {got['files']} · {got['bytes']:,} B · {root}"
+        _line = f"[AUG_VIS] assets canonical {ASSET_GEN['name']} · files {got['files']} · {got['bytes']:,} B · {root}"
+        if _ck is not None:
+            _V054C_ASSET_GEN_CACHE[_ck] = _line
+        return _line
     raise SystemExit(
         f"[AUG_VIS] assets {root} are not the canonical {ASSET_GEN['name']}: {got} != {want}"
         + (f" · listed files missing {len(missing)} {missing[:3]}" if missing else "")

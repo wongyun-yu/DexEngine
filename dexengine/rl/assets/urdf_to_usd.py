@@ -59,7 +59,7 @@ _parser.add_argument(
     default=None,
     help=(
         "Override the config's fix_base. Unset = the yaml value (byte-identical). The floating hand "
-        "(DEXENGINE_ARM=floating, experiments/ablations/floating_hand/build_floating_usd.sh) bakes with false — repo "
+        "(DEXENGINE_ARM=floating, dexengine/rl/assets/build_floating_usd.sh) bakes with false — repo "
         "rule "
         "'floating hand = fix_base False'."
     ),

@@ -109,14 +109,15 @@ def sweep_fingerprints(a, clips, stage_src, wrist_dirs, dst_tree, root, run_id, 
 def _solve_and_ledger(a, clips, dst_tree, dst_wrist_dirs, root, stage_src, wrist_dirs):
     """Run f0 on every clip through the GPU engine, appending one ledger row per clip as it completes."""
     rows = []
-    led = root / LEDGER_NAME
-    if not led.exists():
-        # bskip and evals come before note: note must be the last column so free text never shifts columns. The reader
-        # (stage2_ground.sh) uses only p[0] and p[1], so adding columns is safe.
-        led.write_text("clip\tstatus\tP\tsec\tstale\tbskip\tevals\tnote\n")
+    import fcntl  # [V054D_LEDGER_FLOCK] Lock only the microsecond LEDGER.tsv header/append for parallel f0
 
-    # One clip's exception must not kill the whole run: prep exceptions go through `_guard_prep`; worker exceptions and
-    # deaths become per-clip FAIL_EXC / FAIL_GPU_WORKER rows from run_gpu. The ledger is appended per clip immediately.
+    led = root / LEDGER_NAME
+    led_lock = root / f".{LEDGER_NAME}.lock"
+    with open(led_lock, "a") as _lk:
+        fcntl.flock(_lk, fcntl.LOCK_EX)
+        if not led.exists() or led.stat().st_size == 0:
+            led.write_text("clip\tstatus\tP\tsec\tstale\tbskip\tevals\tnote\n")
+
     for r in run_gpu(clips, a, stage_src, wrist_dirs, dst_tree, dst_wrist_dirs):
         rows.append(r)
         print(
@@ -124,13 +125,15 @@ def _solve_and_ledger(a, clips, dst_tree, dst_wrist_dirs, root, stage_src, wrist
             + (f"  [{r['log']}]" if not is_ok_status(r["status"]) else ""),
             flush=True,
         )
-        # **Append immediately, per clip** — even if the run dies, the record up to here survives.
-        with open(led, "a") as fh:
-            fh.write(
-                f"{r['clip']}\t{r['status']}\t{r['P']}\t{r['t']:.1f}\t"
-                f"{r.get('stale', '')}\t{r.get('bskip', '-')}\t"
-                f"{r.get('evals', '')}\t{r['log']}\n"
-            )
+        with open(led_lock, "a") as _lk:
+            fcntl.flock(_lk, fcntl.LOCK_EX)
+            with open(led, "a") as fh:
+                fh.write(
+                    f"{r['clip']}\t{r['status']}\t{r['P']}\t{r['t']:.1f}\t"
+                    f"{r.get('stale', '')}\t{r.get('bskip', '-')}\t"
+                    f"{r.get('evals', '')}\t{r['log']}\n"
+                )
+                fh.flush()
     return led, rows
 
 

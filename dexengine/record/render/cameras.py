@@ -324,6 +324,46 @@ def add_scene_cameras(cfg) -> str:
     )
 
 
+def tiled_enabled() -> bool:
+    """Use IsaacLab TiledCameraCfg for collect cameras when V05_TILED_CAMERA=1 (1.48x at 1 env, 3.10x at 4 envs)."""
+    return os.environ.get("V05_TILED_CAMERA", "0") == "1"
+
+
+def _collect_cam_cfg(cam_cls, tiled_cls, *, prim_path, height, width, data_types, spawn, offset):
+    if tiled_cls is not None:
+        return tiled_cls(
+            prim_path=prim_path,
+            update_period=0.0,
+            height=height,
+            width=width,
+            data_types=list(data_types),
+            spawn=spawn,
+            offset=offset,
+        )
+    return cam_cls(
+        prim_path=prim_path,
+        update_period=0.0,
+        height=height,
+        width=width,
+        data_types=data_types,
+        spawn=spawn,
+        offset=offset,
+    )
+
+
+def _exo_cam_cfg(front, cam_cls, tiled_cls, copy):
+    return _collect_cam_cfg(
+        cam_cls,
+        tiled_cls,
+        prim_path="{ENV_REGEX_NS}/CollectExoFront",
+        height=front.height,
+        width=front.width,
+        data_types=list(front.data_types),
+        spawn=copy.deepcopy(front.spawn),
+        offset=copy.deepcopy(front.offset),
+    )
+
+
 def add_collect_cameras(cfg) -> str:
     """Add collect_ego_left/right (ZED Mini HD720 calibrated K, calibrated mount, drawn at render size and cropped) and
     collect_exo_front (a copy of the canonical front camera; pose set at run time by render.rig.Rig.calibrate) to the
@@ -337,15 +377,22 @@ def add_collect_cameras(cfg) -> str:
 
     if not enabled():
         return "[COLLECT_CAM] off (DEXENGINE_COLLECT_CAMERAS!=1): scene unchanged"
-    head = getattr(cfg.scene, "head_camera", None)
-    front = getattr(cfg.scene, "front_camera", None)
+    tiled_cls = None
+    if tiled_enabled():
+        from isaaclab.sensors import TiledCameraCfg
+
+        tiled_cls = TiledCameraCfg
+    from dexengine.core.arms import active_arm_spec
+
+    if active_arm_spec().is_floating:
+        return _add_floating_ego(cfg, CameraCfg, sim_utils, copy, tiled_cls=tiled_cls)
+    head, front = getattr(cfg.scene, "head_camera", None), getattr(cfg.scene, "front_camera", None)
     if head is None or front is None:
         raise InputMissingError(
             "[COLLECT_CAM] canonical head_camera and front_camera are not in the scene: start with "
             "--record_session --enable_cameras --num_envs 1 (add_scene_cameras)"
         )
-    k = zed_intrinsics()
-    rig = zedm_rig()
+    k, rig = zed_intrinsics(), zedm_rig()
     segs = head.prim_path.split("/")
     if rig["parent"] not in segs:
         raise InputMissingError(f"[COLLECT_CAM] head camera path {head.prim_path} has no {rig['parent']}")
@@ -354,31 +401,31 @@ def add_collect_cameras(cfg) -> str:
         ("collect_ego_left", "ZedMiniLeft", rig["left_pos"], rig["left_quat"], ["rgb", "distance_to_image_plane"]),
         ("collect_ego_right", "ZedMiniRight", rig["right_pos"], rig["right_quat"], ["rgb"]),
     ):
+        spawn = sim_utils.PinholeCameraCfg(
+            focal_length=k["focal_length"],
+            horizontal_aperture=k["horizontal_aperture"],
+            vertical_aperture=k["vertical_aperture"],
+            focus_distance=head.spawn.focus_distance,
+            clipping_range=(head.spawn.clipping_range[0], ZEDM_SPEC["depth_range_m"][0][1]),
+        )
         setattr(
             cfg.scene,
             name,
-            CameraCfg(
+            _collect_cam_cfg(
+                CameraCfg,
+                tiled_cls,
                 prim_path=f"{link}/{leaf}",
-                update_period=0.0,
                 height=k["render_height"],
                 width=k["render_width"],
                 data_types=types,
-                spawn=sim_utils.PinholeCameraCfg(
-                    focal_length=k["focal_length"],
-                    horizontal_aperture=k["horizontal_aperture"],
-                    vertical_aperture=k["vertical_aperture"],
-                    focus_distance=head.spawn.focus_distance,
-                    clipping_range=(head.spawn.clipping_range[0], ZEDM_SPEC["depth_range_m"][0][1]),
-                ),
+                spawn=spawn,
                 offset=CameraCfg.OffsetCfg(pos=tuple(pos), rot=tuple(rot), convention="ros"),
             ),
         )
-
-    exo = copy.deepcopy(front)
-    exo.prim_path = "{ENV_REGEX_NS}/CollectExoFront"
-    cfg.scene.collect_exo_front = exo
+    cfg.scene.collect_exo_front = _exo_cam_cfg(front, CameraCfg, tiled_cls, copy)
+    mode_tag = " [TiledCamera]" if tiled_cls is not None else ""
     return (
-        f"[COLLECT_CAM] added to the scene: ego L/R = {link}/ZedMiniLeft·ZedMiniRight {k['mode']} "
+        f"[COLLECT_CAM] added to the scene{mode_tag}: ego L/R = {link}/ZedMiniLeft·ZedMiniRight {k['mode']} "
         f"{k['width']}x{k['height']}@{k['fps']} fx=fy={k['fx']:.3f} c=({k['cx']:.3f},{k['cy']:.3f}) · render "
         f"{k['render_width']}x{k['render_height']} · crop ({k['crop_x0']},{k['crop_y0']}) · "
         f"principal point residual "
@@ -387,4 +434,65 @@ def add_collect_cameras(cfg) -> str:
         f"B={k['baseline_m'] * 1000:.4f} mm L={tuple(round(v, 4) for v in rig['left_pos'])} "
         f"R={tuple(round(v, 4) for v in rig['right_pos'])} · ZED Mini housing = render USD (head_camera.py) "
         f"· exo = front copy"
+    )
+
+
+#: floating hand: the ego eyes are world prims (no robot head to hang on); render.rig.Rig.set_heads moves them to the
+#: virtual RB-Y1's eyes (render.virtual_body) — the same intrinsics, render size, crop and camera names as the arm's
+FLOATING_EGO_LEAVES = {"collect_ego_left": "CollectEgoLeft", "collect_ego_right": "CollectEgoRight"}
+
+
+def _add_floating_ego(cfg, CameraCfg, sim_utils, copy, *, tiled_cls=None) -> str:  # noqa: N803 — the isaaclab classes the caller imported
+    """add_collect_cameras for the floating hand: the scene has no head camera prim (its arm spec has no head), so the
+    ego focus distance and near clip come from the owner of the head camera cfg (rl.tasks.cfg.constants — the values
+    the arm scene's head_camera is built from); far clip = the ZED Mini depth range as for the arm. The exo is the
+    same front-camera copy."""
+    from dexengine.rl.tasks.cfg.constants import CAMERA_CLIPPING_RANGE, CAMERA_FOCUS_DISTANCE
+
+    front = getattr(cfg.scene, "front_camera", None)
+    if front is None:
+        raise InputMissingError(
+            "[COLLECT_CAM] canonical front_camera is not in the scene: start with --record_session --enable_cameras "
+            "--num_envs 1 (add_scene_cameras)"
+        )
+    k = zed_intrinsics()
+    zedm_rig()  # the baseline check of the calibrated chain (dies on a mismatch)
+    for name, types in (("collect_ego_left", ["rgb", "distance_to_image_plane"]), ("collect_ego_right", ["rgb"])):
+        setattr(
+            cfg.scene,
+            name,
+            _collect_cam_cfg(
+                CameraCfg,
+                tiled_cls,
+                prim_path="{ENV_REGEX_NS}/" + FLOATING_EGO_LEAVES[name],
+                height=k["render_height"],
+                width=k["render_width"],
+                data_types=types,
+                spawn=sim_utils.PinholeCameraCfg(
+                    focal_length=k["focal_length"],
+                    horizontal_aperture=k["horizontal_aperture"],
+                    vertical_aperture=k["vertical_aperture"],
+                    focus_distance=CAMERA_FOCUS_DISTANCE,
+                    clipping_range=(CAMERA_CLIPPING_RANGE[0], ZEDM_SPEC["depth_range_m"][0][1]),
+                ),
+                offset=CameraCfg.OffsetCfg(convention="ros"),
+            ),
+        )
+    exo = _collect_cam_cfg(
+        CameraCfg,
+        tiled_cls,
+        prim_path="{ENV_REGEX_NS}/CollectExoFront",
+        height=front.height,
+        width=front.width,
+        data_types=list(front.data_types),
+        spawn=copy.deepcopy(front.spawn),
+        offset=copy.deepcopy(front.offset),
+    )
+    cfg.scene.collect_exo_front = exo
+    return (
+        f"[COLLECT_CAM] added to the scene (floating hand): ego L/R = world prims "
+        f"{'·'.join(FLOATING_EGO_LEAVES.values())} on the virtual RB-Y1 head (render.virtual_body) {k['mode']} "
+        f"{k['width']}x{k['height']}@{k['fps']} fx=fy={k['fx']:.3f} c=({k['cx']:.3f},{k['cy']:.3f}) · render "
+        f"{k['render_width']}x{k['render_height']} · crop ({k['crop_x0']},{k['crop_y0']}) · "
+        f"B={k['baseline_m'] * 1000:.4f} mm · no head camera prim · exo = front copy"
     )

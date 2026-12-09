@@ -37,11 +37,136 @@ def _prim_path(raw_env, name: str) -> str:
     return raw_env.scene[name].cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0").replace("env_.*", "env_0")
 
 
+def _qmat_wxyz(q):
+    import numpy as np
+
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _cached_overlap_poses(binds, max_t: int, robot, movers):
+    from dexengine.record.render import track as _TRK
+
+    asset_to_name = {id(b.asset): b.name for b in binds}
+    r_info = [(asset_to_name.get(id(a)), a, bi) for a, bi, _ in robot]
+    m_info = [(asset_to_name.get(id(a)), a, bi) for a, bi, _ in movers]
+    lp = _TRK._LAST_POSES
+    poses = None
+    if lp is not None and max_t < lp[1]:
+        pm = lp[2]
+        if all(nm and nm in pm and pm[nm]["body_pos"] is not None for nm, _, _ in r_info + m_info):
+            poses = pm
+    return poses, r_info, m_info
+
+
+def _step_robot_overlap(r_pos, r_quat, r_rad, r_pts, trees, best, t: int, rmats: dict) -> None:
+    import numpy as np
+
+    for nm, (tree, lo, hi, margin) in trees.items():
+        cur_best = best[nm][0]
+        eff_margin = min(margin, cur_best) if np.isfinite(cur_best) else margin
+        blo, bhi = lo - eff_margin, hi + eff_margin
+        d_box = np.linalg.norm(r_pos - np.clip(r_pos, blo, bhi), axis=1)
+        hit = np.nonzero(d_box <= r_rad)[0]
+        if not len(hit):
+            continue
+        wchunks = []
+        for idx in hit:
+            R = rmats.get(idx)
+            if R is None:
+                R = rmats[idx] = _qmat_wxyz(r_quat[idx])
+            wchunks.append(r_pts[idx] @ R.T + r_pos[idx])
+        W = np.concatenate(wchunks, axis=0) if len(wchunks) > 1 else wchunks[0]
+        if eff_margin == margin and cur_best >= margin:
+            near = W[np.all((blo <= W) & (bhi >= W), axis=1)]
+            if not len(near):
+                d = float(tree.query(W[::ROLL_FAR_STRIDE], workers=1)[0].min())
+                if d < best[nm][0]:
+                    best[nm] = (d, int(t))
+                continue
+            W = near
+        ub = float(cur_best) if np.isfinite(cur_best) else np.inf
+        d = float(tree.query(W, distance_upper_bound=ub, workers=1)[0].min())
+        if d < best[nm][0]:
+            best[nm] = (d, int(t))
+
+
+def _step_mover_pen(m_pos, m_quat, m_rad, m_pts, solids, solid_wbox, best_o, t: int, OV) -> None:
+    import numpy as np
+
+    rmats: dict = {}
+    for nm, solid in solids.items():
+        slo, shi = solid_wbox[nm]
+        mhit = np.nonzero(np.linalg.norm(m_pos - np.clip(m_pos, slo, shi), axis=1) <= m_rad)[0]
+        if not len(mhit):
+            continue
+        wchunks = []
+        for mi in mhit:
+            R = rmats.get(mi)
+            if R is None:
+                R = rmats[mi] = _qmat_wxyz(m_quat[mi])
+            wchunks.append(m_pts[mi] @ R.T + m_pos[mi])
+        Wm = np.concatenate(wchunks, axis=0) if len(wchunks) > 1 else wchunks[0]
+        p = OV.penetration(Wm, solid)
+        if p > best_o[nm][0]:
+            best_o[nm] = (p, int(t))
+
+
+def _fast_rollout_loop(binds, write, usteps, robot, movers, arts, trees, solids, best, best_o, OV) -> None:
+    import numpy as np
+
+    r_pts = [np.ascontiguousarray(P, dtype=np.float64) for _, _, P in robot]
+    r_rad = np.array([float(np.linalg.norm(P, axis=1).max()) if len(P) else 0.0 for P in r_pts], dtype=np.float64)
+    m_pts = [np.ascontiguousarray(P, dtype=np.float64) for _, _, P in movers]
+    m_rad = np.array([float(np.linalg.norm(P, axis=1).max()) if len(P) else 0.0 for P in m_pts], dtype=np.float64)
+    solid_wbox = {}
+    for nm, (parts, _R, _pos) in solids.items():
+        pts_w = np.concatenate([v @ _R.T + _pos for v, _n in parts], axis=0)
+        solid_wbox[nm] = (pts_w.min(0) - 0.01, pts_w.max(0) + 0.01)
+    poses, r_info, m_info = _cached_overlap_poses(binds, max(usteps) if usteps else -1, robot, movers)
+    for t in usteps:
+        if poses is None:
+            write(t)
+            for a in arts:
+                a.update(1e-6)
+            r_pos = np.array(
+                [a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in r_info]
+            )
+            r_quat = np.array(
+                [a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in r_info]
+            )
+        else:
+            r_pos = np.array([poses[nm]["body_pos"][t, bi] for nm, _, bi in r_info])
+            r_quat = np.array([poses[nm]["body_quat"][t, bi] for nm, _, bi in r_info])
+        _step_robot_overlap(r_pos, r_quat, r_rad, r_pts, trees, best, t, {})
+        if movers:
+            if poses is None:
+                m_pos = np.array(
+                    [a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in m_info]
+                )
+                m_quat = np.array(
+                    [a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in m_info]
+                )
+            else:
+                m_pos = np.array([poses[nm]["body_pos"][t, bi] for nm, _, bi in m_info])
+                m_quat = np.array([poses[nm]["body_quat"][t, bi] for nm, _, bi in m_info])
+            _step_mover_pen(m_pos, m_quat, m_rad, m_pts, solids, solid_wbox, best_o, t, OV)
+
+
 def rollout_overlap(raw_env, binds, write, steps, cands: list[dict], pts: dict, origin: np.ndarray, prox=None) -> None:
     """Nearest distance between the robot surface samples (stage-1 chosen trajectory, written per render frame step)
     and the object surface samples -> row fields clear_min_m, clear_step and (below the threshold) reason
     rollout_overlap. prox (rule S-prox, opt-in — `overlap`) = (body samples + normals, scene frames) of the candidates:
     the main objects and extra slot bodies are measured too, by penetration (`overlap.PEN_TRIGGER_M`)."""
+    import os
+
     import numpy as np
 
     if not cands:
@@ -63,23 +188,31 @@ def rollout_overlap(raw_env, binds, write, steps, cands: list[dict], pts: dict, 
     trees = OV.trees_of(cands, pts, origin, ROLL_MEASURE_M)
     solids = OV.solids_of([r["name"] for r in cands], *prox, origin) if prox else {}
     best, best_o = {r["name"]: (np.inf, -1) for r in cands}, {r["name"]: (0.0, -1) for r in cands}
-
-    def world(group):
-        return np.concatenate(
-            [
-                RP.quat_apply(a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(float), P)
-                + a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(float)
-                for a, bi, P in group
-            ]
-        )
-
-    for t in sorted(set(steps)):
-        write(t)
-        for a in arts:
-            a.update(1e-6)
-        OV.nearest_update(world(robot), trees, best, t, ROLL_FAR_STRIDE)
-        if movers:
-            OV.pen_update(world(movers), solids, best_o, t)
+    usteps = sorted(set(steps))
+    if os.environ.get("V05_FAST_OVERLAP", "1") == "1":
+        _fast_rollout_loop(binds, write, usteps, robot, movers, arts, trees, solids, best, best_o, OV)
+    else:
+        for t in usteps:
+            write(t)
+            for a in arts:
+                a.update(1e-6)
+            w_r = np.concatenate(
+                [
+                    RP.quat_apply(a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(float), P)
+                    + a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(float)
+                    for a, bi, P in robot
+                ]
+            )
+            OV.nearest_update(w_r, trees, best, t, ROLL_FAR_STRIDE)
+            if movers:
+                w_m = np.concatenate(
+                    [
+                        RP.quat_apply(a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(float), P)
+                        + a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(float)
+                        for a, bi, P in movers
+                    ]
+                )
+                OV.pen_update(w_m, solids, best_o, t)
     for r in cands:
         d, t = best[r["name"]]
         r.update(clear_min_m=round(d, 4) if np.isfinite(d) else None, clear_step=t)
@@ -180,20 +313,82 @@ def prox_parts(ds: str, obj: dict) -> list:
     return parts
 
 
+_V054_EXV_CACHE: dict = {}  # [V054_EXV_CACHE]
+
+
+def _apply_cached_or_place(
+    raw_env,
+    binds,
+    write,
+    steps,
+    tree_dir: Path,
+    clip: str,
+    shift_z: float,
+    cam_fn,
+    per: dict,
+    fps: float,
+    origin,
+    sh,
+    OV,
+):
+    import copy as _copy
+    import os as _os
+
+    _ekey = (clip, str(tree_dir), round(float(shift_z), 6), tuple(steps), tuple(round(float(x), 6) for x in origin))
+    _hit = _V054_EXV_CACHE.get(_ekey) if _os.environ.get("V05_CACHE_EXV", "1") == "1" else None
+    if _hit is not None:
+        dec, rows, prox, oracle = (
+            _copy.deepcopy(_hit["dec"]),
+            _copy.deepcopy(_hit["rows"]),
+            _hit["prox"],
+            _hit["oracle"],
+        )
+        put = [r for r in rows if not r["reason"]]
+        write(steps[0])
+        placed = spawn(put, _hit["pts"], origin, shift_z) if put else []
+        for r, pl in zip(put, placed, strict=True):
+            r.update(pl)
+        return dec, rows, prox, oracle
+    ti = json.loads((tree_dir / "task_info.json").read_text(encoding="utf-8"))
+    dec = decide(tree_dir, ti)
+    rows = dec["rows"]
+    cands = [r for r in rows if not r["reason"]]
+    prox = OV.on(str(ti.get("dataset_name") or ""))
+    ds = str(ti["dataset_name"])
+    _orig_usd = {r["name"]: r.get("usd") for r in rows}  # [V054_EXV_CACHE_V2]
+    pts = (
+        {r["name"]: scene_points(ds, dec["objs"][r["name"]], r["pose_render"], dec["z_off"]) for r in cands}
+        if cands
+        else {}
+    )
+    oracle = _place(cands, write, steps, binds, tree_dir, ti, dec, sh, raw_env, prox, origin, shift_z, cam_fn, per, fps)
+    if len(_V054_EXV_CACHE) > 32:
+        _V054_EXV_CACHE.clear()
+    _cached_rows = _copy.deepcopy(rows)
+    for _cr in _cached_rows:
+        if _cr.get("name") in _orig_usd:
+            _cr["usd"] = _orig_usd[_cr["name"]]
+    _V054_EXV_CACHE[_ekey] = {
+        "dec": _copy.deepcopy(dec),
+        "rows": _cached_rows,
+        "pts": pts,
+        "prox": prox,
+        "oracle": oracle,
+    }
+    return dec, rows, prox, oracle
+
+
 def apply(raw_env, binds, write, steps, tree_dir, clip: str, shift_z: float, cam_fn, per: dict, fps: float) -> dict:
     """Render session entry (after the cameras are fitted, before the first frame): decision -> oracle -> rollout
     overlap gate -> occlusion gate (extras_rules.gate) -> spawn -> marker. Returns the meta."""
     tree_dir = Path(tree_dir)
-    ti = json.loads((tree_dir / "task_info.json").read_text(encoding="utf-8"))
-    dec = decide(tree_dir, ti)
-    rows = dec["rows"]
     origin = raw_env.scene.env_origins[0].detach().cpu().numpy().astype(float)
     sh = origin + (0.0, 0.0, shift_z)  # world shift
-    cands = [r for r in rows if not r["reason"]]
     from dexengine.record.scene import overlap as OV
 
-    prox = OV.on(str(ti.get("dataset_name") or ""))  # rule S-prox (opt-in): moving objects in the overlap gate
-    oracle = _place(cands, write, steps, binds, tree_dir, ti, dec, sh, raw_env, prox, origin, shift_z, cam_fn, per, fps)
+    dec, rows, prox, oracle = _apply_cached_or_place(
+        raw_env, binds, write, steps, tree_dir, clip, shift_z, cam_fn, per, fps, origin, sh, OV
+    )
     put, drop, by = summary(rows)
     print(
         marker(clip, rows) + f" · scene {dec['scene']} · main object oracle "

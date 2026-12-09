@@ -24,12 +24,13 @@
 </p>
 
 DexEngine turns public human hand–object captures into train-ready LeRobot datasets for a bimanual robot with
-dexterous hands. The input is a capture with the MANO pose of each human hand, object meshes, and the 6-DoF pose of
-each object; the output is one LeRobot dataset per robot hand and source dataset. Every episode is recorded from a
-physics rollout on the robot. The method is described in Sec. 3 of the paper.
+dexterous hands (or built-in floating hands via `DEXENGINE_ARM=floating`). The input is a capture with the MANO pose
+of each human hand, object meshes, and the 6-DoF pose of each object; the output is one LeRobot dataset per robot hand
+and source dataset. Every episode is recorded from a physics rollout on the robot. The method is described in Sec. 3
+of the paper.
 
-- **Whole robot.** The human hands are retargeted to the robot's hands; a scene placement, arm IK and retiming then put
-  the motion on both arms.
+- **Whole robot or floating hands.** Human hands are retargeted to robot hands; Stage 2 grounds them onto both arms
+  (`rby1`) or a floating-hand anchor (`DEXENGINE_ARM=floating`).
 - **Physically executable.** A residual RL policy in Isaac Lab corrects each bundle of clips under realistic arm/hand
   plants, and a judge in a fresh process decides which clips are accepted.
 - **Ready to train on.** Each episode holds joint states, policy actions, object poses, contact forces, ego stereo,
@@ -40,7 +41,7 @@ physics rollout on the robot. The method is described in Sec. 3 of the paper.
 | | Stage | What it does | Entry point |
 |---|---|---|---|
 | 1 | Retargeting | raw capture → MANO layer → floating robot hands | `python -m dexengine.data.read_raw` |
-| 2 | IK grounding | placement search, arm IK and retiming for both arms | `bash scripts/stage2_ground.sh` |
+| 2 | IK grounding | placement search, arm IK and retiming (or `--arm floating`) | `bash scripts/stage2_ground.sh` |
 | 3 | RL in Isaac Lab | residual PPO per bundle of clips, then the judge | `python scripts/stage3_rl.py` |
 | 4 | Recording | accepted clips with pose and visual augmentation | `python scripts/stage4_record.py` |
 
@@ -50,7 +51,7 @@ A full pass for one hand and one dataset: [docs/pipeline.md](docs/pipeline.md#a-
 
 | | |
 |---|---|
-| Arm | Rainbow Robotics RB-Y1 (`rby1`) |
+| Embodiments | Rainbow Robotics RB-Y1 (`rby1`) · Floating hands (`floating`) |
 | Hands | Sharpa Wave (`sharpa_wave`) · Wuji Hand 2 (`wuji2`) · ROBOTERA XHand Pro (`xhand_pro`) · Tesollo DG-5F-S (`dg5f_s`) |
 | Datasets | ARCTIC · DexCanvas · GRAB · H2O · HOCAP · HOT3D · HRDexDB · OakInk2 · TACO |
 
@@ -85,21 +86,27 @@ Stages 2–4 also need Isaac Lab; the MANO models and four shipped inputs are do
 | [Acceleration](docs/acceleration.md) | Stage 1–4 acceleration engineering and per-VRAM-tier fastest recipes |
 | [Changelog](CHANGELOG.md) | every behaviour change, per version |
 
-## What changed in v0.4
+## What changed in v0.5.5
 
-`v0.4` updates DexEngine from `v0.2.1` across all four stages ([full changelog](CHANGELOG.md)):
+`v0.5.5` updates DexEngine from `v0.4` across Stage 2–4 acceleration, mass-scale recording efficiency, and built-in
+floating-hand embodiment support ([full changelog](CHANGELOG.md)):
 
-- **Realistic 4-hand robot/hand physics:** RB-Y1 impedance arm plant using Rainbow Robotics' official
-  `rby1-sim-isaac` (Apache-2.0) motor profiles in fused float32 Warp kernels + open-loop clamped kinematic IK,
-  `dt = 0.01 s`-stable finger drives for all four hands (`wuji2`, `xhand_pro`, `dg5f_s`, `sharpa_wave`), and flat
-  realistic contact friction (`μ = 1.0`).
-- **Higher Stage 1–2 kinematic yield & speed:** +10.7% Stage 1 clips, +30.6% Stage 2 ADOPTED across all 9/9 datasets
-  with zero physical threshold relaxation, 18.3× faster Stage 1 HOT3D IK, 203.7× faster Step 2e, 1.85× faster Stage 2
-  Judge, and `uni_layout` templates for all four hands.
-- **Stronger Stage 3 RL convergence & multi-GPU throughput:** `arm_plant_obs=1` and cosine LR decay after 50% hold,
-  `2×W=2` Warp packing, local `SLOT_SCRATCH`, NUMA CPU affinity & worker thread caps, and clean `SIGTERM` MPS teardown.
-- **Stage 4 & pure-pipeline packaging:** single-clip per-env collision groups (`collision_groups.require_env_groups`),
-  SharpA Wave spacer USD pin refresh, and a clean pure-pipeline repository layout.
+- **Built-in floating hand embodiment (`DEXENGINE_ARM=floating`):** merges the floating hand directly into the arm
+  framework (`dexengine/rl/tasks/floating_hand/`, `dexengine/rl/assets/`, `dexengine/placement/floating_anchor.py`,
+  `dexengine/record/render/virtual_body.py`) with its own Stage 2 anchor/ledger, gravity + realistic finger plant
+  parity across all four hands, virtual RB-Y1 stereo/exo camera rig, and LeRobot store schema — with zero arm output
+  changes.
+- **Stage-4 inference, VRAM & rendering turbo:** zero-compile eager BF16 + packed-`bmm` + Flash/CuDNN SDPA frozen
+  policy inference (**2.26×–4.26×**, `0.0 s` compile), bucketed active-env policy masking, **400×** less CUDA pinned
+  RAM (`20.56 GiB → ~50 MiB` double-buffered DMA staging) and **800×** smaller warmup buffers, lossless
+  `TiledCameraCfg` (**1.10×–1.48×**, `41.0–41.4 dB` RGB PSNR / `≤1 mm` depth), cached `OCC.gate` sightlines
+  (`~25–50 s → 0.02 s`), and batched spare-card `LOOK_REDRAW`.
+- **Mass-scale batched rendering & CPU/GPU decoupling:** multi-env `TiledCamera` renderer
+  (`dexengine/record/render/batched.py`, `V05_BATCH_ENVS=4` = **3.10×** env-FPS at `15.4 GiB` VRAM) and atomic
+  filesystem `StageQueue` (`dexengine/record/pipeline/decoupled.py`) decoupling CPU augmentation from GPU rendering.
+- **Stage 3–4 throughput foundations (`v0.5`–`v0.5.4b`):** warm-start v3 + online Auto-MI early-stop, resident
+  pose-augmentation collision pool (`coll_pool.py`), grouped Look-D rendering, per-trajectory random look-D caching,
+  clip-level resume safety, and in-worker calibration/scene caches.
 
 ## Citation
 

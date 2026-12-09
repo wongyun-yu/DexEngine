@@ -15,6 +15,7 @@ import numpy as np
 
 from dexengine.core import paths as P
 from dexengine.core.errors import InputMissingError
+from dexengine.record.augment import floating as AF
 from dexengine.record.augment import scene as AA
 from dexengine.record.augment.scene import rigid_any, rz, scene_to_tree_vec, shadow_dir, tree_to_scene_pts, variant_tf
 
@@ -29,9 +30,10 @@ class Src:
     def __init__(self, main: Path, hand: str, ds: str, emb: str, clip: str, arm: str, aerial: bool = False):
         os.environ.setdefault("DEXENGINE_ARM", arm)
         self.main, self.hand, self.ds, self.emb, self.arm = main, hand, ds, emb, arm
-        self.combo = AA.tree_combo(
-            arm, hand, ds, emb
-        )  # tail = dataset axis variant (aerial scene != tail; arctic is _artic)
+        self.floating = AF.on(arm)  # floating hand: no arm IK layer (augment.floating)
+        # tree world = core.floating.data_world_arm (an arm reads itself) · tail = dataset axis variant (aerial scene
+        #   != tail; arctic is _artic)
+        self.combo = AA.tree_combo(AF.tree_arm(arm), hand, ds, emb)
         self.spec = P.hand_spec_dir(hand)
         self.tree_name = P.tree_name(clip)
         self.trees_rel, self.wrist_rel, self.ik_rel, self.pl_rel = rel_layers(ds, self.combo, emb)
@@ -279,6 +281,8 @@ CANON_TREE_MUST = (
     "trajectory_ikrollout.npz",
     "body_positions.npz",
 )
+#: the floating hand's canonical must-files (no arm retime: no pre_rt sidecar; augment.floating)
+CANON_TREE_MUST_FLOATING = ("trajectory_kinematic.npz", "body_positions.npz")
 
 
 def canon_pairs(src: Src, shadow: Path, name: str) -> tuple[list[tuple[Path, Path]], list[str]]:
@@ -293,9 +297,10 @@ def canon_pairs(src: Src, shadow: Path, name: str) -> tuple[list[tuple[Path, Pat
         for f in sorted(t0.iterdir())
         if f.is_file() and not f.name.startswith(CONTACT_PREFIX)
     ]
-    miss += [str(t0 / fn) for fn in CANON_TREE_MUST if not (t0 / fn).is_file()]
+    fl = AF.on(src.arm)  # floating: no arm IK layer, no retime sidecar
+    miss += [str(t0 / fn) for fn in (CANON_TREE_MUST_FLOATING if fl else CANON_TREE_MUST) if not (t0 / fn).is_file()]
     for s in ("right", "left"):
-        for rel in (src.ik_rel[s], src.wrist_rel[s]):
+        for rel in (src.wrist_rel[s],) if fl else (src.ik_rel[s], src.wrist_rel[s]):
             d = src.main / rel
             fs = sorted(f for f in d.glob(f"{src.tree_name}.*") if f.is_file()) if d.is_dir() else []
             out += [(Path(shadow) / rel / (name + f.name[len(src.tree_name) :]), f) for f in fs]
@@ -335,7 +340,7 @@ def canon_variant(src: Src, shadow: Path) -> dict:
     how = {"fn": CANON_COPY_FN, "base": "canonical", "arm": "canon"}
     tdir, _ti = _variant_dir(shadow, src, name, rec, 0.0, None, how)
     for s in ("right", "left"):
-        for rel in (src.ik_rel[s], src.wrist_rel[s]):
+        for rel in (src.wrist_rel[s],) if AF.on(src.arm) else (src.ik_rel[s], src.wrist_rel[s]):
             shadow_dir(shadow, src.main, rel)
     ABR.clean_outputs(src, shadow, name)
     rec["alias"] = AB.alias_base(src, shadow, name)
@@ -343,6 +348,9 @@ def canon_variant(src: Src, shadow: Path) -> dict:
         if dst.is_symlink() or (dst.exists() and not dst.is_file()):
             raise SystemExit(f"{MARK} {dst} is not a real file place (canonical symlink: name clash)")
         shutil.copyfile(f, dst)
+    if AF.on(src.arm):  # floating length rule (no arm IK caches)
+        wd = {s: Path(shadow) / src.wrist_rel[s] for s in ("right", "left")}
+        return AF.length_record(rec, tdir, wd, name, {"copy": "canonical", "files": len(pairs), "xr": False})
     ikf = {s: Path(shadow) / src.ik_rel[s] / f"{name}.npz" for s in ("right", "left")}
     nr, nl, nq = SR.halfwrite_lengths(ikf["right"], ikf["left"], tdir / "0/trajectory_kinematic.npz")
     kin = np.load(tdir / "0/trajectory_kinematic.npz")

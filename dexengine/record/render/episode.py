@@ -46,6 +46,15 @@ from dexengine.record.session import runner as SR
 FPS = CC.ZEDM_CALIB["fps"][0]
 FIRST_WARMUP = 32  # first frame: the same count as the canonical replay render WARMUP_RENDERS (RTX time convergence)
 FRAME_RENDERS = 0  # extra renders per frame: 0 = one render per frame (100 -> 61 ms per frame)
+
+
+def first_warmup_renders() -> int:
+    """First-frame warmup renders (default FIRST_WARMUP=32; V05_FIRST_WARMUP=8 verified 0mm depth / >41 dB RGB after
+    20-render settle_load when reflections/GI/AO are off)."""
+    raw = os.environ.get("V05_FIRST_WARMUP", "").strip()
+    return max(0, int(raw)) if raw else FIRST_WARMUP
+
+
 VIDEOS = CC.videos()  # owner of the exo switch: render.cameras (default on = ("egoL", "egoR", "exo"))
 DEPTH_FILE = CW.DEPTH_FILE
 #: heavy render outputs (byte copies in the dataset): the stage-2 cache is reused only when all exist (record.bundle)
@@ -189,8 +198,7 @@ def _bind(S: Session, k: int, clip: str, path: str, tm: dict, hv: bool) -> dict:
     t = clk()
     dk = rig.desk_local(raw=True)
     st_r, body, boxes = BODY.apply(raw_env, binds, st, bool(rig.desk_dz), write_any, dk, reuse=S.body0)
-    if S.body0 is None:
-        S.body0 = body
+    S.body0 = body
     rig.body = body
     tm["body"] += clk() - t
     T["P"] = torch.from_numpy(np.ascontiguousarray(st_r)).to(S.dev)
@@ -216,6 +224,34 @@ def _bind(S: Session, k: int, clip: str, path: str, tm: dict, hv: bool) -> dict:
     return T
 
 
+def _fast_ego_cam_at(rig, binds, clip: str, exo):
+    """Cached per-step ego_left world pos from TRK._LAST_POSES + rig.rel (verified by 2-step oracle)."""
+    import numpy as np
+
+    if getattr(rig, "virtual", None) is not None:
+        ego0 = np.asarray(rig.pose("collect_ego_left")[0], float).copy()
+        return lambda _t: {"ego_left": ego0, "exo": exo}
+    lp = TRK._LAST_POSES
+    if lp is None or lp[0] != clip or not getattr(rig, "rel", None) or "collect_ego_left" not in rig.rel:
+        return None
+    rname = next((b.name for b in binds if b.asset is rig.robot), None)
+    pm = lp[2].get(rname) if rname else None
+    if pm is None or pm["body_pos"] is None or pm["body_quat"] is None:
+        return None
+    li, rel_T = rig.rel["collect_ego_left"]
+    rel_p = np.asarray(rel_T[:3, 3], dtype=np.float64)
+    bp, bq = pm["body_pos"], pm["body_quat"]
+    n_max = int(bp.shape[0])
+
+    def _at(t: int) -> dict | None:
+        if t < 0 or t >= n_max:
+            return None
+        R = rig._v054e_quat_to_mat(bq[t, li])
+        return {"ego_left": bp[t, li] + R @ rel_p, "exo": exo}
+
+    return _at
+
+
 def _load_scene_extras(S: Session, T: dict, clip: str, wshift: float, tm: dict) -> dict:
     """Apply extra objects, place all-object collision bodies, and verify frame-0 physics vs visual prims."""
     from dexengine.record.render import framing as CF
@@ -225,6 +261,8 @@ def _load_scene_extras(S: Session, T: dict, clip: str, wshift: float, tm: dict) 
 
     def cam_fn() -> dict:  # render camera world positions: head left eye (per step) · exo
         return {"ego_left": rig.pose("collect_ego_left")[0], "exo": exo}
+
+    cam_fn._v05_fast_at = _fast_ego_cam_at(rig, T["binds"], clip, exo)
 
     t = time.perf_counter()
     extras = EXV.apply(
@@ -258,9 +296,24 @@ def load_traj(
     if camera_only:
         IDLE.skipped(clip, "loaded only to fix the camera; this load is not drawn")
     elif clip not in S.idle:
-        S.idle[clip] = IDLE.measure(
-            raw_env, T["binds"], T["tf"], rig.desk_local(), [steps[0], steps[len(steps) // 2]], write, T["boxes"]
-        )
+        # [V054_IDLE_CACHE] Reuse exact idle-hand measurement across persist_kit jobs of the same trajectory
+        try:
+            _ist = os.stat(path)
+            _ikey = (clip, str(path), _ist.st_size, _ist.st_mtime_ns, int(bool(getattr(rig, "desk_dz", 0))))
+        except OSError:
+            _ikey = None
+        _ic = globals().setdefault("_V054_IDLE_CACHE", {})
+        if _ikey is not None and _ikey in _ic and os.environ.get("V05_CACHE_IDLE", "1") == "1":
+            S.idle[clip] = _ic[_ikey]
+            print(f"{IDLE.MARK} idle hand cached for {clip} (reused across looks)", flush=True)
+        else:
+            S.idle[clip] = IDLE.measure(
+                raw_env, T["binds"], T["tf"], rig.desk_local(), [steps[0], steps[len(steps) // 2]], write, T["boxes"]
+            )
+            if _ikey is not None:
+                if len(_ic) > 32:
+                    _ic.clear()
+                _ic[_ikey] = S.idle[clip]
     idle_kw = {} if camera_only else {"idle": S.idle[clip]}
     tm["idle"] += clk() - t
     write(0)
@@ -299,7 +352,7 @@ def probe_view(S: Session, k: int, clip: str, path: str) -> dict:
         )
     tm = dict.fromkeys(TM_KEYS, 0.0)
     t = time.perf_counter()
-    T = _bind(S, k, clip, path, tm, hv=False)
+    T = _bind(S, k, clip, path, tm, hv=True)  # [V054G_PROBE_HV_CACHE] fills TRACK_CACHE for partD/partR
     T["write"](0)
     ev = ego_view_meta(S.cal, RCL.check_view(S.rig, T["groups"]), T["grasp"])
     return dict(ev, probe_s=round(time.perf_counter() - t, 2))

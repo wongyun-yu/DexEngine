@@ -79,11 +79,35 @@ def enabled() -> bool:
 def robot_link_damping(linear: float, angular: float, arm_spec) -> tuple[float, float]:
     """Rigid-body damping of the ROBOT's links for the env cfg: unchanged with the ideal plant (``arm_spec`` is not
     read then), the plant's value with the identified one. Objects are spawned from their own cfgs and keep the
-    package constant either way."""
+    package constant either way.
+
+    The floating hand has no arm plant, but its hand links get exactly what they get on the arm body
+    (core.floating.BODY_ARM): that arm's identified plant damping when its config accepts this hand (the condition
+    under which the arm launch turns the plant on, sysid_default.identified), else unchanged. Physics parity with the
+    arm version — only the arm and the wrist drive differ."""
+    if getattr(arm_spec, "is_floating", False):
+        return _floating_hand_link_damping(linear, angular)
     if not enabled():
         return linear, angular
     d = float(load_config(config_path(arm_spec.name))["link_damping"])
     print(f"{MARK} robot link damping {linear}/{angular} -> {d}/{d} (objects unchanged)", flush=True)
+    return d, d
+
+
+def _floating_hand_link_damping(linear: float, angular: float) -> tuple[float, float]:
+    """Hand-link damping of the floating hand = the arm body's (BODY_ARM) for the same hand and plant profile."""
+    from dexengine.core.arms import active_hand_name  # noqa: PLC0415
+    from dexengine.core.floating import BODY_ARM  # noqa: PLC0415
+
+    if enabled():
+        raise ValueError(f"{MARK} {SWITCH}={mode()} on the floating hand: it has no arm plant (the hand links follow {BODY_ARM})")
+    hand = active_hand_name()
+    path = config_path(BODY_ARM)
+    if not (path.is_file() and ACP.hand_matches(load_config(path), hand)):
+        print(f"{MARK} floating hand links: {BODY_ARM} runs no identified plant with {hand} — damping {linear}/{angular}", flush=True)
+        return linear, angular
+    d = float(load_config(path)["link_damping"])
+    print(f"{MARK} floating hand links: damping {linear}/{angular} -> {d}/{d} ({BODY_ARM} identified plant, {path.name})", flush=True)
     return d, d
 
 

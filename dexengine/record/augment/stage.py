@@ -71,6 +71,7 @@ AUG_CODE_FILES = tuple(
         "judged",
         "judged_region",
         "speed_gate",
+        "floating",
         "bake",
         "bake_run",
         "bake_post",
@@ -284,7 +285,7 @@ def rollout(a, cell: dict, vj: Path, d: Path, shadow: Path, launch_args=()) -> t
         raise SystemExit(f"{MARK} rollout failed: {rd}/session.log")
     log = (rd / "session.log").read_text(errors="replace")
     probs = REC.log_problems(log)
-    if f"collect_record.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)" not in log:  # marker that the keep cap really applied
+    if f"dexengine.record.rollout.recorder.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)" not in log and f"collect_record.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)" not in log:
         probs.append(f"keep cap marker 'collect_record.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)' missing")
     if probs:
         raise SystemExit(f"{MARK} rollout record marker problems {probs}: {rd}/session.log")

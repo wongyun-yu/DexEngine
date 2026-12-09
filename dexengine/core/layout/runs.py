@@ -40,6 +40,8 @@ RUN_LAYERS: dict[str, str] = {
     # transfer lists <tag>.{txt,txt.canon,judge.txt,f0_failed.txt,paths}
     "run_lists": "overfit/hands/{hand}/lists",
     "run_ledger": "overfit/hands/{hand}/ledger",  # final ledger status_final_<axis>.tsv
+    # final ledger of the floating-hand world (DEXENGINE_ARM=floating): its adopted set is not the arm body's
+    "run_ledger_floating": "overfit/hands/{hand}/ledger_floating",
     # hand judge carry-over declaration (readers: fold · dexengine.placement.train_ready)
     # — if present, that hand is provisional (hand_provisional)
     "run_hand_carry": "overfit/hands/{hand}/ledger/hand_carry.tsv",

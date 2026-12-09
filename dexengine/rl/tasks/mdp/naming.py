@@ -342,7 +342,8 @@ def fh_palm_point_offset(asset, side: str):
     """The palm-point offset of ``DEXENGINE_FH_PALM_POINT`` (palm body frame · m) — None when off.
     The mode comes from the floating-hand plugin (``palm_point_mode()``: '' | 'arm_ee', it dies on any other value and
     on
-    the arm body); without the plugin it is off. The mount is the data-world arm's registered one (MOUNT_REGISTRY)."""
+    the arm body); without the plugin it is off. The mount is the body arm's registered one (floating.body_arm · MOUNT_REGISTRY)."""
+    from dexengine.core import floating as _fl
     from dexengine.rl.tasks import hooks
 
     fh = hooks.floating_hand()
@@ -352,7 +353,7 @@ def fh_palm_point_offset(asset, side: str):
     spec = _spec_on_side(asset, side)
     if spec is None:
         raise ValueError(f"{fh.PALM_POINT_ENV}: no HandSpec for side={side!r}")
-    m = _mount_for(spec.name, fh.data_world_arm(arm))
+    m = _mount_for(spec.name, _fl.body_arm(arm))  # the body arm's mount (floating.body_arm), not the data world
     t = m.ee_to_wrist_offset_for(side)
     q = m.ee_to_wrist_rot_left if side == "left" else m.ee_to_wrist_rot_right
     return tuple(-c for c in _quat_conj_rotate(q, t))

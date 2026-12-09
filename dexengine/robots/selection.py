@@ -372,9 +372,9 @@ def missing_robot_files(arm: str, hand: str, kind: str, merged) -> tuple[list[pa
     if not missing or not getattr(ARM_REGISTRY.get(arm), "is_floating", False):
         return missing, None
     how = (
-        f"build the floating-hand USD for hand {hand!r} first"
+        f"bake (GPU): HAND={hand} bash dexengine/rl/assets/build_floating_usd.sh"
         if kind == "usd"
-        else f"build the floating-hand URDF for hand {hand!r} first"
+        else f"generate: python -m dexengine.rl.assets.make_floating_urdf --hand {hand}"
     )
     return missing, (
         f"{_FH_MARK} the per-side split {kind.upper()} of floating hand {arm}_{hand} is missing: "
@@ -429,13 +429,13 @@ def combo_data_paths(arm_spec: ArmSpec | None, hand_spec: HandSpec | None) -> di
             "(arm, hand); there is no default pair."
         )
     arm, hand = arm_spec, hand_spec
-    # A floating hand reads the data world (trees, wrist tables, placement) of the arm body: the same clips, objects
-    # and wrist references with only the body swapped. Which arm's world is decided by floating.data_world_arm.
+    # A floating hand reads its own data world (trees, wrist tables, placement written by the floating Stage 2,
+    # placement.floating_anchor). Which world an arm reads is decided by floating.data_world_arm.
     _data_arm = data_world_arm(arm.name)
     if _data_arm != arm.name:
         print(
             f"{_FH_MARK} data world = trees · wrist tables (incl. placement) of {_data_arm}_{hand.name} — "
-            "only the body floats",
+            "the floating hand's own world (desk anchor, no arm stages)",
             flush=True,
         )
     combo = f"{_data_arm}_{hand.name}{os.environ.get('DEXENGINE_COMBO_VARIANT', '')}"

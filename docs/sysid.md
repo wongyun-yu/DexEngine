@@ -1,15 +1,16 @@
-# Realistic Robot and Hand Plants (`v0.4`)
+# Realistic Robot and Hand Plants (`v0.5.5`)
 
 DexEngine models realistic arm impedance control and per-hand finger drive dynamics in Stage 3 RL through two plant
 switches, `arm_plant` and `finger_plant`, both enabled automatically on training launches for all four supported
-RB-Y1 hand combinations (`wuji2`, `xhand_pro`, `dg5f_s`, `sharpa_wave`).
+RB-Y1 hand combinations (`wuji2`, `xhand_pro`, `dg5f_s`, `sharpa_wave`), and `finger_plant` on built-in floating-hand
+embodiments (`DEXENGINE_ARM=floating`).
 
 ## Overview
 
 | Component | Switch & default | Config file(s) | Source |
 |---|---|---|---|
-| RB-Y1 arm impedance plant | `arm_plant=real_impedance` (auto-default; `--set arm_plant=ideal` disables) | `configs/rl/arm_plant_rby1.yaml` | Output-shaft motor profiles (`armature`, Coulomb & viscous friction) from Rainbow Robotics [`rby1-sim-isaac`](https://github.com/RainbowRobotics/rby1-sim-isaac) (`src/motor_profiles.py`, Apache-2.0) + RB-Y1 30 Hz impedance command path |
-| 4-hand finger drives | `finger_plant=identified` (auto-default; `--set finger_plant=nominal` disables) | `configs/rl/finger_plant_{wuji2,xhand_pro,dg5f_s,sharpa_wave}.yaml` | Realistic `dt = 0.01 s`-stable damping (`Kd/Kp = 0.035 s`), rotor armature (`0.0005`), and per-joint Coulomb friction scaled to each hand's actuator stiffness |
+| RB-Y1 arm impedance plant | `arm_plant=real_impedance` (auto-default on `rby1`; `--set arm_plant=ideal` disables) | `configs/rl/arm_plant_rby1.yaml` | Output-shaft motor profiles (`armature`, Coulomb & viscous friction) from Rainbow Robotics [`rby1-sim-isaac`](https://github.com/RainbowRobotics/rby1-sim-isaac) (`src/motor_profiles.py`, Apache-2.0) + RB-Y1 30 Hz impedance command path |
+| 4-hand finger drives | `finger_plant=identified` (auto-default on `rby1` and `floating`; `--set finger_plant=nominal` disables) | `configs/rl/finger_plant_{wuji2,xhand_pro,dg5f_s,sharpa_wave}.yaml` | Realistic `dt = 0.01 s`-stable damping (`Kd/Kp = 0.035 s`), rotor armature (`0.0005`), and per-joint Coulomb friction scaled to each hand's actuator stiffness |
 | Arm-plant observation | `arm_plant_obs=1` (auto-default when `arm_plant=real_impedance`; `--set arm_plant_obs=0` disables) | — | Appends 35-dim per-arm token `[q - q_ref, qd, q_path - q, qd_path, q_cmd - q]` exposing joint lag and command-path state |
 | Contact friction | `HAND_FRICTION=1.0`, `OBJECT_FRICTION=1.0`, `FRICTION_DECAY=0` | `configs/rl/recipe.yaml` | Flat realistic `μ = 1.0` from step 0 with per-reset `train_narrow` object DR (`0.75–1.25×`) |
 
@@ -51,8 +52,8 @@ drive settings:
 ## Switches, reproducibility, and custom hardware plants
 
 - **Training launches (`scripts/stage3_rl.py`):** `dexengine/rl/launch/sysid_default.py` turns on
-  `arm_plant=real_impedance`, `finger_plant=identified`, and `arm_plant_obs=1` automatically and writes the resolved
-  values into `<exp_dir>/switches.json`.
+  `arm_plant=real_impedance` (arm embodiments), `finger_plant=identified`, and `arm_plant_obs=1` automatically and
+  writes the resolved values into `<exp_dir>/switches.json`.
 - **Judge, render, and replay:** pass `--switches-from <exp_dir>/switches.json` so evaluation and recording always run
   under the exact plant switches the checkpoint was trained with.
 - **Restoring ideal/nominal plants:** pass `--set arm_plant=ideal --set finger_plant=nominal` (and optionally

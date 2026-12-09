@@ -135,6 +135,11 @@ class Prefetch:
         _JOBS[:] = [t for _, t in jobs]
         sys.stdout.flush()
         sys.stderr.flush()
+        # [V054_GUARD_FREEZE] Freeze existing parent objects before fork to prevent Python GC COW page dirtying
+        import gc as _gc
+
+        _gc.collect()
+        _gc.freeze()
         self.n = n
         self.ex = ProcessPoolExecutor(
             n, mp_context=_mp.get_context("fork"), initializer=capacity.worker_init, initargs=p.initargs

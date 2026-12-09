@@ -266,9 +266,23 @@ def _check_dataset_and_side(parser, args_cli):
     _sd = os.path.abspath(args_cli.sequence_dir)
     if not os.path.isdir(_sd):
         parser.error(f"--sequence_dir does not exist: {_sd}")
-    _sd_seqs = sorted(
-        d for d in os.listdir(_sd) if os.path.isfile(os.path.join(_sd, d, "0", "trajectory_kinematic.npz"))
-    )
+    # [V054C_SEQDIR_CACHE] Cache 2,000+ clip dir scan in persist_kit RAM keyed by (_sd, st_mtime_ns)
+    _sd_cache = globals().setdefault("_V054C_SEQDIR_MAP", {})
+    try:
+        _sd_mt = os.stat(_sd).st_mtime_ns
+    except OSError:
+        _sd_mt = None
+    _sd_ck = (_sd, _sd_mt)
+    if _sd_mt is not None and _sd_ck in _sd_cache:
+        _sd_seqs = list(_sd_cache[_sd_ck])
+    else:
+        _sd_seqs = sorted(
+            d for d in os.listdir(_sd) if os.path.isfile(os.path.join(_sd, d, "0", "trajectory_kinematic.npz"))
+        )
+        if _sd_mt is not None and _sd_seqs:
+            if len(_sd_cache) > 16:
+                _sd_cache.clear()
+            _sd_cache[_sd_ck] = tuple(_sd_seqs)
     if not _sd_seqs:
         parser.error(f"--sequence_dir: no sequence dirs (<seq>/0/trajectory_kinematic.npz) under {_sd}")
     # Dataset axis: --dataset and DEXENGINE_DATASET must agree (combo_data_paths reads the env, the object

@@ -28,7 +28,7 @@ from pathlib import Path
 # This header uses the standard library only: session.launch imports it (host job tools read it with system python).
 
 PERSIST_MARK = "[COLLECT_PERSIST]"  # the worker marker (one owner; persist_kit and persist_guard import it)
-SERVER_TIMEOUT_S = 6 * 3600  # cap of one worker (the per-job cap is the caller's SESSION_TIMEOUT_S)
+SERVER_TIMEOUT_S = 24 * 3600  # cap of one worker (the per-job cap is the caller's SESSION_TIMEOUT_S)
 POLL_S = 0.1  # how often the caller looks for the end marker (costs POLL_S/2 per job)
 _SRV: dict = {}  # {queue: Popen}: workers this process started (for reaping)
 
@@ -59,6 +59,7 @@ def _server(tree: Path, gpu: str, q: Path) -> int:
         if pid := _alive(q):
             return pid
         (q / "server.rc").unlink(missing_ok=True)
+        (q / "STOP").unlink(missing_ok=True)
         owner = str(os.getpid())  # the worker ends when this process ends
         from dexengine.record.session.launch import isaac_cmd
 
@@ -163,7 +164,7 @@ def _start_off(q: Path, n: int, off0: int) -> int:
 
 
 def run(
-    tree: Path, gpu: str, args: list[str], log: Path, head: str = "", stall_s: float = 600.0, timeout_s: float = 2400.0
+    tree: Path, gpu: str, args: list[str], log: Path, head: str = "", stall_s: float = 600.0, timeout_s: float = 5400.0
 ) -> tuple[int, str]:
     """One render_clip session as a worker job -> (rc, the job's log text), the same shape as launch.run_once.
     rc: 0 = end marker · the worker rc (it died) · 124 = job cap exceeded; a stall (the worker log did not grow for
@@ -181,6 +182,7 @@ def run(
     }
     off0 = (q / "server.log").stat().st_size
     n = _submit(q, job)
+    _srv_retry = 0
     t0, size, t_grow, stalled = time.time(), -1, time.time(), ""
     while True:
         if (q / f"{n}.done").exists():
@@ -194,7 +196,20 @@ def run(
             if not (q / f"{n}.start").exists():  # the worker closed before taking this job: a new worker takes it
                 pid = _server(tree, gpu, q)
                 continue
-            rc, text = _server_rc(q), _slice(q, _start_off(q, n, off0), None)
+            rc = _server_rc(q)
+            if rc == 124 and _srv_retry < 1:
+                _srv_retry += 1
+                print(
+                    f"{PERSIST_MARK} server expired (rc=124) during job {n} {job['clip']}; "
+                    "restarting server & retrying",
+                    flush=True,
+                )
+                pid = _server(tree, gpu, q)
+                off0 = (q / "server.log").stat().st_size
+                n = _submit(q, job)
+                t0, size, t_grow, stalled = time.time(), -1, time.time(), ""
+                continue
+            text = _slice(q, _start_off(q, n, off0), None)
             break
         z = (q / "server.log").stat().st_size
         if z != size:

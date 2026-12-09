@@ -2,10 +2,10 @@
 
 The release registry knows the floating arm (``arms.FLOATING_ARM``), so any process that resolves a robot (mounts,
 robot selection, launch checks, bakes) must be able to answer the identity questions about it without Isaac Lab and
-without the experiment code: which hands have a floating body, its root body (= end effector), its mounts, which
-arm's data world it reads, and which merged asset a wrist drive mode loads. The physics of the floating body (wrist
-wrench, virtual-joint drive, anchors, reset event, inner action) is registered externally via ``DEXENGINE_PLUGINS`` and
-reaches the RL task through ``dexengine.rl.tasks.hooks``.
+without the RL body: which hands have a floating body, its root body (= end effector), its mounts, which arm's data
+world it reads, and which merged asset a wrist drive mode loads. The physics of the floating body (wrist wrench,
+virtual-joint drive, anchors, reset event, inner action) lives in ``dexengine.rl.tasks.floating_hand`` and reaches the
+RL task through ``dexengine.rl.tasks.hooks`` (registered automatically when the active arm is the floating hand).
 
 Environment: ``DEXENGINE_FH_WRIST`` ('' = wrench, the default | 'joint') selects the merged asset of the
 virtual-joint body; it is read in every process that resolves the floating robot files (launcher, bundle builder,
@@ -26,13 +26,18 @@ from dexengine.core.arms import FLOATING_ARM
 #: run-log marker: a run whose log lacks it is not a floating-hand run
 MARK = "[FLOATING_HAND]"
 #: The arm whose DATA world the floating hand reads — the trees (data/<ds>/trees/<arm>_<hand>/) and the wrist tables
-#: (precompute/…/wrist_poses_*) are combo products (placement dx·dy·yaw·dz baked for the arm's reach). The floating hand
-#: reads the rby1 world so that the same clips keep the same objects and the same wrist reference; only the body
-#: changes.
-DATA_WORLD_ARM = "rby1"
-#: hands with a floating body (mounts and baked assets exist); any other hand dies. To add one: bake its per-side URDF
-#: and USD, register (FLOATING_ARM, hand) in the mounts, then add it here.
-SUPPORTED_HANDS = ("sharpa_wave", "wuji2")
+#: (precompute/…/wrist_poses_*). Since v0.5.5 the floating hand has its own world (``floating_<hand>``), written by the
+#: floating branch of Stage 2 (``stage2_ground.sh --arm floating`` → ``dexengine.placement.floating_anchor``): the
+#: human demonstration with a desk under it, no arm placement search, arm IK or arm-limit retime.
+DATA_WORLD_ARM = FLOATING_ARM
+#: The arm body the floating hand is cut from and stands in for, invisibly: its combo URDF is the floating body's
+#: source (source_urdf), its mounts give the palm-point offset, and its canonical base pose supplies the scene's robot
+#: spot, head and cameras. Not a data-world question (DATA_WORLD_ARM).
+BODY_ARM = "rby1"
+#: hands with a floating body: the per-side URDF is cut by rule from the BODY_ARM combo (make_floating_urdf passes its
+#: checks) and the mounts follow from this tuple (identity_mounts). Any other hand dies. The USD bake is a GPU step
+#: (build_floating_usd.sh); a missing bake dies in dexengine.robots.selection with the bake command.
+SUPPORTED_HANDS = ("sharpa_wave", "wuji2", "xhand_pro", "dg5f_s")
 
 WRIST_DRIVE_ENV = "DEXENGINE_FH_WRIST"
 WRIST_DRIVES = ("wrench", "joint")
@@ -47,19 +52,25 @@ def is_floating(arm_name: str) -> bool:
 
 def data_world_arm(arm_name: str) -> str:
     """The arm whose data world (trees · wrist tables · sequence folder identity) this arm reads: DATA_WORLD_ARM for the
-    floating hand, itself otherwise."""
+    floating hand (its own world since v0.5.5), itself otherwise."""
     return DATA_WORLD_ARM if is_floating(arm_name) else arm_name
 
 
+def body_arm(arm_name: str) -> str:
+    """The arm whose body questions (base pose · robot spot · mounts · source URDF) this arm answers with: BODY_ARM
+    for the floating hand (the invisible RB-Y1 at its canonical base pose), itself otherwise."""
+    return BODY_ARM if is_floating(arm_name) else arm_name
+
+
 def source_urdf(hand: str) -> pathlib.Path:
-    """The floating body's source = the DATA_WORLD_ARM combo URDF of the sim body (arms.sim_body_variant — with the
+    """The floating body's source = the BODY_ARM combo URDF of the sim body (arms.sim_body_variant — with the
     hand's limit variant suffix, e.g. wuji2 ``_truncated``). Path rule owner:
     dexengine.robots.selection.combo_urdf_path (dies when missing). The per-side URDF generator and root_body read
     it."""
     from dexengine.core.arms import sim_body_variant  # noqa: PLC0415
     from dexengine.robots.selection import combo_urdf_path  # noqa: PLC0415 — selection imports this module
 
-    return combo_urdf_path(DATA_WORLD_ARM, hand, sim_body_variant(DATA_WORLD_ARM, hand))
+    return combo_urdf_path(BODY_ARM, hand, sim_body_variant(BODY_ARM, hand))
 
 
 @functools.cache
@@ -125,3 +136,21 @@ def vj_canon_path(canon) -> pathlib.Path:
 def mode_canon_path(canon) -> pathlib.Path:
     """The merged asset path for this process's wrist drive — the default (wrench) is unchanged."""
     return vj_canon_path(canon) if joint_drive() else pathlib.Path(canon)
+
+
+def active() -> bool:
+    """Is this process the floating hand (``DEXENGINE_ARM`` — dexengine.core.arms dies when unset)?"""
+    from dexengine.core.arms import active_arm_name  # noqa: PLC0415
+
+    return is_floating(active_arm_name())
+
+
+def require_supported_hand(hand_name: str) -> None:
+    """Die unless ``hand_name`` has a floating body (SUPPORTED_HANDS)."""
+    if hand_name not in SUPPORTED_HANDS:
+        raise RuntimeError(
+            f"{MARK} hand {hand_name!r} has no floating body (supported: {SUPPORTED_HANDS}). Generate its per-side "
+            f"URDF (python -m dexengine.rl.assets.make_floating_urdf --hand {hand_name}), bake it "
+            f"(HAND={hand_name} bash dexengine/rl/assets/build_floating_usd.sh), then add it to "
+            "dexengine.core.floating.SUPPORTED_HANDS (the mounts follow from it)."
+        )

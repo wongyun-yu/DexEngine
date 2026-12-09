@@ -177,8 +177,9 @@ def _check_usd_generation(
         spawn=sim_utils.UsdFileCfg(
             usd_path=usd_path,
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
-                # True only for the floating hand (the whole hand weightless); normal arms False
-                disable_gravity=arm.is_floating,
+                # gravity on every robot link, the floating hand included (physics parity with the arm version: the
+                # wrist wrench's load observer carries the hand's weight as the arm carries it)
+                disable_gravity=False,
                 max_depenetration_velocity=max_depenetration_velocity,
                 linear_damping=rigid_linear_damping,
                 angular_damping=rigid_angular_damping,
@@ -269,8 +270,8 @@ def _combo_actuators_and_articulation(
 
 def _floating_hand_joints(ImplicitActuatorCfg, hand, usd_path):
     """Floating hand: no arm joints, no arm actuators. The wrist is moved by external wrenches from the action term
-    (experiments/ablations/floating_hand/action.py) and the whole hand is weightless (disable_gravity below; the same as
-    the FlashCHORD whole-body gravcomp). Home of the values and rules = experiments/ablations/floating_hand/body.py.
+    (dexengine/rl/tasks/floating_hand/action.py). Gravity acts on the hand as on the arm body (physics parity since
+    v0.5.5); the wrench's load observer carries the weight. Home of the values and rules = dexengine/rl/tasks/floating_hand/body.py.
     """
     from dexengine.rl.tasks import hooks
 
@@ -301,7 +302,7 @@ def _floating_hand_joints(ImplicitActuatorCfg, hand, usd_path):
             flush=True,
         )
     print(
-        f"{_fh.MARK} body: 0 arm actuators · whole hand disable_gravity=True · merged USD place {usd_path} "
+        f"{_fh.MARK} body: 0 arm actuators · gravity on (as the arm body) · merged USD place {usd_path} "
         "(the split wiring swaps in the per-side free-root USDs, split_artic.split_usd_paths)",
         flush=True,
     )

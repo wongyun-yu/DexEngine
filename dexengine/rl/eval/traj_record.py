@@ -219,8 +219,14 @@ class TrajRecorder:
         self.warmup_batches: int | None = None  # set by the judge entry; begin_batch dies while unknown
         self.n_env = int(raw_env.num_envs)
         self.dev = torch.device(raw_env.device)
-        self.pin = self.dev.type == "cuda"  # pinned memory + non_blocking copy only on CUDA
+        self.pin = self.dev.type == "cuda"  # pinned staging + non_blocking DMA only on CUDA
         self.buf: torch.Tensor | None = None
+        self._stage: list[torch.Tensor] | None = None  # 2x [NE, W] double-buffered pinned DMA ring (~50 MB vs 20+ GB)
+        self._stage_ev: list | None = None
+        self._stage_pending: list[int | None] | None = None
+        self._warm_compact: bool = False
+        self._warm_idx: torch.Tensor | None = None
+        self._warm_sides: list[dict] | None = None
         self.rows: list[tuple] = []  # (clip, batch, env, warmup, valid, success, length, score)
         self.probe_batches: set[int] = set()  # batches the PARK probe stopped (mark_probe_cut): no judge episodes
         self.kept: dict[int, list] = {}  # clip → [(rank key, score, row_idx, states[L, D])] ascending, ≤ k_keep
@@ -255,17 +261,76 @@ class TrajRecorder:
         ]
         return torch.cat([s, *refs], dim=-1)
 
+    def _init_staging(self, width: int) -> None:
+        if not self.pin:
+            self._stage = self._stage_ev = self._stage_pending = None
+            return
+        cur = getattr(self, "_stage", None)
+        if cur is not None and cur[0].shape == (self.n_env, width):
+            self._stage_pending = [None, None]
+            return
+        self._stage = [torch.empty((self.n_env, width), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+        self._stage_ev = [torch.cuda.Event() for _ in range(2)]
+        self._stage_pending = [None, None]
+
+    def _flush_stage_slot(self, slot: int) -> None:
+        pend = getattr(self, "_stage_pending", None)
+        if not pend or pend[slot] is None:
+            return
+        self._stage_ev[slot].synchronize()
+        self.buf[pend[slot]].copy_(self._stage[slot])
+        pend[slot] = None
+
     def _capture(self, t: int) -> None:
-        if t >= self.buf.shape[0]:  # rare: an env outlived the clip length — grow the buffer
-            nb = torch.empty((int(t * 1.5) + 1, self.n_env, self.D), dtype=torch.float32, pin_memory=self.pin)
+        row = self._row()
+        if getattr(self, "_warm_compact", False):
+            row = row.index_select(-1, self._warm_idx)
+        w = int(row.shape[-1])
+        if t >= self.buf.shape[0]:  # rare: an env outlived the clip length — grow pageable host buffer
             self._sync()
+            nb = torch.empty((int(t * 1.5) + 1, self.n_env, w), dtype=torch.float32)
             nb[: self.buf.shape[0]].copy_(self.buf)
             self.buf = nb
-        self.buf[t].copy_(self._row(), non_blocking=self.pin)
+        if self.pin and getattr(self, "_stage", None) is not None:
+            slot = t & 1
+            self._flush_stage_slot(slot)
+            self._stage[slot].copy_(row, non_blocking=True)
+            self._stage_ev[slot].record()
+            self._stage_pending[slot] = t
+        else:
+            self.buf[t].copy_(row)
 
     def _sync(self) -> None:
         if self.pin:
+            if getattr(self, "_stage_pending", None) is not None:
+                self._flush_stage_slot(0)
+                self._flush_stage_slot(1)
             torch.cuda.synchronize(self.dev)
+
+    def _prepare_batch_buf(self, t_cap: int) -> None:
+        compact = self.warm and bool(self.sides) and os.environ.get("V05_COMPACT_WARMUP_BUF", "1") == "1"
+        if compact:
+            cols, remapped = [], []
+            for s in self.sides_cols():
+                o0 = len(cols)
+                cols.extend(range(s["obj_lo"], s["obj_lo"] + ROOT_W))
+                r0 = len(cols)
+                cols.extend(range(s["ref_lo"], s["ref_lo"] + ROOT_W))
+                remapped.append(dict(s, obj_lo=o0, ref_lo=r0))
+            self._warm_compact = True
+            self._warm_idx = torch.tensor(cols, dtype=torch.long, device=self.dev)
+            self._warm_sides = remapped
+            w = len(cols)
+        else:
+            self._warm_compact = False
+            self._warm_idx = self._warm_sides = None
+            w = self.D
+        if self.buf is None or self.buf.shape[0] < t_cap or self.buf.shape[2] != w:
+            self.buf = torch.empty((t_cap, self.n_env, w), dtype=torch.float32)
+        self._init_staging(w)
+
+    def _buf_sides_cols(self) -> list[dict]:
+        return self._warm_sides if getattr(self, "_warm_compact", False) else self.sides_cols()
 
     def begin_batch(self, batch_idx: int, clip_assignment: torch.Tensor, batch_size: int) -> None:
         """Right after the batch reset (s_0) — called after the judge loop's last reset()."""
@@ -292,8 +357,7 @@ class TrajRecorder:
         self.warm = self.b < int(self.warmup_batches)
         self.assign = clip_assignment.detach().to("cpu").long().numpy().copy()
         t_cap = int(self.traj_mgr.clip_lengths[: self.bs].max().item()) + 2
-        if self.buf is None or self.buf.shape[0] < t_cap:
-            self.buf = torch.empty((t_cap, self.n_env, self.D), dtype=torch.float32, pin_memory=self.pin)
+        self._prepare_batch_buf(t_cap)
         self.length = torch.full((self.n_env,), -1, dtype=torch.long, device=self.dev)
         self.early = torch.zeros(self.n_env, dtype=torch.bool, device=self.dev)
         self.t, self.probe_cut = 0, None  # probe_cut: the PARK probe's last cut of this batch (mark_probe_cut)
@@ -334,7 +398,7 @@ class TrajRecorder:
         cand = valid and not self.warm and self.probe_cut is None  # a probe batch has no judge episodes
         buf = self.buf.numpy()
         n_succ = n_kept = 0
-        sides = self.sides_cols()
+        sides = self._buf_sides_cols()
         for e in range(self.bs):
             if L[e] < 1:
                 raise RuntimeError(
@@ -364,7 +428,7 @@ class TrajRecorder:
         print(
             f"[TRAJ_REC] batch {self.b}{tag}: "
             f"episodes {self.bs} · successes {n_succ} · candidates updated {n_kept} · steps {self.t} · "
-            f"buffer {self.buf.shape[0]}×{self.n_env}×{self.D}",
+            f"buffer {self.buf.shape[0]}×{self.n_env}×{self.buf.shape[2]}",
             flush=True,
         )
 
@@ -416,6 +480,8 @@ class TrajRecorder:
             fb_row=np.array([x[2] for _c, x in fb], np.int64),
         )
         os.replace(tmp, self.out_path)
+        self.buf = None
+        self._stage = self._stage_ev = self._stage_pending = None
         sha = sha256_file(self.out_path)[:16]
         print(
             f"[TRAJ_REC] DONE {head} · file {self.out_path} sha256={sha} · "

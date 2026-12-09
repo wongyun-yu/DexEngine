@@ -69,7 +69,7 @@ PLAN_KEYS = ("clip", "out", "seq_dir", "seq_list", "trajs", "episodes", "round",
 #:           the file only (LookRun.adopt; 0 measure renders: ghost of the original object) · for augment the
 #:           original is loaded only for calibrate
 #: a plan beyond that (episodes > the session cap, a choice without per_look) dies at the session entry.
-PER_LOOK_PHASES = ("choose", "measure", "fixed")
+PER_LOOK_PHASES = ("choose", "choose_and_d", "measure", "fixed")  # [V054G_CHOOSE_AND_D]
 HEAD_PHASES = ("choose", "measure")
 
 
@@ -88,15 +88,31 @@ def zero_by_rule(text: str) -> bool:
     return f"{MARK} DONE episodes=0/0 " in text and any(ln.startswith(EPI.ORIG_FOV_MARK) for ln in lines)
 
 
+def _check_session_rule_episodes(path, d: dict, ph: str | None) -> None:
+    """Validate session-rule constraints on the episode list of a non-choice plan."""
+    rule = d.get("session_rule")
+    if rule == "same_look_d" and any(e["look"] != "D" for e in d["episodes"]):  # [V054_SLD_GUARD]
+        raise SystemExit(f"{MARK} plan {path}: same_look_d session must contain only look D episodes")
+    if rule == "per_traj_random":  # [V054F_PTR_GUARD]
+        if len({e["traj"] for e in d["episodes"]}) != 1 or any(e["look"] == "D" for e in d["episodes"]):
+            raise SystemExit(f"{MARK} plan {path}: per_traj_random must be 1 trajectory with random looks only")
+    if rule == "all_random" and any(e["look"] == "D" for e in d["episodes"]):  # [V054G_ALL_RANDOM_GUARD]
+        raise SystemExit(f"{MARK} plan {path}: all_random must contain random looks only")
+    if ph != "fixed" and any(e["look"] != "D" for e in d["episodes"]) and ph not in HEAD_PHASES:
+        raise SystemExit(
+            f"{MARK} plan {path}: a random look drawn in a per_look={ph!r} session; only fixed sessions "
+            "that read the head session's allow file (measure render ghost)"
+        )
+
+
 def load_plan(path) -> dict:
     """plan.json check: version, fields, original first, no name overlap, list = trajectory names, episode
     trajectories, looks. A mismatch dies."""
     from dexengine.core import paths as P
+    from dexengine.record import episodes as EPI
 
     d = json.loads(Path(path).read_text())
     miss = [k for k in PLAN_KEYS if k not in d]
-    from dexengine.record import episodes as EPI
-
     try:
         EPI.check_plan(d)
     except ValueError as e:
@@ -118,7 +134,7 @@ def load_plan(path) -> dict:
     if d.get("choose"):  # trajectory choice: the session picks, then fixes the episodes (episodes.plan n_choose)
         if d["episodes"] is not None or not isinstance(d["choose"].get("n"), int) or d["choose"]["n"] < 1:
             raise InputMissingError(f"{MARK} plan {path}: choose {d['choose']} but episodes already set or no n")
-        if ph != "choose":  # old one-session shape (choose and 15 episodes in one session)
+        if ph not in ("choose", "choose_and_d"):  # [V054G_CHOOSE_PH]
             raise SystemExit(
                 f"{MARK} plan {path}: a choice plan with per_look={ph!r}; a choice session is "
                 "per_look=choose (first episode only, every other look in a new session)"
@@ -138,11 +154,7 @@ def load_plan(path) -> dict:
             f"{MARK} plan {path}: {len(d['episodes'])} episodes in one session > {k}: "
             "a new session per look (render.clip.per_look)"
         )
-    if ph != "fixed" and any(e["look"] != "D" for e in d["episodes"]) and ph not in HEAD_PHASES:
-        raise SystemExit(
-            f"{MARK} plan {path}: a random look drawn in a per_look={ph!r} session; only fixed sessions "
-            "that read the head session's allow file (measure render ghost)"
-        )
+    _check_session_rule_episodes(path, d, ph)
     if RD.redraw_plan_problems(d):
         raise SystemExit(f"{MARK} plan {path}: {RD.redraw_plan_problems(d)}")
     return d
@@ -160,15 +172,16 @@ def cams_off(rig) -> dict:
     if rig.off is not None:
         return rig.off
     vm, rows = ViewportManager(), []
-    for k in OFF_KEYS:
+    off_keys = [k for k in OFF_KEYS if k in rig.cam_keys]  # = OFF_KEYS for an arm (floating: no head camera prim)
+    for k in off_keys:
         for rp in rig.cams[k].render_product_paths:
             tex = vm._hydra_textures.get(vm._context, rp).hydra_texture
             tex.updates_enabled = False
             if tex.updates_enabled is not False:
                 raise SystemExit(f"[COLLECT_CAM] {k} {rp} render-off read-back {tex.updates_enabled!r} != False")
             rows.append({"camera": k, "render_product": rp, "updates_enabled": False})
-    rig.active = [k for k in rig.active if k not in OFF_KEYS]
-    rig.off = {"cameras": list(OFF_KEYS), "render_products": rows, "active": list(rig.active)}
+    rig.active = [k for k in rig.active if k not in off_keys]
+    rig.off = {"cameras": list(off_keys), "render_products": rows, "active": list(rig.active)}
     print(
         f"{OFF_MARK} · render product {[r['render_product'] for r in rows]} · read-back updates_enabled=False · "
         f"updating {rig.active}",

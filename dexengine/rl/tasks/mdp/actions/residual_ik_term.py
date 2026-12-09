@@ -195,7 +195,7 @@ class ResidualArmIKAction(
         # The arm body never takes this branch.
         _fh_rb = hooks.floating_hand()
         if hooks.floating_active():
-            self._inner = hooks.get(hooks.FLOATING_HAND_ACTION)(inner_cfg, env)
+            self._inner = hooks.floating_hand_action()(inner_cfg, env)
         else:
             self._inner = ArmIKFingersPositionAction(inner_cfg, env)
 

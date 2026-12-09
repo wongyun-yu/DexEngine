@@ -120,8 +120,18 @@ def _render_sessions(prev, eps_plan, stamp, rfp, gone, clip, done, out, plan, ke
             RENDER_ONLY="replay",
             DEXENGINE_EXTRA_SLOTS=extra_slots_of(cell),
         )
-        C.dryrun(a.tree, tok, alias, out / "dryrun.out", cell["folder"])
-        dump = C.ref_dir(a.tree, main_r) / f"{alias}_{clip}_replay_render.log"
+        # [V054_DRYRUN_CACHE] Reuse identical replay dump across clips with same (cell_folder, seq_root, extra, gpu)
+        _es = extra_slots_of(cell)
+        _dkey = (str(cell["folder"]), str(seq_root), _es, str(main_r), str(a.gpu))
+        _dcache = globals().setdefault("_V054_DRYRUN_MAP", {})
+        _hit_dump = _dcache.get(_dkey)
+        if _hit_dump is not None and Path(_hit_dump).is_file():
+            dump = Path(_hit_dump)
+        else:
+            C.dryrun(a.tree, tok, alias, out / "dryrun.out", cell["folder"])
+            dump = C.ref_dir(a.tree, main_r) / f"{alias}_{clip}_replay_render.log"
+            if dump.is_file():
+                _dcache[_dkey] = str(dump)
         if not dump.is_file():
             raise InputMissingError(f"{MARK} {clip}: no original replay dump {dump}")
         args = ["--stage", "render_clip", "--dump", str(dump), "--seq-dir", str(seq_root)]
@@ -161,6 +171,16 @@ def _check_rendered(done, plan, out, clip):
     return eps_plan, choice
 
 
+def _seq_root_for(cell: dict, a, main_r: Path) -> Path:
+    # [V054_SYMLINK_SEQDIR] Handle host staging where data/<ds>/trees is a symlink outside a.main
+    _sd = Path(cell["seq_dir"])
+    try:
+        _rel = _sd.relative_to(a.main)
+    except ValueError:
+        _rel = _sd.resolve().relative_to(a.main)
+    return main_r / _rel
+
+
 def stage2_clip(a, cell: dict, clip: str, members: list[dict], rnd: str) -> tuple[list[dict], str | None]:
     """One clip, round rnd -> (episode store items (render_dir = <out>/<traj>/<look>), reason when there is nothing to
     draw | None). An episode the session left out dies. For the aug round members = [original (camera), variant
@@ -176,7 +196,7 @@ def stage2_clip(a, cell: dict, clip: str, members: list[dict], rnd: str) -> tupl
         raise SystemExit(f"{MARK} {clip}: round {rnd} with {len(members)} trajectories; orig has the original only")
     main_r = (a.out / SHADOW_REL) if len(members) > 1 and not cell.get("kin") else a.main  # aug with 0 candidates =
     #                                                        original place · kinematic = variant trees under a.main too
-    seq_root = main_r / Path(cell["seq_dir"]).resolve().relative_to(a.main)
+    seq_root = _seq_root_for(cell, a, main_r)
     key = members_key(members)
     out = a.out / ROOT_DIR / key / clip
     trajs, lsts, names = _member_trees(members, a, key, seq_root)
@@ -239,35 +259,145 @@ def stage2_clip(a, cell: dict, clip: str, members: list[dict], rnd: str) -> tupl
     ], why
 
 
+def _group_random_per_traj(r_eps: list[tuple[int, dict]]) -> list[tuple[str, str | None, list[tuple[int, dict]]]]:
+    by_traj: dict[str, list[tuple[int, dict]]] = {}
+    traj_order: list[str] = []
+    for i, ep in r_eps:
+        tr = ep["traj"]
+        if tr not in by_traj:
+            by_traj[tr] = []
+            traj_order.append(tr)
+        by_traj[tr].append((i, ep))
+    groups: list[tuple[str, str | None, list[tuple[int, dict]]]] = []
+    for ti, tr in enumerate(traj_order):
+        tlist = by_traj[tr]
+        for ci in range(0, len(tlist), 4):
+            chunk = tlist[ci : ci + 4]
+            if len(chunk) > 1:
+                groups.append((f"partR{ti}" if ci == 0 else f"partR{ti}_{ci // 4}", "per_traj_random", chunk))
+            else:
+                groups.append((f"part{chunk[0][0]}", None, chunk))
+    return groups
+
+
+def _group_episodes(todo: list[dict], d_drawn_in_head: bool) -> list[tuple[str, str | None, list[tuple[int, dict]]]]:
+    """Group remaining episodes into Look-D ('same_look_d') and random ('all_random' / 'per_traj_random') sessions."""
+    import os as _os
+
+    grp_d = _os.environ.get("V05_GROUP_LOOK_D", "1") == "1"
+    grp_r = _os.environ.get("V05_GROUP_RANDOM_PER_TRAJ", "1") == "1"
+    grp_r_all = _os.environ.get("V05_GROUP_ALL_RANDOM", "1") == "1"
+    if not (grp_d or grp_r or grp_r_all):
+        return [
+            (f"part{i}", None, [(i, ep)]) for i, ep in enumerate(todo) if not (d_drawn_in_head and ep["look"] == "D")
+        ]
+    groups: list[tuple[str, str | None, list[tuple[int, dict]]]] = []
+    d_eps = [] if d_drawn_in_head else [(i, ep) for i, ep in enumerate(todo) if ep["look"] == "D"]
+    r_eps = [(i, ep) for i, ep in enumerate(todo) if ep["look"] != "D"]
+    if grp_d and len(d_eps) > 1:
+        groups.append(("partD", "same_look_d", d_eps))
+    else:
+        groups.extend((f"part{i}", None, [(i, ep)]) for i, ep in d_eps)
+    if grp_r_all and len(r_eps) > 1:
+        for ci in range(0, len(r_eps), 16):
+            chunk = r_eps[ci : ci + 16]
+            if len(chunk) > 1:
+                groups.append(("partR_all" if ci == 0 else f"partR_all_{ci // 16}", "all_random", chunk))
+            else:
+                groups.append((f"part{chunk[0][0]}", None, chunk))
+    elif grp_r and r_eps:
+        groups.extend(_group_random_per_traj(r_eps))
+    else:
+        groups.extend((f"part{i}", None, [(i, ep)]) for i, ep in r_eps)
+    return groups
+
+
+def _redraw_grouped_look_d(run, out: Path, plan: dict, gep_list: list, g: dict) -> dict:
+    # Batch spare-card redraws across listed random episodes (1 session/wave), then handle remaining individually
+    g, handled = RD.redraw_grouped_random(run, out, plan, gep_list, g)
+    _new_eps = list(g["episodes"])
+    _redraws = list(g.get("redraw") or [])
+    _redraw_sess = int(g.get("redraw_sessions") or 0)
+    for _ei, _sub_e in enumerate(list(_new_eps)):
+        if _ei in handled:
+            continue
+        _rm = out / _sub_e["traj"] / _sub_e["look"] / "render_meta.json"
+        if _rm.is_file() and RD.ask(json.loads(_rm.read_text())) is not None:
+            _orig_idx, _orig_ep = gep_list[_ei]
+            _spp = dict(plan, episodes=[dict(_orig_ep, index=_orig_idx)], per_look="fixed")
+            _spp.pop("choose", None)
+            _sg = dict(g, episodes=[_sub_e], n=1, m=1)
+            _sg = RD.redraw_after(run, out, _spp, f"part{_orig_idx}", _sg)
+            if _sg.get("episodes"):
+                _new_eps[_ei] = _sg["episodes"][0]
+            _redraws.extend(_sg.get("redraw") or [])
+            _redraw_sess += int(_sg.get("redraw_sessions") or 0)
+    return dict(g, episodes=_new_eps, redraw=_redraws, redraw_sessions=_redraw_sess)
+
+
+def _run_head_session(run, out: Path, plan: dict, head: str) -> tuple[dict, list[dict], bool]:
+    import os as _os
+
+    from dexengine.record.looks import look_run as _LRN
+
+    head_ph = (
+        "choose_and_d"
+        if head == "choose" and _os.environ.get("V05_FUSE_CHOOSE_D", "1") == "1" and _LRN.allow_cache_hit(plan)
+        else head
+    )
+    g = run("head", dict(plan, per_look=head_ph))
+    todo = g.get("episodes_plan") or []
+    d_drawn = head_ph == "choose_and_d" and g.get("drawn_looks") == "D" and bool(g.get("episodes"))
+    if d_drawn:
+        d_gep = [(idx, ep) for idx, ep in enumerate(todo) if ep["look"] == "D"]
+        g = _redraw_grouped_look_d(run, out, plan, d_gep, g)
+    print(
+        f"{PER_LOOK_MARK} {plan['clip']} head {head_ph} · plan {len(todo)}"
+        + (f" · fused Look-D drawn {g.get('n')}/{g.get('m')}" if d_drawn else ""),
+        flush=True,
+    )
+    return g, todo, d_drawn
+
+
+def _group_label(grule: str | None, gep_list: list) -> str:
+    if grule == "same_look_d":
+        return f"{len(gep_list)}xD"
+    if grule == "all_random":
+        return f"all/{len(gep_list)}xR"
+    if grule == "per_traj_random":
+        return f"{gep_list[0][1]['traj']}/{len(gep_list)}xR"
+    return f"{gep_list[0][1]['traj']}/{gep_list[0][1]['look']}"
+
+
 def per_look(a, args: list, out: Path, plan: dict) -> dict:
-    """A new session per look (PER_LOOK_RULE: in one session an earlier look stayed as a 'ghost' in the RTX cache).
-    Sessions run in turn with
-    a plan copy per episode (episodes = [that episode + index], part_json) and the summaries are merged. Stops when
-    the first session finds the original off screen (empty episodes_plan). Head sessions (draw 0): aug =
-    per_look=choose (choice + allow) · orig random = measure (off screen + allow) -> _look/allow.json; the drawing
-    sessions (fixed) only read that file. Returns the merged render_clip.json (sessions, session_rule). Marker
-    [COLLECT_PER_LOOK]."""
+    """Run clip render sessions (fused choose_and_d + grouped Look-D / random sessions -> merged render_clip.json)."""
 
     def run(tag: str, pp: dict) -> dict:
         return _part(a, args, out, tag, pp)
 
     parts, todo = [], plan["episodes"]
     head = "choose" if plan.get("choose") else ("measure" if any(e["look"] != "D" for e in todo or []) else None)
-    if head:  # head session: choice and allow measurement (no episode drawn; _look/allow.json)
-        g = run("head", dict(plan, per_look=head))
-        todo = g.get("episodes_plan") or []
-        print(f"{PER_LOOK_MARK} {plan['clip']} head {head} · plan {len(todo)}", flush=True)
+    d_drawn = False
+    if head:
+        g, todo, d_drawn = _run_head_session(run, out, plan, head)
         parts.append(("head", g))
-    for i, ep in enumerate(todo):
-        pp = dict(plan, episodes=[dict(ep, index=i)], per_look="fixed")
+    _groups = _group_episodes(todo or [], d_drawn)
+    for gi, (gtag, grule, gep_list) in enumerate(_groups):
+        pp = dict(plan, episodes=[dict(ep, index=idx) for idx, ep in gep_list], per_look="fixed")
+        if grule is not None:
+            pp["session_rule"] = grule
         pp.pop("choose", None)
-        g = RD.redraw_after(run, out, pp, f"part{i}", run(f"part{i}", pp))
+        g = run(gtag, pp)
+        if len(gep_list) == 1:
+            g = RD.redraw_after(run, out, pp, gtag, g)
+        elif g.get("episodes"):
+            g = _redraw_grouped_look_d(run, out, plan, gep_list, g)
         print(
-            f"{PER_LOOK_MARK} {plan['clip']} session {i + 1}/{len(todo)} · {ep['traj']}/{ep['look']} · per_look "
-            f"fixed · drawn {g.get('n')}/{g.get('m')}",
+            f"{PER_LOOK_MARK} {plan['clip']} session {gi + 1}/{len(_groups)} · {_group_label(grule, gep_list)} · "
+            f"per_look fixed · drawn {g.get('n')}/{g.get('m')}",
             flush=True,
         )
-        parts.append((i, g))
+        parts.append((gep_list[0][0], g))
         if not g.get("episodes_plan"):
             break
     if not parts:
@@ -275,7 +405,9 @@ def per_look(a, args: list, out: Path, plan: dict) -> dict:
             f"{MARK} {plan['clip']}: a new session per look but 0 sessions (plan {len(plan['episodes'] or [])})"
         )
     first = parts[0][1]
-    eps = [dict(e, index=i) for i, g in parts for e in g["episodes"]]
+    _plan_idx = {(ep["traj"], ep["look"]): idx for idx, ep in enumerate(todo or [])}
+    eps = [dict(e, index=_plan_idx.get((e["traj"], e["look"]), i)) for i, g in parts for e in g["episodes"]]
+    eps.sort(key=lambda e: e["index"])
     kept = all(g.get("episodes_plan") for _, g in parts)
     m = dict(
         first,

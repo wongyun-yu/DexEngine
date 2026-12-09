@@ -123,10 +123,14 @@ def measure(raw_env, binds, tf, desk: dict, steps: list[int], write, boxes: dict
 
     import omni.usd
 
+    from dexengine.core.arms import active_arm_spec
     from dexengine.core.qpos_layout import SIDES  # owner of the side names
     from dexengine.record.render import body as BODY
     from dexengine.record.render import body_geom as BG
 
+    if active_arm_spec().is_floating:
+        print(f"{MARK} floating hand: no robot body to measure an idle hand against (body boxes empty)", flush=True)
+        return None
     active = {s["side"] for s in tf.meta["sides"]}
     robots = [b for b in binds if b.kind == "artic" and not b.name.startswith("object")]
     idle = [

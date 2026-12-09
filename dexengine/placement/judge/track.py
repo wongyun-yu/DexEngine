@@ -121,7 +121,7 @@ class TrackMixin:
         if not _nocoarse:
             q0.view(Ba, NS, nj)[:, 0] = torch.tensor(qdp_all[:, 0], dtype=DT, device=DEV)
         T0 = Tt_all[:, 0].repeat_interleave(NS, 0)
-        qs0, pe0, re0, _ = _ik._dls(T0, 60, 1e-2, 0.0, q0)
+        qs0, pe0, re0, _ = _ik._dls_fast(T0, 60, 1e-2, 0.0, q0, use_graph=False)
         ok0 = ((pe0 < 0.010) & (re0 < 8.0)).view(Ba, NS).cpu().numpy()
         qn0 = qs0.view(Ba, NS, nj).cpu().numpy()
         seeds = np.empty((Ba, _M, nj))
@@ -201,7 +201,7 @@ class TrackMixin:
             badb = bad[sel]
             prop = qdp_t[idx[sel], f_].unsqueeze(1).expand(-1, _M, -1)
             Q2 = torch.where(badb.unsqueeze(-1), prop, Q2)
-            Q2f, pe2, _, _ = _ik._dls(Tf[sel].repeat_interleave(_M, 0), 8, 1e-2, 0.0, Q2.reshape(-1, nj))
+            Q2f, pe2, _, _ = _ik._dls_fast(Tf[sel].repeat_interleave(_M, 0), 8, 1e-2, 0.0, Q2.reshape(-1, nj), use_graph=False)
             pe2v = pe2.view(len(nb), _M)
             imp = pe2v < pe_v[sel]
             if Qp is not None:  # a DP graft that breaks the branch must not be adopted
@@ -233,7 +233,7 @@ class TrackMixin:
                 q3 = torch.max(torch.min(q3, _ik.lo + _ik.rng_), _ik.lo)
             else:
                 q3 = _ik.lo + torch.rand(Ns2 * NS, nj, dtype=DT, device=DEV, generator=self._JGEN) * _ik.rng_
-            q3, pe3, re3, _ = _ik._dls(Tf[sel][nb2].repeat_interleave(NS, 0), 40, 1e-2, 0.0, q3)
+            q3, pe3, re3, _ = _ik._dls_fast(Tf[sel][nb2].repeat_interleave(NS, 0), 40, 1e-2, 0.0, q3, use_graph=False)
             v3 = ((pe3 < 0.010) & (re3 < 8.0)).view(Ns2, NS)
             q3v = q3.view(Ns2, NS, nj)
             pe3v = pe3.view(Ns2, NS)

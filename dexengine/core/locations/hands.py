@@ -72,7 +72,10 @@ def combo_for(hand: str, arm: str = "") -> str:
     `combo_ids()` (authority = MOUNT_REGISTRY); zero or two-plus candidates **die instead of inventing one**.
     """
     h = hand_id(hand)
-    pairs = {x: split_combo(x, ARM_IDS, HAND_IDS)[:2] for x in combo_ids()}  # the one combo parser — no endswith(_h)
+    # an arm named narrows over every registered pair (the floating hand included: floating_<hand>); no arm = the
+    # merged combos only, so a hand on an arm body and its floating body never compete for an unnamed arm
+    ids = registered_pair_ids() if arm else combo_ids()
+    pairs = {x: split_combo(x, ARM_IDS, HAND_IDS)[:2] for x in ids}  # the one combo parser — no endswith(_h)
     c = [x for x, (a, hx) in pairs.items() if hx == h and (not arm or a == arm)]
     if len(c) == 1:
         return c[0]
@@ -101,6 +104,13 @@ def combo_usd_relpath(combo: str) -> str:
     return f"full_robot_gen/{d}/{d}.usd"
 
 
+def registered_pair_ids() -> tuple[str, ...]:
+    """Every registered (arm, hand) pair id (`<arm>_<hand>`), the floating-hand pairs included (authority =
+    MOUNT_REGISTRY). combo_ids() is the merged-combo subset."""
+    reg = load_registry("mount_specs").MOUNT_REGISTRY
+    return tuple(sorted(f"{arm}_{hand}" for arm, hand in reg))
+
+
 def combo_ids() -> tuple[str, ...]:
     """Every registered combo (`<arm>_<hand>`). The authority is `dexengine.core.mounts.MOUNT_REGISTRY`.
 
@@ -109,7 +119,7 @@ def combo_ids() -> tuple[str, ...]:
 
     A floating-hand pair (dexengine.core.arms.FLOATING_ARM) is **not a merged combo**: the path that mounts a hand
     on an arm body and bakes one URDF·USD (scripts/build_robot_usd.py · the split generator) does not exist for it;
-    each side's free-root hand is baked separately (experiments/ablations/floating_hand/make_floating_urdf.py ·
+    each side's free-root hand is baked separately (dexengine/rl/assets/make_floating_urdf.py ·
     build_floating_usd.sh). So it is left out here — including it would make the default merged-bake list die on a
     URDF that does not exist.
     """

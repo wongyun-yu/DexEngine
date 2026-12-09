@@ -180,8 +180,8 @@ def _reuse_seed(P_ins, qr, ik, Tt, a, torch, DT, DEV):
     else:
         # Start the inserted span from the original first posture so it stays in the same valley.
         q_head = np.repeat(qr[0:1], P_ins, axis=0)
-        qh, _peh, _redh, _ = ik._dls(
-            Tt[:P_ins], a.final_iters, DLS_LAMBDA, 0.0, torch.tensor(q_head, dtype=DT, device=DEV)
+        qh, _peh, _redh, _ = ik._dls_fast(
+            Tt[:P_ins], a.final_iters, DLS_LAMBDA, 0.0, torch.tensor(q_head, dtype=DT, device=DEV), use_graph=False
         )
         q_seed = np.vstack([qh.cpu().numpy(), qr])
     return q_seed

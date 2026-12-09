@@ -363,11 +363,31 @@ class AugCells(AugCellsCanon):
                     "functions)"
                 )
         row = dict.fromkeys(range(len(cells)))
-        live = []
-        self._confirm_cells(cells, geo, J, ck, row, a, live)
         qs = {}
-        # FULL in slices of the anchor batch size (--max-checks), one after another — no pruning
-        self._track_live(live, a, J, row, geo, ck, qs)
+        _target_pass = int(os.environ.get("V05_POSEAUG_CELLS_TARGET_PASS", "0") or 0)
+        _wave_sz = max(64, int(os.environ.get("V05_POSEAUG_CELLS_WAVE", "80") or 80))
+        if _target_pass > 0 and len(cells) > 1:
+            # Evaluate k=0 (canonical) first, then waves of _wave_sz; stop clip immediately once target non-canon passes found!
+            _live0 = []
+            self._confirm_cells_idx([0], cells, geo, J, ck, row, a, _live0)
+            if _live0:
+                self._track_live(_live0, a, J, row, geo, ck, qs)
+            _n_nc_pass = 0
+            _idx = 1
+            while _idx < len(cells) and _n_nc_pass < _target_pass:
+                _w_end = min(len(cells), _idx + _wave_sz)
+                _w_live = []
+                self._confirm_cells_idx(list(range(_idx, _w_end)), cells, geo, J, ck, row, a, _w_live)
+                if _w_live:
+                    self._track_live(_w_live, a, J, row, geo, ck, qs)
+                _n_nc_pass = sum(1 for _k in range(1, _w_end) if row[_k] is not None and row[_k][0] == "pass")
+                _idx = _w_end
+            for _k in range(_idx, len(cells)):
+                row[_k] = ("gate", "early_stop", {})
+        else:
+            live = []
+            self._confirm_cells(cells, geo, J, ck, row, a, live)
+            self._track_live(live, a, J, row, geo, ck, qs)
         self._write_rows(cells, geo, row, qs, ck, J, jfp, by)
         n_ok = sum(1 for k in row if row[k][0] == "pass")
         self.n_cells += len(cells)
@@ -381,7 +401,11 @@ class AugCells(AugCellsCanon):
 
     def _confirm_cells(self, cells, geo, J, ck, row, a, live):
         """Per cell: inside the volume, then the DP confirm; survivors go to live, the rest get their row."""
-        for k, (c, g) in enumerate(zip(cells, geo, strict=True)):
+        return self._confirm_cells_idx(range(len(cells)), cells, geo, J, ck, row, a, live)
+
+    def _confirm_cells_idx(self, indices, cells, geo, J, ck, row, a, live):
+        for k in indices:
+            c, g = cells[k], geo[k]
             lay = next((z for z in J.DZ if float(z) == c[3]), None)
             if (
                 lay is None
@@ -417,8 +441,10 @@ class AugCells(AugCellsCanon):
 
     def _track_live(self, live, a, J, row, geo, ck, qs):
         """Full tracking of the live cells in groups of max_checks, under the guard prefetch; fills row and qs."""
-        for i in range(0, len(live), max(1, int(a.max_checks))):
-            grp = live[i : i + max(1, int(a.max_checks))]
+        _cb = int(os.environ.get("V05_POSEAUG_CONFIRM_BATCH", "128") or 128)
+        _step = _cb if _cb > 0 else max(1, int(a.max_checks))
+        for i in range(0, len(live), _step):
+            grp = live[i : i + _step]
             res = J.track_full_multi([it for _k, it in grp])
             gj = [
                 (it["dzm"], q_, J.cand_place(it))

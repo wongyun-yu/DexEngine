@@ -49,10 +49,16 @@ EPISODES_PER_SESSION = 1
 
 
 def episodes_per_session(rule: str | None) -> int:
-    """The plan's session_rule -> episodes one render session draws (only None: a new session per look)."""
+    """[V054F_PER_TRAJ_RANDOM] Allow Look-D grouping ('same_look_d') and per-traj 4-look random grouping."""
     if rule is None:
         return EPISODES_PER_SESSION
-    raise ValueError(f"session_rule={rule!r} — only None")
+    if rule == "same_look_d":
+        return 16
+    if rule == "per_traj_random":
+        return 4
+    if rule == "all_random":  # [V054G_ALL_RANDOM]
+        return 16
+    raise ValueError(f"session_rule={rule!r} — only None, 'same_look_d', 'per_traj_random', or 'all_random'")
 
 
 CHOOSE_RULE = "grasp_visible_first_aug_only"

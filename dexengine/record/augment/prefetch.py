@@ -95,7 +95,12 @@ def start(jobs: list[tuple], fn, per_job: int) -> int:
     if not jobs:
         return 0
     c = pool_sizes()["share"]
-    p = capacity.plan(STEP, len(jobs), share=max(1, c // max(1, per_job)))  # cap WIDTH (NEEDS)
+    # [V054_PREFETCH_CONC] Allow overlapping 2 clips (V05_PREFETCH_CONCURRENT) to hide per-clip wave stragglers
+    _ov = int(os.environ.get("V05_PREFETCH_CONCURRENT", "2") or "0")
+    _eff_share = max(1, c // max(1, per_job))
+    if _ov > 1 and c >= 2:
+        _eff_share = max(_eff_share, min(_ov, len(jobs)))
+    p = capacity.plan(STEP, len(jobs), share=_eff_share)  # cap WIDTH (NEEDS)
     n = p.workers
     print(p.line(), file=sys.stderr, flush=True)
     _POOL = ThreadPoolExecutor(max_workers=n, thread_name_prefix="aug_gen")

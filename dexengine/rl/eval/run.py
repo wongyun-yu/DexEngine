@@ -154,6 +154,27 @@ def _run_in_env(_eval_cfg_overrides, _eval_train_parity, checkpoint_path, gym_id
     wrapped.close()
 
 
+def _kr_skip_result(raw_env):
+    # [V054_SKIP_KR_PPO] Under --kinematic_replay --record_session, policy_fn is never called;
+    # skip throwaway YAML/PPO/skrl Runner construction on every episode session!
+    if not (
+        getattr(args_cli, "record_session", False)
+        and getattr(args_cli, "kinematic_replay", False)
+        and not getattr(args_cli, "dual_eval", 0)
+        and os.environ.get("DEXENGINE_CONTACT_AUDIT") != "1"
+    ):
+        return None
+    print("  [KR] --kinematic_replay -> policy not used, PPO/Runner build skipped (v0.5.4)", flush=True)
+    if hasattr(raw_env, "trajectory_manager"):
+        raw_env.trajectory_manager.schedule_progress = float(args_cli.eval_threshold_progress)
+        if bool(getattr(args_cli, "rsi_enable", 0)):
+            raw_env.trajectory_manager.rsi_fraction = float(getattr(args_cli, "rsi_target_fraction", 1.0))
+            raw_env.trajectory_manager.rsi_lo_frac = float(getattr(args_cli, "rsi_lo_frac", 0.0))
+            raw_env.trajectory_manager.rsi_hi_frac = float(getattr(args_cli, "rsi_hi_frac", 1.0))
+    traj_mgr = raw_env.trajectory_manager
+    return traj_mgr._loader.sequence_names, traj_mgr.num_clips, None, traj_mgr
+
+
 def _apply_hand_friction(checkpoint_path, raw_env, wrapped):
     """Hand friction override (--hand_friction): set the robot collision friction."""
     # Hand friction override (--hand_friction): set robot collision friction (default = USD-baked).
@@ -174,6 +195,9 @@ def _apply_hand_friction(checkpoint_path, raw_env, wrapped):
             sys.stderr.flush()
             os._exit(0)  # hard exit: simulation_app.close() deadlocks on a started env
 
+    if (_kr := _kr_skip_result(raw_env)) is not None:
+        return _kr
+
     # Load the PPO config and create runner
     agent_cfg = load_agent_yaml()
     agent_cfg["trainer"]["close_environment_at_exit"] = False
@@ -193,10 +217,10 @@ def _apply_hand_friction(checkpoint_path, raw_env, wrapped):
     policy_model = agent.policy
 
     def policy_fn(obs_tensor):
-        with torch.no_grad():
+        with torch.inference_mode():
             normed = preprocessor(obs_tensor)
             mu, _, _ = policy_model.compute({"states": normed}, role="policy")
-            return mu
+        return mu.clone()
 
     print("  [Eval] policy_fn: deterministic mu (matches frozen_eval_snapshot semantics)")
 

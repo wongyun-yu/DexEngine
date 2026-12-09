@@ -329,22 +329,31 @@ def dist(meta: dict) -> float:
     return max(0.0, R["floor"] - y) if lk["name"] == "D" else max(0.0, R["floor"] - y, y - R["ceiling"])
 
 
-def redraw_plan_problems(plan: dict) -> list[str]:
-    """The session plan's redraw field: a fixed session, one episode, and a kind that matches the look."""
-    rq = plan.get("redraw")
-    if rq is None:
-        return []
-    eps = plan.get("episodes") or []
+def _check_redraw_req(rq: dict, look_name: str) -> list[str]:
     bad = []
-    if plan.get("per_look") != "fixed" or len(eps) != 1:
-        bad.append(f"redraw needs a fixed session with one episode ({plan.get('per_look')!r} · {len(eps)})")
-    elif rq.get("kind") not in REDRAW_KINDS or (rq["kind"] == "d_ev") != (eps[0]["look"] == "D"):
-        bad.append(f"redraw kind {rq.get('kind')!r} <-> look {eps[0]['look']!r} (look D = d_ev, random = spare)")
+    if rq.get("kind") not in REDRAW_KINDS or (rq["kind"] == "d_ev") != (look_name == "D"):
+        bad.append(f"redraw kind {rq.get('kind')!r} <-> look {look_name!r} (look D = d_ev, random = spare)")
     elif rq["kind"] == "spare" and not 0 <= int(rq["k"]) < int(LOOK_REV["random_tries"]):
         bad.append(f"spare card {rq['k']} outside 0–{LOOK_REV['random_tries'] - 1}")
     elif rq["kind"] == "d_ev" and not LOOK_REV["d_ev"] < float(rq["d_ev"]) <= LOOK_REV["d_ev_max"]:
         bad.append(f"exposure +{rq['d_ev']} stops outside ({LOOK_REV['d_ev']}, {LOOK_REV['d_ev_max']}]")
     return bad
+
+
+def redraw_plan_problems(plan: dict) -> list[str]:
+    """The session plan's redraw field: single-episode fixed session, or per-episode spare redraws in all_random."""
+    eps = plan.get("episodes") or []
+    rq = plan.get("redraw")
+    if rq is not None:
+        if plan.get("per_look") != "fixed" or len(eps) != 1:
+            return [f"redraw needs a fixed session with one episode ({plan.get('per_look')!r} · {len(eps)})"]
+        return _check_redraw_req(rq, eps[0]["look"])
+    ep_rqs = [(e["look"], e["redraw"]) for e in eps if isinstance(e.get("redraw"), dict)]
+    if not ep_rqs:
+        return []
+    if plan.get("per_look") != "fixed" or plan.get("session_rule") != "all_random":
+        return [f"per-episode redraw needs fixed all_random ({plan.get('per_look')!r} · {plan.get('session_rule')!r})"]
+    return [msg for lk, r in ep_rqs for msg in _check_redraw_req(r, lk)]
 
 
 def _park(out: Path, ep: dict, rnd: Path, j: int) -> Path:
@@ -460,6 +469,142 @@ def redraw_after(run, out: Path, pp: dict, tag: str, g: dict) -> dict:
         "exhausted": tries[best]["dist"] > 0,
     }
     return dict(sums[best], redraw=[rec], redraw_sessions=last)
+
+
+def _finalize_batched_item(run, out: Path, plan: dict, st: dict) -> tuple[dict, dict, int]:
+    """Select the winning attempt for one batched redraw item (handling early-abort full redraw if needed)."""
+    ep, d, rnd, tries, ep_rows = st["ep"], st["d"], st["rnd"], st["tries"], st["ep_rows"]
+    best = min(range(len(tries)), key=lambda k: (tries[k]["dist"], k))
+    last = len(tries) - 1
+    extra_sess = 0
+    if tries[best]["aborted"]:
+        spp = dict(plan, episodes=[dict(ep, index=st["orig_idx"])], per_look="fixed")
+        spp.pop("choose", None)
+        sums = [{"episodes": [er]} for er in ep_rows]
+        best = _redraw_full_best(run, out, spp, f"part{st['orig_idx']}", ep, rnd, tries, sums, best)
+        ep_rows.append(sums[-1]["episodes"][0])
+        last = len(tries) - 1
+        extra_sess = 1
+    elif best != last:
+        _park(out, ep, rnd, last)
+        (rnd / f"try{best}").rename(d)
+    why = (
+        "in range"
+        if tries[best]["dist"] == 0
+        else f"out of range to the end → closest (distance {tries[best]['dist']:.1f})"
+    )
+    print(f"{REDRAW_MARK} decision {ep['traj']}/{ep['look']} · attempts {last} · kept try {best} · {why}", flush=True)
+    rec = {
+        "traj": ep["traj"],
+        "look": ep["look"],
+        "tries": tries,
+        "kept": best,
+        "why": why,
+        "rule": LOOK_REV["name"],
+        "at": str(rnd),
+        "exhausted": tries[best]["dist"] > 0,
+    }
+    return ep_rows[best], rec, extra_sess
+
+
+def _run_batched_wave(run, out: Path, plan: dict, active: list[dict], j: int) -> None:
+    """Run one batched all_random spare-card wave (attempt j) across all still-out-of-range episodes."""
+    for st in active:
+        _park(out, st["ep"], st["rnd"], j - 1)
+    tag = f"redraw_r{j}" if len(active) > 1 else f"part{active[0]['orig_idx']}.r{j}"
+    if len(active) > 1:
+        eps_arg = [dict(st["ep"], index=st["orig_idx"], redraw=dict(st["rq"], attempt=j)) for st in active]
+        pp = dict(plan, episodes=eps_arg, per_look="fixed", session_rule="all_random")
+    else:
+        st0 = active[0]
+        pp = dict(
+            plan, episodes=[dict(st0["ep"], index=st0["orig_idx"])], per_look="fixed", redraw=dict(st0["rq"], attempt=j)
+        )
+    pp.pop("choose", None)
+    wg = run(tag, pp)
+    by_key = {(e["traj"], e["look"]): e for e in wg.get("episodes") or []}
+    for st in active:
+        ep, rq = st["ep"], st["rq"]
+        meta = json.loads((st["d"] / "render_meta.json").read_text())
+        st["ep_rows"].append(by_key.get((ep["traj"], ep["look"]), st["ep_rows"][-1]))
+        st["tries"].append(
+            {
+                "j": j,
+                "req": rq,
+                "luma": _look(meta)["measured"]["luma_mean"],
+                "dist": dist(meta),
+                "tag": tag,
+                "aborted": bool(meta.get("probe_aborted")),
+            }
+        )
+        print(
+            f"{REDRAW_MARK} try {j} {ep['traj']}/{ep['look']} · {rq['kind']} {rq.get('k')} · "
+            f"luma {st['tries'][-1]['luma']} · {'in range' if st['tries'][-1]['dist'] == 0 else 'out of range'}",
+            flush=True,
+        )
+        st["rq"] = {"kind": "spare", "k": j} if j < int(LOOK_REV["random_tries"]) else None
+
+
+def redraw_grouped_random(run, out: Path, plan: dict, gep_list: list, g: dict) -> tuple[dict, set[int]]:
+    """Batch spare-card redraws across listed random episodes in a grouped session (1 session per attempt wave)."""
+    if os.environ.get("V05_BATCH_REDRAW", "1") != "1":
+        return g, set()
+    new_eps = list(g["episodes"])
+    items = []
+    for ei, sub_e in enumerate(new_eps):
+        orig_idx, orig_ep = gep_list[ei]
+        d = out / sub_e["traj"] / sub_e["look"]
+        rm = d / "render_meta.json"
+        if not rm.is_file():
+            continue
+        meta = json.loads(rm.read_text())
+        rq = ask(meta)
+        if rq is None or rq.get("kind") != "spare":
+            continue
+        par = out / REDRAW_DIR / sub_e["traj"] / sub_e["look"]
+        rnd = par / f"round{len(list(par.glob('round*')))}"
+        items.append(
+            {
+                "ei": ei,
+                "orig_idx": orig_idx,
+                "ep": dict(orig_ep, traj=sub_e["traj"], look=sub_e["look"]),
+                "d": d,
+                "rnd": rnd,
+                "rq": rq,
+                "ep_rows": [sub_e],
+                "tries": [
+                    {
+                        "j": 0,
+                        "req": None,
+                        "luma": _look(meta)["measured"]["luma_mean"],
+                        "dist": dist(meta),
+                        "tag": f"part{orig_idx}",
+                        "aborted": bool(meta.get("probe_aborted")),
+                    }
+                ],
+            }
+        )
+    if len(items) < 2:
+        return g, set()
+    waves = 0
+    for j in range(1, int(LOOK_REV["random_tries"]) + 1):
+        active = [st for st in items if st["rq"] is not None and st["tries"][-1]["dist"] > 0]
+        if not active:
+            break
+        _run_batched_wave(run, out, plan, active, j)
+        waves += 1
+    redraws = list(g.get("redraw") or [])
+    extra_sess = 0
+    handled = set()
+    for st in items:
+        win_row, rec, es = _finalize_batched_item(run, out, plan, st)
+        new_eps[st["ei"]] = win_row
+        redraws.append(rec)
+        extra_sess += es
+        handled.add(st["ei"])
+    return dict(
+        g, episodes=new_eps, redraw=redraws, redraw_sessions=int(g.get("redraw_sessions") or 0) + waves + extra_sess
+    ), handled
 
 
 def redraw_problems(out: Path, got: dict) -> list[str]:

@@ -26,16 +26,18 @@ def _adopted(path: str) -> list[str]:
 # it (never picked from the combo).
 
 
-def ledger_roster(hand: str, dataset: str, emb: str, variant: str = "", root=None) -> tuple[Path, list[str]]:
-    """The one folded ledger of hand `hand` on axis ledger_key(dataset, emb, variant) and its adopted clips.
-    ValueError unless there is exactly one."""
+def ledger_roster(
+    hand: str, dataset: str, emb: str, variant: str = "", root=None, *, floating: bool = False
+) -> tuple[Path, list[str]]:
+    """The one folded ledger of hand `hand` on axis ledger_key(dataset, emb, variant) and its adopted clips — the
+    floating-hand world's own ledger when `floating`. ValueError unless there is exactly one."""
     key = _RR.ledger_key(dataset, emb, variant)
-    files = _RR.ledger_files(key, hand, root=root)
+    files = _RR.ledger_files(key, hand, root=root, floating=floating)
     if len(files) != 1:
         raise ValueError(
             f"hand {hand} · axis {key}: {len(files)} folded ledgers (place "
-            f"{_RR.ledger_file(key, hand, root=root)}) — no roster. For a frozen-generation combo name "
-            f"its named source (DEXENGINE_ROSTER, registered: "
+            f"{_RR.ledger_file(key, hand, root=root, floating=floating)}) — no roster. "
+            f"For a frozen-generation combo name its named source (DEXENGINE_ROSTER, registered: "
             f"{', '.join(sorted(_P.data_layout.NAMED_ROSTERS))})"
         )
     return files[0], _adopted(str(files[0]))
@@ -68,9 +70,21 @@ def _outside(names, allowed, what: str) -> None:
         raise ValueError(f"{what} {len(bad)}: {', '.join(bad[:10])}{' …' if len(bad) > 10 else ''}")
 
 
+def _combo_is_floating(combo: str) -> bool:
+    """Whether the combo's body is the floating hand (its roster is the floating world's ledger) — by the arm registry,
+    never by the name's spelling."""
+    from dexengine.core.arms import ARM_REGISTRY  # noqa: PLC0415
+    from dexengine.core.hands import HAND_REGISTRY  # noqa: PLC0415
+
+    arm = _P.split_combo(combo, ARM_REGISTRY.keys(), HAND_REGISTRY.keys())[0]
+    return bool(ARM_REGISTRY[arm].floating)
+
+
+_V054C_ROSTER_SRC_CACHE: dict = {}  # [V054C_ROSTER_CACHE]
+
+
 def _roster_source(source, combo, dataset, emb, hand, variant, root):
-    """Clips of the roster source — a named roster (its combo/dataset/emb must match) or the hand's ledger — with its
-    label and ledger file hashes."""
+    """Clips of the roster source — cached in RAM by ledger file (size, mtime_ns) across persist_kit jobs."""
     if source:
         files, clips, spec = named_roster(source)
         got = (combo, dataset, emb)
@@ -78,9 +92,28 @@ def _roster_source(source, combo, dataset, emb, hand, variant, root):
         if got != want:
             raise ValueError(f"roster source {source} is for (combo, dataset, emb) = {want} — this run is {got}")
         src, ledgers = f"named:{source}", [(str(f), sha256_file(f)) for f in files]
-    else:
-        lp, clips = ledger_roster(hand, dataset, emb, variant, root=root)
-        src, ledgers = f"ledger:{lp}", [(str(lp), sha256_file(lp))]
+        return clips, src, ledgers
+    is_fl = _combo_is_floating(combo)
+    key = _RR.ledger_key(dataset, emb, variant)
+    files = _RR.ledger_files(key, hand, root=root, floating=is_fl)
+    if len(files) != 1:
+        lp, clips = ledger_roster(hand, dataset, emb, variant, root=root, floating=is_fl)
+        return clips, f"ledger:{lp}", [(str(lp), sha256_file(lp))]
+    lp = files[0]
+    try:
+        st = os.stat(lp)
+        ck = (str(lp), st.st_size, st.st_mtime_ns)
+    except OSError:
+        ck = None
+    if ck is not None and ck in _V054C_ROSTER_SRC_CACHE:
+        c_clips, c_src, c_led = _V054C_ROSTER_SRC_CACHE[ck]
+        return list(c_clips), c_src, list(c_led)
+    clips = _adopted(str(lp))
+    src, ledgers = f"ledger:{lp}", [(str(lp), sha256_file(lp))]
+    if ck is not None:
+        if len(_V054C_ROSTER_SRC_CACHE) > 32:
+            _V054C_ROSTER_SRC_CACHE.clear()
+        _V054C_ROSTER_SRC_CACHE[ck] = (tuple(clips), src, tuple(ledgers))
     return clips, src, ledgers
 
 

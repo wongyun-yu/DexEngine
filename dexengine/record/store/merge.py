@@ -48,6 +48,7 @@ from dexengine.core.errors import input_missing
 from dexengine.record import driver_check as PC
 from dexengine.record import episodes as EPI
 from dexengine.record import piece as CP
+from dexengine.record.store import embodiment as SE
 from dexengine.record.store import form as FM
 from dexengine.record.store import lerobot as CL
 from dexengine.record.store import merge_check as MC
@@ -410,6 +411,9 @@ def merge_piece(final_dir: Path, piece_dataset: Path, piece_id: str, measured: d
     if (final / JOURNAL).exists() and (j := undo(final)):
         say(f"recovered — undid the interrupted merge of {j['piece_id']}")
     MC.check_names(final, cur := read_head(final), pc["info"])
+    SE.check_final(final, pc["info"])  # floating finals are named apart from arm finals (dataset_name)
+    if cur:
+        SE.check_same(cur["info"], pc["info"], f"merge {piece} into {final}")
     idx = index_open(final, cur["info"]) if cur else index_empty()
     if hit := idx["pieces"].get(piece_id):
         if hit[0] != pc["sha"]:

@@ -72,6 +72,7 @@ from dexengine.core import paths as P  # noqa: E402
 from dexengine.record.augment import bake as AB  # noqa: E402
 from dexengine.record.augment import bake_post as ABP  # noqa: E402
 from dexengine.record.augment import bake_run as ABR  # noqa: E402
+from dexengine.record.augment import floating as AF  # noqa: E402
 from dexengine.record.augment import judged as AJ  # noqa: E402
 from dexengine.record.augment import policy as AP  # noqa: E402
 from dexengine.record.augment import speed_gate as SPG  # noqa: E402  (gate speed rule of variants)
@@ -95,13 +96,16 @@ def after_bake(src: Src, shadow: Path, recs: list) -> None:
         if r["status"] != "baked":
             continue
         r["contacts"] = ABP.remap_contacts(src, troot / r["name"])
-        qs = {
-            s: np.asarray(
-                np.load(Path(shadow) / src.ik_rel[s] / f"{r['name']}.npz")["arm_joint_positions_all"], np.float64
-            )
-            for s in src.active
-        }
-        ok, why, r["speed"] = SPG.speed(src, troot / r["name"], qs)
+        if AF.on(src.arm):  # floating: fingers + wrist speed invariance (augment.floating.speed)
+            ok, why, r["speed"] = AF.speed(src, shadow, r["name"])
+        else:
+            qs = {
+                s: np.asarray(
+                    np.load(Path(shadow) / src.ik_rel[s] / f"{r['name']}.npz")["arm_joint_positions_all"], np.float64
+                )
+                for s in src.active
+            }
+            ok, why, r["speed"] = SPG.speed(src, troot / r["name"], qs)
         r.update({"status": "ok"} if ok else {"status": "reject", "why": "speed", "detail": why})
         # the one pv00 check (the copy check; replacing this call replaces the check)
         if r["k"] == 0 and r["status"] == "ok":
@@ -197,16 +201,28 @@ def _gate_and_write(src, a, recs, bake, J):
     from dexengine.record.augment import coll_gate as AC
     from dexengine.record.augment import subrun as SR
 
+    from dexengine.record.augment import coll_pool as ACP_POOL
+
     cg = AC.gate_ctx(src)
+    _pv0_rec = next((r for r in recs if r["k"] == 0 and r["status"] == "ok"), None)
+    _skip_dup_pv0 = _pv0_rec is not None and os.environ.get("V05_POSEAUG_SKIP_DUP_PV00", "1") == "1"
     gate = [(cg, str(a.shadow), src.tree_name, "canon")] + [
-        (cg, str(a.shadow), r["name"], "variant") for r in recs if r["status"] == "ok"
+        (cg, str(a.shadow), r["name"], "variant")
+        for r in recs
+        if r["status"] == "ok" and not (_skip_dup_pv0 and r["k"] == 0)
     ]
-    with (
-        capacity.sized(STEP, len(gate), a.jobs) as cap,
-        ProcessPoolExecutor(cap.workers, initializer=capacity.worker_init, initargs=cap.initargs) as ex,
-    ):
-        gres = SR.pool_map(ex, ACK.pre_one, gate, MARK)
+    _remote = ACP_POOL.call_remote("pre", gate)
+    if _remote is not None:
+        gres = _remote
+    else:
+        with (
+            capacity.sized(STEP, len(gate), a.jobs) as cap,
+            ProcessPoolExecutor(cap.workers, initializer=capacity.worker_init, initargs=cap.initargs) as ex,
+        ):
+            gres = SR.pool_map(ex, ACK.pre_one, gate, MARK)
     coll_canon, gby = gres[0], {r["name"]: r for r in gres[1:]}
+    if _skip_dup_pv0:
+        gby[_pv0_rec["name"]] = dict(coll_canon, name=_pv0_rec["name"], kind="variant")
     recs = [AC.gate_apply(r, gby[r["name"]]) if r["name"] in gby else r for r in recs]
     print(
         f"{MARK} collision gate canonical {'pass' if coll_canon['ok'] else 'violation ' + coll_canon['why']} · "
@@ -255,6 +271,35 @@ def _gate_and_write(src, a, recs, bake, J):
     ok = sum(r["status"] == "ok" for r in recs)
     print(f"{MARK} DONE ok={ok} reject={len(recs) - ok} total={len(recs)}", flush=True)
     return 0
+
+
+def _apply_prebake_cap(todo: list[dict], scale) -> list[dict]:
+    _bake_cap = int(os.environ.get("V05_POSEAUG_BAKE_TARGET_OK", "0") or 0)
+    if _bake_cap <= 0 or len(todo) <= _bake_cap:
+        return todo
+    # Order Mode-L passing cells by (ADMIT_LADDER strictness, greedy farthest-point diversity) BEFORE baking!
+    import math as _math
+
+    _pts = {r["name"]: AP.norm_point(r, scale) for r in todo}
+    _lv = {r["name"]: AP.admit_level(r["dx"], r["dy"], r["yaw"]) for r in todo}
+    _fixed = [(0.0, 0.0, 0.0)]
+    _ordered = []
+    for _top in range(len(AP.ADMIT_LADDER)):
+        _cand = sorted([r for r in todo if _lv[r["name"]] <= _top and r not in _ordered], key=lambda x: x["k"])
+        while _cand and len(_ordered) < _bake_cap:
+            _best = max(_cand, key=lambda v: (min(_math.dist(_pts[v["name"]], p) for p in _fixed), -v["k"]))
+            _ordered.append(_best)
+            _fixed.append(_pts[_best["name"]])
+            _cand.remove(_best)
+    _keep_set = {r["name"] for r in _ordered}
+    for _r in todo:
+        if _r["name"] not in _keep_set:
+            _r.update(status="reject", why="bake_cap", detail=f"> {_bake_cap}")
+    print(
+        f"{MARK} smart pre-bake cap: baking top {len(_ordered)}/{len(_pts)} Mode-L passing cells (admit+farthest)",
+        flush=True,
+    )
+    return _ordered
 
 
 def main() -> int:
@@ -306,8 +351,7 @@ def main() -> int:
         recs.append(rec)
     made = [r["name"] for r in recs if r["status"] in ("written", "baked")]  # baked = pv00 (canonical copy)
     todo = [r for r in recs if r["status"] == "written"]
-    # the generation cap's work (bake and collision gate): the variants to bake + the canonical control + pv00 (copied,
-    # gated only — counted as a whole check, so the cap errs loose)
+    todo = _apply_prebake_cap(todo, J["scale"])
     _work_line(a, src, len(todo) + 2)
     print(
         f"{MARK} list source {add_roster_rows(src, a.shadow, made)} · bake input {base_name} · xr={xr}",

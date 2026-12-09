@@ -323,6 +323,44 @@ def _print_eval_fingerprint(wrapped_env, traj_mgr, batch_idx, batch_size, n_envs
         print(f"[EVAL FINGERPRINT] unavailable: {_e}")
 
 
+_ACTIVE_BUCKETS = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+
+
+def _bucket_size(k: int, n_envs: int) -> int:
+    for b in _ACTIVE_BUCKETS:
+        if k <= b:
+            return min(b, n_envs)
+    return n_envs
+
+
+def _policy_step(policy_fn, obs, done_mask: torch.Tensor, park_on: bool, act_cache: list) -> torch.Tensor:
+    """Run policy_fn on active envs only when PARK zeros parked actions and enough envs finished (padded to fixed
+    power-of-2 buckets to avoid torch.compile shape churn)."""
+    obs_t = obs["states"] if isinstance(obs, dict) else obs
+    n_envs = int(obs_t.shape[0])
+    mode = os.environ.get("V05_ACTIVE_ENV_POLICY", "1")
+    use_mask = (park_on and mode == "1") or mode == "force"
+    if use_mask and act_cache:
+        active = (~done_mask).nonzero(as_tuple=False).squeeze(-1)
+        k = int(active.numel())
+        if k == 0:
+            return torch.zeros((n_envs, act_cache[0]), dtype=act_cache[1], device=obs_t.device)
+        if k < int(0.85 * n_envs):
+            b = _bucket_size(k, n_envs)
+            if b < n_envs:
+                idx = active if b == k else torch.cat([active, active[-1:].expand(b - k)])
+                with torch.no_grad():
+                    a_sub = policy_fn(obs_t.index_select(0, idx))
+                actions = torch.zeros((n_envs, a_sub.shape[-1]), dtype=a_sub.dtype, device=a_sub.device)
+                actions.index_copy_(0, active, a_sub[:k])
+                return actions
+    with torch.no_grad():
+        actions = policy_fn(obs_t)
+    if not act_cache:
+        act_cache.extend((int(actions.shape[-1]), actions.dtype))
+    return actions
+
+
 def _run_batch_steps(
     wrapped_env,
     policy_fn,
@@ -355,10 +393,10 @@ def _run_batch_steps(
         tag=f"batch{batch_idx}",
         threshold=WATCHDOG_S,
     ).start()
-    while (step < _probe[-1]) if _probe else not done_mask[:batch_size].all():
-        with torch.no_grad():
-            obs_tensor = obs["states"] if isinstance(obs, dict) else obs
-            actions = policy_fn(obs_tensor)
+    act_cache: list = []
+    all_done = bool(done_mask[:batch_size].all().item())
+    while (step < _probe[-1]) if _probe else not all_done:
+        actions = _policy_step(policy_fn, obs, done_mask, _park.on, act_cache)
         actions = _park.before_step(done_mask, actions)
 
         next_obs, _, terminated, truncated, _ = wrapped_env.step(actions)
@@ -373,7 +411,7 @@ def _run_batch_steps(
         trunc = truncated.squeeze(-1).bool()
         done = term | trunc
 
-        obs = _record_active_envs(
+        obs, all_done = _record_active_envs(
             clip_assignment,
             batch_size,
             per_clip_recorder,
@@ -413,16 +451,18 @@ def _record_active_envs(
     trunc,
     obs,
 ):
-    """Record step for all active envs that need capture."""
+    """Record step for all active envs that need capture. Returns (next_obs, all_batch_done)."""
     if per_clip_recorder is not None:
         per_clip_recorder.record_step()
     # done_mask before this step's update: the post-step (reset) state of envs that just ended is not counted
     if traj_recorder is not None:
         traj_recorder.after_step(step, term, trunc, done_mask)
 
-    # Process newly completed envs (only count first completion); batch D2H to avoid 4 syncs per env
+    # Process newly completed envs (only count first completion); fuse any_new + all_done into 1 GPU->CPU sync
     newly_done = done & ~done_mask
-    if newly_done.any():
+    next_done = done_mask | newly_done
+    any_new, all_done = torch.stack((newly_done.any(), next_done[:batch_size].all())).tolist()
+    if any_new:
         ids = newly_done.nonzero(as_tuple=True)[0]
         ids = ids[ids < batch_size]
         if ids.numel():
@@ -445,5 +485,4 @@ def _record_active_envs(
         done_mask[newly_done] = True
         ep_len_tracker[newly_done] = 0
     arm_pen.sample(done_mask)
-    obs = next_obs
-    return obs
+    return next_obs, bool(all_done)

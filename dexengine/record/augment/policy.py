@@ -45,6 +45,14 @@ import math
 PER_CLIP = 3  # 4 trajectories per clip = original placement 1 + new placements 3 (x 5 looks = 20 episodes)
 POST_REL_MM = 1.0
 POST_TERMS = ("desk", "support", "torso", "cross")
+
+
+def post_terms(arm: str) -> tuple:
+    """Post-gate terms of the recorded body: POST_TERMS for an arm · augment.floating.POST_TERMS (no torso) for the
+    floating hand."""
+    from dexengine.record.augment import floating as AF
+
+    return AF.POST_TERMS if AF.on(arm) else POST_TERMS
 #: region cell sampling: judge cells outside the canonical cell · max sent to physics (front of the sample order) ·
 #: the base seed (basis of clip_seed).
 SAMPLE = {"cells": 32, "phys_max": 16, "seed": 42}
@@ -381,11 +389,11 @@ def admit_counts(variants: list[dict]) -> dict:
     return {"cand": len(cand), "cum": cum, "excluded_l0": len(cand) - cum[0]}
 
 
-def post_ref(pv00_values: list[dict]) -> dict:
+def post_ref(pv00_values: list[dict], terms: tuple = POST_TERMS) -> dict:
     """Term values of the original placement rollouts (collision.term_values form) -> max per term (None without
-    values)."""
+    values). terms = post_terms(arm)."""
     out = {}
-    for t in POST_TERMS:
+    for t in terms:
         v = [r[t] for r in pv00_values if r.get(t) is not None]
         out[t] = max(v) if v else None
     return out
@@ -395,13 +403,13 @@ def post_limit_mm(floor_mm: float, ref_mm: float | None) -> float:
     return float(floor_mm) if ref_mm is None else max(float(floor_mm), float(ref_mm) + POST_REL_MM)
 
 
-def post_ok(values: dict, ref: dict | None, floors: dict) -> tuple[bool, str]:
-    """One rollout: per term value <= post_limit_mm(threshold, original placement value). Unknown terms or terms
-    without a threshold die."""
-    unknown = set(values) - set(POST_TERMS)
+def post_ok(values: dict, ref: dict | None, floors: dict, terms: tuple = POST_TERMS) -> tuple[bool, str]:
+    """One rollout: per term value <= post_limit_mm(threshold, original placement value). Unknown terms (not in
+    terms = post_terms(arm): a torso value on the floating hand is unknown) or terms without a threshold die."""
+    unknown = set(values) - set(terms)
     if unknown:
         raise ValueError(f"[AUG_POLICY] unknown terms {sorted(unknown)}")
-    for t in POST_TERMS:
+    for t in terms:
         v = values.get(t)
         if v is None:
             continue

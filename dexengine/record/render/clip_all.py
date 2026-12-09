@@ -110,7 +110,9 @@ def _aug_provenance(a, source, aug_items, held):
 def _render_clips(items, aug_items, held, skip, a, cells, rnd, fov, tsha, eps):
     """Render each clip (held and empty clips skipped with their reason); episodes, skips, off-screen records, tree
     shas."""
-    for clip, members in members_by_clip(items, aug_items).items():
+    # [V054_CLIP_SORT] Group 0-variant vs multi-variant clips so persist_kit app_key (--sequence_dir) rotates <=1x
+    _ordered_clips = sorted(members_by_clip(items, aug_items).items(), key=lambda kv: (len(kv[1]) > 1))
+    for clip, members in _ordered_clips:
         if hw := held_why(held, clip):  # held clip: no row-0 original fallback either (the reassignment owns it)
             skip[clip] = hw
             print(f"{MARK} {clip}: skipped {hw}", flush=True)
@@ -192,7 +194,12 @@ def render_all(a, plan: list, items: list, sel: dict, source: dict, want: list[s
         s = e["clip"] if e["clip"] in sel else (e.get("selection") or {}).get("source_clip")
         if e["look"] == EPI.LOOK_D and s in sel:
             first.setdefault(s, e)
-    PV.preview(ds, rd / "preview", list(first.values()), sel)
+    import os as _os  # [V054_SKIP_PREVIEW]
+
+    if _os.environ.get("DEXENGINE_SKIP_PREVIEW", "0") == "1":
+        print(f"{C.MARK} preview skipped (DEXENGINE_SKIP_PREVIEW=1 · discarded by STEP_D)", flush=True)
+    else:
+        PV.preview(ds, rd / "preview", list(first.values()), sel)
     print(
         f"{C.MARK} DONE episodes {len(eps)} · clips {len(items)}/{len(want)} · cells {len(source['cells'])} · "
         f"dataset {ds}",

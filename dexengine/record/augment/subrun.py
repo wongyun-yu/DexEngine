@@ -56,8 +56,9 @@ def deadline_env(start: float, limit_s: float) -> dict:
 
 def bound_s(work: dict | None, cap: float | None) -> tuple[float, float | None]:
     """(cap s, work size s | None): work = {checks, T, jobs} | None · cap = deadline side s | None (no deadline)."""
-    w = None if work is None else UNIT_S * work["checks"] * work["T"] / max(1, work["jobs"]) * MARGIN
-    base = float(FLOOR_S) if w is None else max(float(FLOOR_S), w)
+    scale = max(1.0, float(os.environ.get("V05_AUG_TIMEOUT_SCALE", "1") or "1"))
+    w = None if work is None else UNIT_S * work["checks"] * work["T"] / max(1, work["jobs"]) * MARGIN * scale
+    base = float(FLOOR_S) * scale if w is None else max(float(FLOOR_S) * scale, w)
     return (base if cap is None else min(base, cap)), w
 
 

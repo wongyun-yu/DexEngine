@@ -108,7 +108,7 @@ class GateDPMixin:
         clr_def = np.maximum(0.0, (S["desk_rel"] - dzm) - np.asarray(clrs))
         q0 = torch.tensor(np.stack(cand), dtype=DT, device=DEV)
         idxf = torch.tensor(np.repeat(np.arange(T2), [c for _, c in off]), dtype=torch.long, device=DEV)
-        qp, pe, red, mg = S["ik"]._dls(Tt[idxf], 8, 1e-2, 0.0, q0)
+        qp, pe, red, mg = S["ik"]._dls_fast(Tt[idxf], 8, 1e-2, 0.0, q0, use_graph=False)
         okc = ((pe < 0.01) & (red < 8.0)).cpu().numpy()
         # **Remove penetrating poses from the DP graph** — the final check is "max penetration
         # along the path ≤ threshold", so a pose exceeding threshold + POLICY_MOTION_ALLOWANCE_MM (the

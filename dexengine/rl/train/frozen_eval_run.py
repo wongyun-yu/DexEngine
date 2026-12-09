@@ -18,9 +18,10 @@ def prepare_eval_batch(*, agent, args_cli, cfg, evals_per_clip, iteration, raw_e
     preprocessor = agent._state_preprocessor
 
     def policy_fn(obs_tensor):
-        processed = preprocessor(obs_tensor)
-        mu, _, _ = policy_model.compute({"states": processed}, role="policy")
-        return mu
+        with torch.inference_mode():
+            processed = preprocessor(obs_tensor)
+            mu, _, _ = policy_model.compute({"states": processed}, role="policy")
+        return mu.clone()
 
     num_clips = traj_mgr.num_clips
     clip_names = traj_mgr._loader.sequence_names

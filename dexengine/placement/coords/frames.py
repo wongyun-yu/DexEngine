@@ -247,7 +247,7 @@ def robot_base_scene(arm: str, xy_only: bool = True) -> np.ndarray:
     if spec.base_pos is None:
         raise ValueError(
             f"arm '{arm}' has no base (base_pos) — a floating hand; ask the scene's robot spot with the "
-            f"data-world arm (robot_keepout does)"
+            f"body arm (floating.body_arm — robot_keepout does)"
         )
     b = np.asarray(spec.base_pos, dtype=float)
     return b[:2] if xy_only else b
@@ -271,11 +271,15 @@ def robot_keepout(tree_dir=None, arm: str | None = None) -> tuple:
             f"{tree_dir}: unknown arm (no argument, no DEXENGINE_ARM, no combo folder on the tree) — "
             f"cannot place the robot's standing spot"
         )
-    # The standing spot is a question about the scene (the tree), asked with the arm of the data world: a floating
-    # hand has no base but reads the rby1 world's trees and placements, so it must see the same scene.
-    from dexengine.core.floating import data_world_arm  # noqa: PLC0415
+    # The standing spot is a question about a physical robot body. The floating hand's RB-Y1 is invisible and has
+    # no collision (it only carries the cameras), so nothing is kept out of its spot: the disc sits at that body's
+    # base with radius 0, and every caller (put-down rule, spawn list, judge mask) passes everything.
+    from dexengine.core.floating import body_arm, is_floating  # noqa: PLC0415
 
-    a = data_world_arm(a)
+    if is_floating(a):
+        b = robot_base_scene(body_arm(a))
+        return float(b[0]), float(b[1]), 0.0
+    a = body_arm(a)
     b = robot_base_scene(a)
     (x0, _x1), _ = desk_bounds_scene_for(tree_dir, margin=0.0)
     r = float(x0) - float(b[0])

@@ -84,7 +84,7 @@ BOOT_RETRY_WAIT_S = (60.0, 180.0)  # random pause (s) before a boot retry: app b
 # Progress watch. STALL_S = a stall when the progress lines do not grow for this long (set from the canary frame-gap
 # distribution of record sessions). The clock starts at session start (boot and setup up to the first progress line
 # are inside STALL_S; measured boot -> render function 44 s).
-STALL_S = 600
+STALL_S = int(os.environ.get("V05_COLLECT_STALL_S", "1200"))
 STALL_POLL_S = 5.0  # watch period (stall verdict delay <= STALL_S + period)
 STALL_GRACE_S = 15.0  # TERM -> KILL
 STALL_MARK = "[COLLECT_STALL]"
@@ -208,11 +208,10 @@ def classify(stage: str, rc: int, text: str, done_pat: str) -> tuple[str, str]:
         if plug is not None
         else (
             LOOK.log_problems(text, settle=per_ep)
-            + SUP.log_problems(text)
+            + (SUP.log_problems(text) if per_ep else [])
             + (
-                BODY.log_problems(text)
-                + IDLE.log_problems(text)
-                + EXV.log_problems(text)
+                (BODY.log_problems(text) + IDLE.log_problems(text) if per_ep else [])
+                + (EXV.log_problems(text) if per_ep else [])
                 + RCL.log_problems(text)
                 + (VIS.vis_log_problems(text) + HV.log_problems(text) if per_ep else [])
                 if stage in ("render", "render_clip")
@@ -451,4 +450,9 @@ def session(tree: Path, gpu: str, args: list[str], log: Path, done_pat: str, run
             if attempt == 2
             else ""
         )
+        if stage == "render_clip" and kind == "marks" and "--plan" in args:
+            _pp = Path(args[args.index("--plan") + 1])
+            _jp = _pp.with_name(_pp.name.replace("plan.", "render_clip.", 1))
+            if _jp.is_file():
+                _jp.unlink()
         raise SystemExit(f"{MARK} {KIND_TEXT[kind]}{again} · {why} — {log}")

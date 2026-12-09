@@ -52,6 +52,7 @@ import numpy as np
 from dexengine.core import paths as P
 from dexengine.core.errors import input_missing
 from dexengine.core.repo import REPO_ROOT
+from dexengine.record.augment import floating as AF
 from dexengine.record.augment.scene import shadow_dir
 
 MARK = "[AUG_BAKE]"
@@ -125,7 +126,9 @@ def xr_report(tree: Path) -> Path:
 
 def base_kin(src) -> tuple[dict, bool, str]:
     """The tree the canonical tree's IK saw -> (array, whether the cross repair ran, source file name). Rule in the
-    module doc."""
+    module doc. The floating hand moves its final tree (augment.floating.base_kin)."""
+    if AF.on(src.arm):
+        return AF.base_kin(src.tree)
     k0 = src.tree / "0/trajectory_kinematic.npz"
     xr = xr_report(src.tree).is_file()
     f = k0.with_suffix(".pre_xr.npz") if xr else k0.with_suffix(P.IK_SIDECAR_SFX)
@@ -163,10 +166,28 @@ def clip_ctx(src) -> dict:
     conditions) -> chunk tag · judge active side mode (what stage2 passed to the bake as DEXENGINE_ACTIVE_SIDES)."""
     from dexengine.record.augment import cells as R
 
+    if AF.on(src.arm):
+        return floating_clip_ctx(src)
     clip = src.tree_name.removesuffix(P.TREE_SFX)
     row = R.adopted_rows(src.hand, src.ds, [clip])[clip]
     ck = R.chunk_record(src.hand, row["source_tag"])
     return {"tag": row["source_tag"], "active": ck["active"]}
+
+
+def floating_clip_ctx(src) -> dict:
+    """clip_ctx of a floating tree: no judge chunk and no status_final row exist (the floating Stage 2 is the closed-form
+    anchor). The adopted JSON is the record: it must come from the anchor (source == floating_anchor); its active sides
+    were derived by idle_arm.active_idle_for_tree, the rule the judge's 'auto' mode runs, so the bake sees 'auto'."""
+    import json  # noqa: PLC0415
+
+    combo = P.combo_id(AF.tree_arm(src.arm), src.hand)  # the floating world (callers may pass a stub without combo)
+    ad_path = P.placement_dir(combo, src.ds) / f"{src.tree_name}{P.PLACEMENT_SFX}"
+    if not ad_path.is_file():
+        die(input_missing(f"[AUG_FLOATING] {src.tree_name}: no adopted record {ad_path} (floating Stage 2 not run)"))
+    ad = json.loads(ad_path.read_text())
+    if ad.get("source") != "floating_anchor":
+        die(input_missing(f"[AUG_FLOATING] {ad_path}: source={ad.get('source')!r} — a floating tree is adopted by the anchor"))
+    return {"tag": "floating_anchor", "active": "auto"}
 
 
 def seeds(src, k: int, bundle: Path) -> dict:
@@ -194,6 +215,10 @@ def step_specs(src, shadow: Path, name: str, seed: dict, xr: bool, v: dict) -> l
     wd = {s: Path(shadow) / src.wrist_rel[s] for s in ("right", "left")}
     ikd = {s: Path(shadow) / src.ik_rel[s] for s in ("right", "left")}
     ikf = {s: ikd[s] / f"{name}.npz" for s in ("right", "left")}
+    if AF.on(src.arm):  # floating: body + wrist only (augment.floating.bake_steps)
+        if any("," in str(p) for p in (troot, shadow)):
+            die(f"comma in a path breaks the step argument form (comma separated): {troot}")
+        return AF.bake_steps(tree, wd, name)
 
     def wrist(s):
         return f"wrist:--data_dir,{troot},--output_dir,{wd[s]},--side,{s},--sequence,{name}"
@@ -255,33 +280,33 @@ def alias_base(src, shadow: Path, name: str) -> list[str]:
     vclip = P.clip_name(name)
     m = P.main_root()
     made = []
-    cb = P.layer_path("contact_base", src.ds)
     hs = P.hand_spec_dir(src.hand)
-    # place = dexengine.core.layout.sidecar_rel: registered clips and their variants V (source = variant_source) share
-    # the same
-    #   per-hand place, so the link goes there too
-    _sc = {(c, s): P.sidecar_file("contact_base", src.ds, c, s, hs) for c in (clip, vclip) for s in ("right", "left")}
-    sd = {f.parent for f in _sc.values()}
-    if len(sd) != 1:
-        die(f"{src.ds}/{clip}: sidecar places differ between sides and variant {vclip} {sorted(map(str, sd))}")
-    sd = sd.pop()
-    have = [f for (c, _s), f in _sc.items() if c == clip and f.is_file()]
-    if not have:
-        die(input_missing(f"{src.ds}/{clip}: no original sidecar in {sd}: with 0 aliases the support stamp dies"))
-    if sd != cb:
-        print(f"[SIDECAR_OWN_ALIAS] {src.ds}/{clip} → {vclip} · {sd.relative_to(m)} · sides {len(have)}", flush=True)
-    d = shadow_dir(shadow, m, str(sd.relative_to(m)))
-    for f in have:
-        if not (d / f.name).exists():
-            die(
-                input_missing(
-                    f"shadow {d} lacks the original sibling {f.name}: the layer disagrees with the base (relink_shadow)"
+    for _kind in ("contact_base", "contact_all"):
+        cb = P.layer_path(_kind, src.ds)
+        _sc = {(c, s): P.sidecar_file(_kind, src.ds, c, s, hs) for c in (clip, vclip) for s in ("right", "left")}
+        sd = {f.parent for f in _sc.values()}
+        if len(sd) != 1:
+            die(f"{src.ds}/{clip}: sidecar places differ between sides and variant {vclip} {sorted(map(str, sd))}")
+        sd = sd.pop()
+        have = [f for (c, _s), f in _sc.items() if c == clip and f.is_file()]
+        if not have:
+            if _kind == "contact_base":
+                die(input_missing(f"{src.ds}/{clip}: no original sidecar in {sd}: with 0 aliases the support stamp dies"))
+            continue
+        if sd != cb:
+            print(f"[SIDECAR_OWN_ALIAS] {src.ds}/{clip} → {vclip} · {sd.relative_to(m)} · sides {len(have)}", flush=True)
+        d = shadow_dir(shadow, m, str(sd.relative_to(m)))
+        for f in have:
+            if not (d / f.name).exists():
+                die(
+                    input_missing(
+                        f"shadow {d} lacks the original sibling {f.name}: the layer disagrees with the base (relink_shadow)"
+                    )
                 )
-            )
-        t = d / f.name.replace(clip, vclip, 1)
-        if not t.is_symlink():
-            t.symlink_to(f.name)
-        made.append(str(t.relative_to(shadow)))
+            t = d / f.name.replace(clip, vclip, 1)
+            if not t.is_symlink():
+                t.symlink_to(f.name)
+            made.append(str(t.relative_to(shadow)))
     rb = P.ref_base_dir(str(src.ti.get("dataset_name")), str(src.ti.get("hand")), str(src.ti.get("embodiment_type")))
     if (rb / clip).is_dir():
         d = shadow_dir(shadow, m, str(rb.relative_to(m)))

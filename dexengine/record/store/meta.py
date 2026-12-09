@@ -47,6 +47,10 @@ import numpy as np
 
 from dexengine.core.errors import InputMissingError
 
+# render_meta head source of the floating rig (render.rig.Rig.head_meta): the head is the invisible virtual RB-Y1, in no
+# state column; the token's owner is render.virtual_body.HEAD_SOURCE
+from dexengine.record.render.virtual_body import HEAD_SOURCE as VIRTUAL_HEAD
+
 MARK = "[COLLECT_STORE]"
 HEAD_TOL_RAD = 1e-6  # measured vs stored (float32) tolerance
 REF_STATIC_TOL = 1e-6  # "still" tolerance of the reference object pose (padding is a byte copy; only rounding)
@@ -93,6 +97,23 @@ def head_entity(entities: list, names: list) -> dict:
     return hits[0]
 
 
+def _virtual_head(h: dict, names: list, pinned: dict, fr) -> dict:
+    """Episode head_joints of a floating episode: the pinned virtual head (frames must hold the pinned values; every
+    head joint is pinned by the rig) — no state column is touched (the state has no head joints)."""
+    if not set(pinned) <= set(names):
+        raise SystemExit(f"{MARK} virtual head pinned {sorted(pinned)} vs joints {names}")
+    out = {}
+    for j, n in enumerate(names):
+        v = float(fr[0, j])
+        d = float(np.abs(fr[:, j] - v).max())
+        if n in pinned:
+            d = max(d, abs(v - float(pinned[n])))
+        if d > HEAD_TOL_RAD:
+            raise SystemExit(f"{MARK} virtual head joint {n}: frames move {d:.2e} rad (the virtual head is pinned)")
+        out[n] = dict(source=VIRTUAL_HEAD, render_deg=_deg(v), frame_max_diff_rad=d)
+    return out
+
+
 def render_head(cols: dict, entities: list, channels: list, rmeta: dict) -> dict:
     """Set the head joints of cols (episode columns, replaced in place) to the render measurement.
 
@@ -106,6 +127,8 @@ def render_head(cols: dict, entities: list, channels: list, rmeta: dict) -> dict
         raise SystemExit(
             f"{MARK} render_meta head shape {fr.shape} · pinned {sorted(pinned)} != frames {len(steps)} x {names}"
         )
+    if h.get("source") == VIRTUAL_HEAD:
+        return _virtual_head(h, names, pinned, fr)
     ent = head_entity(entities, names)
     sk = f"observation.joint_pos.{ent['name']}"
     tch = [c for c in channels if c["kind"] == "joint_target" and c["name"].split("/", 1)[1] == ent["name"]]

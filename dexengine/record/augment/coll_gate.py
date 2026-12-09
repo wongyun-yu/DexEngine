@@ -191,9 +191,10 @@ def apply_post_rule(kept: list[dict], floors: dict, ref_kept: list[dict] | None 
 
     pv = [r["values"] for r in (ref_kept if ref_kept is not None else kept) if "_pv00" in r["name"]]
 
-    ref = AP.post_ref(pv)
+    terms = AP.post_terms(active_arm_name())  # floating: no torso term
+    ref = AP.post_ref(pv, terms)
     for r in kept:
-        r["post_ok"], r["why"] = AP.post_ok(r["values"], ref, floors)
+        r["post_ok"], r["why"] = AP.post_ok(r["values"], ref, floors, terms)
     return {"ref": ref, "n_ref": len(pv)}
 
 
@@ -315,6 +316,137 @@ def _commit() -> str:
         ).stdout.strip()
     except Exception:  # noqa: BLE001
         return ""
+
+
+def _map_post_tasks(tasks: list, coll_pool) -> list:
+    if coll_pool is not None:
+        return coll_pool.map_tasks("post", tasks)
+    with (
+        capacity.sized(STEP, len(tasks), None, share=_pool_post()) as cap,
+        ProcessPoolExecutor(cap.workers, initializer=capacity.worker_init, initargs=cap.initargs) as ex,
+    ):
+        return list(ex.map(post_one, tasks))
+
+
+def _collect_post_batch_specs(a, clips: list[str], gens: list[tuple], shadow: Path) -> tuple[list[dict], list]:
+    from dexengine.record.augment.stage import canon_problem, canon_tech_fail
+    from dexengine.record.render import fov as FOW
+
+    fov_set = FOW.owner_set(a)
+    clip_specs = []
+    for clip, (_b, d, vj) in zip(clips, gens, strict=True):
+        pj, rd = Path(d) / "post.json", Path(d) / "run"
+        if pj.is_file() or not (rd / "rollouts.npz").is_file():
+            continue
+        m = json.loads(Path(vj).read_text())
+        if canon_tech_fail(m):
+            continue
+        stop, fo = FOW.canon_stop(m, canon_problem(m), P.clip_name(clip), fov_set)
+        if stop is not None:
+            continue
+        clip_specs.append((clip, Path(d), m, fo, rd, pj))
+    npz_meta_cache, first_tasks, per_clip_info = {}, [], []
+    for clip, d, m, fo, rd, pj in clip_specs:
+        rk_key = str(rd / "rollouts.npz")
+        if rk_key not in npz_meta_cache:
+            z = np.load(rk_key, allow_pickle=False)
+            npz_meta_cache[rk_key] = (
+                json.loads(str(z["meta"])),
+                [str(z["clip_names"][int(ci)]) for ci in z["kept_clip"]],
+                [int(r) for r in z["kept_rank"]],
+                [str(x) for x in z["clip_names"]],
+            )
+        meta, names, rank, all_cnames = npz_meta_cache[rk_key]
+        c_ctx = dict(_ctx_meta(m, shadow, fo), main=str(a.main))
+        mine = {P.tree_name(v["name"]) for v in m["variants"]}
+        todo = own_rows(names, m)
+        has_pv = any("_pv00" in str(n) and P.tree_name(str(n)) in mine for n in all_cnames)
+        if (fo and has_pv) or (not fo and not has_pv):
+            continue
+        pv = [j for j in todo if "_pv00" in names[j]]
+        rest = [j for j in todo if "_pv00" not in names[j]]
+        ranks = sorted({rank[j] for j in rest})
+        first = [j for j in rest if ranks and rank[j] == ranks[0]]
+        idx_start = len(first_tasks)
+        first_tasks.extend((c_ctx, str(shadow), str(rd), j) for j in pv + first)
+        per_clip_info.append({
+            "clip": clip, "d": d, "m": m, "fo": fo, "rd": rd, "pj": pj, "c_ctx": c_ctx,
+            "meta": meta, "names": names, "rank": rank, "nk": len(todo),
+            "pv": pv, "rest": rest, "ranks": ranks, "first": first,
+            "i0": idx_start, "i_pv": idx_start + len(pv), "i1": len(first_tasks),
+        })
+    return per_clip_info, first_tasks
+
+
+def _run_post_waves(per_clip_info: list[dict], clip_res: dict, clip_done: dict, fl: dict, shadow: Path, coll_pool) -> None:
+    max_ranks = max((len(info["ranks"]) for info in per_clip_info), default=0)
+    for r_i in range(1, max_ranks):
+        wave_tasks, wave_map = [], []
+        for ci, info in enumerate(per_clip_info):
+            if r_i >= len(info["ranks"]):
+                continue
+            rk = info["ranks"][r_i]
+            batch = [j for j in info["rest"] if info["rank"][j] == rk and info["names"][j] not in clip_done[ci]]
+            if not batch:
+                continue
+            s0 = len(wave_tasks)
+            wave_tasks.extend((info["c_ctx"], str(shadow), str(info["rd"]), j) for j in batch)
+            wave_map.append((ci, s0, len(wave_tasks)))
+        if not wave_tasks:
+            continue
+        wres = _map_post_tasks(wave_tasks, coll_pool)
+        for ci, s0, s1 in wave_map:
+            got = wres[s0:s1]
+            res_pv = [r for r in clip_res[ci] if "_pv00" in r["name"]]
+            apply_post_rule(got, fl, res_pv)
+            clip_res[ci].extend(got)
+            clip_done[ci] |= {r["name"] for r in got if r["post_ok"]}
+
+
+def run_post_batch(a, cell: dict, clips: list[str], gens: list[tuple], shadow: Path, coll_pool=None) -> int:
+    """Run post-gate across ALL rolled clips of a bundle in ONE single warm pool (eliminates N subprocesses + cold rebuilds)."""
+    fl, commit = floors_mm(), _commit()
+    t0_all = time.time()
+    per_clip_info, first_tasks = _collect_post_batch_specs(a, clips, gens, shadow)
+    if not per_clip_info:
+        return 0
+    first_res = _map_post_tasks(first_tasks, coll_pool)
+    clip_res, clip_rule, clip_done = {}, {}, {}
+    for ci, info in enumerate(per_clip_info):
+        res_pv = first_res[info["i0"] : info["i_pv"]]
+        res_head = first_res[info["i_pv"] : info["i1"]]
+        rule = apply_post_rule(res_pv, fl, None)
+        apply_post_rule(res_head, fl, res_pv)
+        clip_res[ci] = res_pv + res_head
+        clip_rule[ci] = rule
+        clip_done[ci] = {r["name"] for r in res_head if r["post_ok"]}
+    _run_post_waves(per_clip_info, clip_res, clip_done, fl, shadow, coll_pool)
+    tot_s = round(time.time() - t0_all, 1)
+    for ci, info in enumerate(per_clip_info):
+        out = {
+            "clip": info["m"]["clip"],
+            "hand": info["m"]["hand"],
+            "run": str(info["rd"]),
+            "k_keep": info["meta"].get("k_keep"),
+            "tree": str(WT),
+            "commit": commit,
+            "floors_mm": fl,
+            "rule": clip_rule[ci],
+            "ref_from": "",
+            "hh_stride": HH_STRIDE,
+            "kept": clip_res[ci],
+            "n_kept": info["nk"],
+            "pre_filter": "",
+            "pre_sel": "",
+            "sec": round(tot_s / max(1, len(per_clip_info)), 1),
+        }
+        info["pj"].write_text(json.dumps(out, indent=1, ensure_ascii=False))
+    print(
+        f"{MARK} [BATCH_POST] clips {len(per_clip_info)} · rollouts checked "
+        f"{sum(len(clip_res[i]) for i in range(len(per_clip_info)))} · wall {tot_s} s",
+        flush=True,
+    )
+    return len(per_clip_info)
 
 
 def _pool_post() -> int:

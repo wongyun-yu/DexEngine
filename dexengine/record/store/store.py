@@ -22,6 +22,7 @@ definition (stage-1 recorder). Head joint columns = render measurement, episode 
 from __future__ import annotations
 
 import json
+import os  # [V054_STORE_OS]
 import shutil
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from dexengine.record.render import cameras as CAMS
 from dexengine.record.render import visibility as HV
 from dexengine.record.render import writer as CD
 from dexengine.record.rollout import recorder as REC
+from dexengine.record.store import embodiment as SE
 from dexengine.record.store import force as CF
 from dexengine.record.store import form as FM
 from dexengine.record.store import lerobot as CL
@@ -164,6 +166,8 @@ def episode(tf, TS, clip: str) -> dict:
             names[f"action.joint_target.{c['name'].split('/', 1)[1]}"] = c.get("names")
         elif (k := REC.contact_kind(c)) is not None:
             forces[f"{k}.{c['name'].split('/', 1)[1]}"] = (REC.channel_block(c, blk, L), c["names"])
+        elif (w := SE.wrist_column(c)) is not None:  # floating hand wrist (store.embodiment)
+            cols[w], names[w] = blk, list(SE.WRIST_DIMS)
         else:
             raise SystemExit(f"[COLLECT_STORE] unknown record channel {c['name']} kind {c['kind']}")
     cols, names, forces, chans = CK.own(cols, names, forces, meta, clip, col["channels"])
@@ -189,22 +193,42 @@ def rendered_episode(tf, TS, it: dict) -> tuple[dict, dict, dict]:
     return ep, rmeta, CM.render_fix(ep["cols"], tf.entities, ep["channels"], rmeta)
 
 
-def _write_episode_files(out, i, fm, extra, it, rmeta, ep):
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """[V054_STORE_OPT] Hardlink when on the same filesystem, else shutil.copy2."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+_STORE_TRAJ_CACHE: dict = {}
+
+
+def _write_episode_files(out, i, fm, extra, it, rmeta, ep, traj_cache=None):
     """Parquet, videos, depth, head video and forces of episode i."""
     feats = write_parquet(out / f"data/chunk-000/episode_{i:06d}.parquet", fm["cols"], extra, fm["names"])
     for v, key in VIDEO_KEYS.items():
         dst = out / f"videos/chunk-000/{key}/episode_{i:06d}.mp4"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(Path(it["render_dir"]) / f"{v}.mp4", dst)
+        _link_or_copy(Path(it["render_dir"]) / f"{v}.mp4", dst)
     CD.place(Path(it["render_dir"]) / CD.DEPTH_FILE, out / f"depth/chunk-000/{DEPTH_KEY}/episode_{i:06d}{CD.EXT}")
     HV.store(Path(it["render_dir"]), rmeta, out, i, it["clip"])
+    force_dst = out / f"forces/chunk-000/episode_{i:06d}.npz"
+    if traj_cache is not None and "force_pack" in traj_cache:
+        fo, frate, pin, fq, first_force_path = traj_cache["force_pack"]
+        _link_or_copy(first_force_path, force_dst)
+        return feats, fo, frate, pin, fq
     fo, ft = CF.force_timeline(ep["forces"], ep["step_dt"], ep["physics_dt"], ep["L"])
     frate = None
     if ft is not None and len(ft) > 1:  # force rate measured on the actual time axis
         frate = round(1.0 / float(np.median(np.diff(ft))), 3)
     pin = CF.pin_steps(ep["spawn_hold_steps"], Path(it["traj"]), ep["clip"])
     masks, fq = CF.quality({k: (v["force_n"], v["body_names"]) for k, v in fo.items()}, ft, ep["step_dt"], pin)
-    CF.write(out / f"forces/chunk-000/episode_{i:06d}.npz", fo, ft, masks)
+    CF.write(force_dst, fo, ft, masks)
+    if traj_cache is not None:
+        traj_cache["force_pack"] = (fo, frate, pin, fq, force_dst)
     return feats, fo, frate, pin, fq
 
 
@@ -245,21 +269,49 @@ def _add_optional_fields(rmeta, line, it, tx, tt, out, i, vfi, tinfo, tf):
         line[CM.RANGE_CLAMP_KEY] = rc
 
 
-def write_episode(out: Path, i: int, it: dict, index0: int, tasks: dict, TF, TS, K: int, J: int = 0) -> dict:
-    """Write episode i of a store (parquet = form columns, store.form with the dataset K)."""
+def _cached_traj_bundle(out: Path, it: dict, TF, TS, K: int, J: int) -> dict:
+    # [V054_TRAJ_DEDUP] Deduplicate TF.load / episode / OWN_SLOTS / f0_hold / task / forces across 5 visual looks
+    _tkey = (str(out), str(it["traj"]), it["clip"], K, J, str(it["task_info"]), (it.get("selection") or {}).get("source_clip"))
+    tc = _STORE_TRAJ_CACHE.get(_tkey)
+    if tc is not None:
+        return tc
     tf = TF.load(it["traj"])
-    ep, rmeta, rfix = rendered_episode(tf, TS, it)
-    fm = FM.form_episode(ep, tf.entities, tf.meta, it["clip"], K, J)
+    ep_base = episode(tf, TS, it["clip"])
     hold = CM.f0_hold(
         Path(it["task_info"]),
-        ep["step_dt"],
-        np.concatenate([v for k, v in sorted(ep["cols"].items()) if k.startswith("reference.object_pose.")], axis=1),
+        ep_base["step_dt"],
+        np.concatenate([v for k, v in sorted(ep_base["cols"].items()) if k.startswith("reference.object_pose.")], axis=1),
     )
-    steps = np.asarray(rmeta["frame_step"])
-    vfi = np.clip(np.rint(np.arange(ep["L"]) * ep["step_dt"] * rmeta["fps"]).astype(np.int64), 0, len(steps) - 1)
     task, tx, tt = episode_task(it["clip"], (it.get("selection") or {}).get("source_clip"))
     tinfo = json.loads(Path(it["task_info"]).read_text())
-    case = clip_case(tinfo)
+    tc = {
+        "tf": tf,
+        "ep_base": ep_base,
+        "hold": hold,
+        "task": (task, tx, tt),
+        "tinfo": tinfo,
+        "case_base": clip_case(tinfo),
+    }
+    if len(_STORE_TRAJ_CACHE) > 64:
+        _STORE_TRAJ_CACHE.clear()
+    _STORE_TRAJ_CACHE[_tkey] = tc
+    return tc
+
+
+def write_episode(out: Path, i: int, it: dict, index0: int, tasks: dict, TF, TS, K: int, J: int = 0) -> dict:
+    """Write episode i of a store (parquet = form columns, store.form with the dataset K)."""
+    tc = _cached_traj_bundle(out, it, TF, TS, K, J)
+    tf = tc["tf"]
+    ep = dict(tc["ep_base"], cols={k: np.array(v, copy=True) for k, v in tc["ep_base"]["cols"].items()})
+    rmeta = json.loads((Path(it["render_dir"]) / "render_meta.json").read_text())
+    rfix = CM.render_fix(ep["cols"], tf.entities, ep["channels"], rmeta)
+    fm = FM.form_episode(ep, tf.entities, tf.meta, it["clip"], K, J)
+    hold = tc["hold"]
+    steps = np.asarray(rmeta["frame_step"])
+    vfi = np.clip(np.rint(np.arange(ep["L"]) * ep["step_dt"] * rmeta["fps"]).astype(np.int64), 0, len(steps) - 1)
+    task, tx, tt = tc["task"]
+    tinfo = tc["tinfo"]
+    case = dict(tc["case_base"])
     ti = tasks.setdefault(task, len(tasks))
     extra = {
         "episode_index": np.full(ep["L"], i),
@@ -267,7 +319,7 @@ def write_episode(out: Path, i: int, it: dict, index0: int, tasks: dict, TF, TS,
         "task_index": np.full(ep["L"], ti),
         "video_frame_index": vfi,
     }
-    feats, fo, frate, pin, fq = _write_episode_files(out, i, fm, extra, it, rmeta, ep)
+    feats, fo, frate, pin, fq = _write_episode_files(out, i, fm, extra, it, rmeta, ep, traj_cache=tc)
     # render fields = every line field that comes from render_meta
     rpart = dict(
         **rfix,
@@ -356,18 +408,26 @@ def _write_meta(out, info, source, eps, pq_path, features, absent, vids):
     """info.json, collect.json and the per-episode stats."""
     (out / "meta/info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False, default=float))
     (out / "meta/collect.json").write_text(json.dumps(source, indent=1, ensure_ascii=False, default=float))
-    CL.write_stats(
-        out,
-        [
-            {
-                "episode_index": i,
-                "stats": CL.episode_stats(
-                    pq_path[i], features, absent[i], {k: v[i] for k, v in vids.items()}, _ffprobe, CL.ffmpeg_bin()
-                ),
-            }
-            for i in range(len(eps))
-        ],
-    )
+    # [V054_PAR_STATS] Parallelize per-episode stats computation (exact index order preserved)
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    _ff = CL.ffmpeg_bin()
+
+    def _one_stat(i: int):
+        return {
+            "episode_index": i,
+            "stats": CL.episode_stats(
+                pq_path[i], features, absent[i], {k: v[i] for k, v in vids.items()}, _ffprobe, _ff
+            ),
+        }
+
+    _nw = min(4, max(1, os.cpu_count() or 2), max(1, len(eps)))
+    if _nw > 1 and len(eps) >= 4:
+        with _TPE(max_workers=_nw, thread_name_prefix="ep_stats") as _ex:
+            _rows = list(_ex.map(_one_stat, range(len(eps))))
+    else:
+        _rows = [_one_stat(i) for i in range(len(eps))]
+    CL.write_stats(out, _rows)
 
 
 def _count_check(out, info, items, total):
@@ -388,6 +448,7 @@ def _count_check(out, info, items, total):
 def store(out: Path, items: list[dict], source: dict) -> dict:
     """items = [{traj, clip, render_dir, ...}] -> dataset at out. Returns a summary (counts)."""
     TF, TS = eval_modules()
+    _STORE_TRAJ_CACHE.clear()  # [V054_STORE_CLEAR]
     if n_old := fresh_out(out):
         print(f"[COLLECT_STORE] removed old store — {n_old} episodes · {out}", flush=True)
     tasks, eps, total, frates, pins, cams, feats, chans, fo = {}, [], 0, set(), set(), [], [], [], {}
@@ -447,6 +508,7 @@ def store(out: Path, items: list[dict], source: dict) -> dict:
             cameras=cameras_info(cams),
             loophole_counts={k: sum(e["loophole"] == k for e in eps) for k in LOOPHOLES},
             **{FM.FORM_KEY: FM.spec(K, ksrc, *ep0["form"], J=J)},
+            **SE.fields(env0[1]),
             # note text is stored in info.json (the old Korean value is in phase5 legacy_values.tsv)
             note="low-dim = policy steps · video aligned by video_frame_index · depth and force are outside the "
             "LeRobot standard · depth files with the same content are hard links (one copy on disk — move them with "

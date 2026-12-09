@@ -52,7 +52,7 @@ class ConfirmMixin:
         for f_ in range(T2):
             _Qp = _Q.clone() if (a.jump_max > 0 and f_ > 0) else None  # centre of the jump ball (jump_max)
             _Tf = Tt[f_ : f_ + 1].expand(_M, -1, -1).contiguous()
-            _Q, _pe, _re, _ = S["ik"]._dls(_Tf, a.track_iters, 1e-2, 0.0, _Q)
+            _Q, _pe, _re, _ = S["ik"]._dls_fast(_Tf, a.track_iters, 1e-2, 0.0, _Q, use_graph=False)
             _bad = _pe > 0.010
             if bool(_bad.any()) and _reseed_budget > 0:
                 _reseed_budget -= 1
@@ -79,7 +79,7 @@ class ConfirmMixin:
         _q0 = _ik.lo + _rq * _ik.rng_
         _q0[0] = torch.tensor(q_dp[0], dtype=DT, device=DEV)  # the DP solution is a candidate too
         _T0 = Tt[0:1].expand(_NS, -1, -1).contiguous()
-        _qs0, _pe0, _re0, _ = _ik._dls(_T0, 60, 1e-2, 0.0, _q0)
+        _qs0, _pe0, _re0, _ = _ik._dls_fast(_T0, 60, 1e-2, 0.0, _q0, use_graph=False)
         _ok0 = ((_pe0 < 0.010) & (_re0 < 8.0)).cpu().numpy()
         _qn0 = _qs0.cpu().numpy()
         _sd = []
@@ -103,7 +103,7 @@ class ConfirmMixin:
         # so a freshly solved solution at the exact target is what is needed.
         _Q2 = _Q.clone()
         _Q2[_bad] = torch.tensor(q_dp[f_], dtype=DT, device=DEV)
-        _Q2, _pe2, _, _ = S["ik"]._dls(_Tf, 8, 1e-2, 0.0, _Q2)
+        _Q2, _pe2, _, _ = S["ik"]._dls_fast(_Tf, 8, 1e-2, 0.0, _Q2, use_graph=False)
         _imp = _pe2 < _pe
         if _Qp is not None:  # jump ball
             _imp = _imp & ((_Q2 - _Qp).norm(dim=-1) <= a.jump_max)
@@ -120,7 +120,7 @@ class ConfirmMixin:
             else:
                 _q3 = _ik.lo + _rq3 * _ik.rng_
             _Tf3 = Tt[f_ : f_ + 1].expand(_NS, -1, -1).contiguous()
-            _q3, _pe3, _re3, _ = _ik._dls(_Tf3, 40, 1e-2, 0.0, _q3)
+            _q3, _pe3, _re3, _ = _ik._dls_fast(_Tf3, 40, 1e-2, 0.0, _q3, use_graph=False)
             _v3 = (_pe3 < 0.010) & (_re3 < 8.0)
             if bool(_v3.any()):
                 # switch to the valid solution closest to the previous pose (continuity first)

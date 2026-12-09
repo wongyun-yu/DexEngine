@@ -21,6 +21,66 @@ ALLOW_FILE = "allow.json"
 ALLOW_MARK = "[LOOK_ALLOW]"
 
 
+def _allow_cache_dirs(plan: dict) -> list[Path]:
+    import os as _os
+
+    out: list[Path] = []
+    if len(Path(plan["out"]).parents) >= 3:
+        out.append(Path(plan["out"]).parents[2] / "_allow_cache")
+    for k in ("V05_ALLOW_CACHE_PVC", "V05_ALLOW_CACHE_SHARED"):
+        v = _os.environ.get(k, "").strip()
+        if v:
+            p = Path(v)
+            if p not in out:
+                out.append(p)
+    return out
+
+
+def _read_allow_cache(cdirs: list[Path], clip: str, osha: str) -> tuple[dict, dict, Path] | None:
+    for cd in cdirs:
+        cf = cd / f"{osha}.json"
+        if not cf.is_file():
+            continue
+        try:
+            cr = json.loads(cf.read_text())
+            if cr.get("traj") == clip and cr.get("orig_sha16") == osha and "allow" in cr and "scene_info" in cr:
+                return cr["allow"], cr["scene_info"], cf
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def _write_allow_cache(cdirs: list[Path], clip: str, osha: str, allow: dict, scene_info: dict) -> None:
+    import os as _os
+
+    payload = json.dumps(
+        {"traj": clip, "orig_sha16": osha, "allow": allow, "scene_info": scene_info}, ensure_ascii=False, default=float
+    )
+    for cd in cdirs:
+        try:
+            cd.mkdir(parents=True, exist_ok=True)
+            cf = cd / f"{osha}.json"
+            tmp = cf.with_name(cf.name + f".tmp.{_os.getpid()}")
+            tmp.write_text(payload)
+            tmp.replace(cf)
+        except (OSError, ValueError, TypeError):
+            pass
+
+
+def allow_cache_hit(plan: dict) -> bool:
+    """True iff plan's original trajectory has a valid _allow_cache entry on disk (0 measure renders guaranteed)."""
+    import hashlib as _hl
+    import os as _os
+
+    if _os.environ.get("V05_REUSE_ALLOW", "1") != "1":
+        return False
+    orig_t = (plan.get("trajs") or [None])[0]
+    if not orig_t or not Path(orig_t["traj"]).is_file():
+        return False
+    osha = _hl.sha256(Path(orig_t["traj"]).read_bytes()).hexdigest()[:16]
+    return _read_allow_cache(_allow_cache_dirs(plan), orig_t["name"], osha) is not None
+
+
 class _LookRunSteps:
     """The LookRun steps that need nothing from the factory scope (bind, measure, painted, spare); LookRun puts
     this class before augvis.render._Run in its bases, as if the methods were written in its own body."""
@@ -69,9 +129,27 @@ class _LookRunSteps:
                 f"{MARK} allow measurement exposure {LREV.exposure_now()} != canonical "
                 f"{LREV.exposure_s(0.0)}: the cards would split"
             )
+        import hashlib as _hl
+        import os as _os
+
         t0 = time.perf_counter()
         self.bind(T)
-        self.measure_base()
+        _orig_p = Path(plan["trajs"][0]["traj"])
+        _osha = _hl.sha256(_orig_p.read_bytes()).hexdigest()[:16] if _orig_p.is_file() else ""
+        _cdirs = _allow_cache_dirs(plan)
+        _hit = (
+            _read_allow_cache(_cdirs, T["clip"], _osha)
+            if (_osha and _os.environ.get("V05_REUSE_ALLOW", "1") == "1")
+            else None
+        )
+        self._v054g_loaded_allow = _hit is not None
+        if _hit is not None:
+            self.allow, self.scene_info, _cf = _hit
+            print(f"[RENDER_CLIP] {ALLOW_MARK} from=cross_round_cache {_cf} · measure renders 0", flush=True)
+        else:
+            self.measure_base()
+            if _osha:
+                _write_allow_cache(_cdirs, T["clip"], _osha, self.allow, self.scene_info)
         args = {k: int(v) for k, v in plan["deck"].items()}
         self.rows = self.AS.sample_set(self.allow, plan["look_key"], **args)
         return {
@@ -147,6 +225,37 @@ class _LookRunSteps:
         }
 
 
+def _ensure_swept_cached(run_obj, T: dict, clk) -> float:
+    # [V054_SWEPT_CACHE] Reuse identical build_swept() across random looks r0..r3 in worker RAM
+    import os as _os
+
+    t = clk()
+    _sp = Path(T["traj"])
+    try:
+        _sst = _os.stat(_sp)
+        _skey = (T["clip"], str(_sp), _sst.st_size, _sst.st_mtime_ns, bool(run_obj.aerial))
+    except OSError:
+        _skey = None
+    _sc = globals().setdefault("_V054_SWEPT_CACHE", {})
+    if _skey is not None and _skey in _sc and _os.environ.get("V05_CACHE_SWEPT", "1") == "1":
+        _sw, _sl = _sc[_skey]
+        run_obj.sw = _sw
+        run_obj.t_swept = 0.0
+        run_obj.ctx = {"desk": run_obj.desk, "swept": _sw, "sightlines": _sl}
+        print(
+            f"[AUGVIS] scene {run_obj.clip} · {'aerial' if run_obj.aerial else 'desk'} · swept cached "
+            f"({len(_sl)} sightlines · 0.0 s)",
+            flush=True,
+        )
+    else:
+        run_obj.build_swept()
+        if _skey is not None:
+            if len(_sc) > 32:
+                _sc.clear()
+            _sc[_skey] = (run_obj.sw, run_obj.ctx["sightlines"])
+    return round(clk() - t, 2)
+
+
 def look_run_cls():
     from dexengine.record.looks.augvis import render as AR
     from dexengine.record.render.clip_session import MARK  # owner of the session marker (the caller, already loaded)
@@ -188,10 +297,8 @@ def look_run_cls():
             if self.clip != T["clip"]:
                 self.bind(T)
             if getattr(self, "swept_for", None) != T["clip"]:
-                t = clk()
-                self.build_swept()
-                self.swept_for, info["swept_s"] = T["clip"], round(clk() - t, 2)
-            rq = plan.get("redraw")
+                self.swept_for, info["swept_s"] = T["clip"], _ensure_swept_cached(self, T, clk)
+            rq = ep.get("redraw") or plan.get("redraw")
             if rq is not None:  # brightness gate redraw (record redraw): the original card is not applied
                 spec, more = self.spare(T, ep, plan, int(rq["k"]))
                 return spec, dict(info, **more)

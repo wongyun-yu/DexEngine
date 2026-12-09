@@ -14,16 +14,23 @@ from dexengine.core.rules.source import _paths
 LEDGER_PREFIX = "status_final_"
 
 
-def ledger_file(axis: str, hand: str, root=None):
-    """Final ledger of axis `axis` for hand `hand` — `overfit/hands/<hand>/ledger/status_final_<axis>.tsv`. **The only
-    place that builds the name** (the fold writes through it, ledger_files reads through it). The hand is named by the
-    **folder**, not the file name."""
+def _ledger_layer(floating: bool) -> str:
+    """The run layer of a final ledger: the arm body's (`run_ledger`) or the floating-hand world's
+    (`run_ledger_floating`). The two worlds adopt different clips (no arm search, IK or retime on the floating
+    branch), so their ledgers live in separate folders and a reader of one never sees the other."""
+    return "run_ledger_floating" if floating else "run_ledger"
+
+
+def ledger_file(axis: str, hand: str, root=None, *, floating: bool = False):
+    """Final ledger of axis `axis` for hand `hand` — `overfit/hands/<hand>/ledger/status_final_<axis>.tsv`
+    (`ledger_floating/` for the floating-hand world). **The only place that builds the name** (the fold writes through
+    it, ledger_files reads through it). The hand is named by the **folder**, not the file name."""
     if not axis or "/" in axis:
         raise ValueError(f"ledger axis {axis!r} — must be non-empty and hold no path separator")
-    return _paths().run_path("run_ledger", hand, root=root) / f"{LEDGER_PREFIX}{axis}.tsv"
+    return _paths().run_path(_ledger_layer(floating), hand, root=root) / f"{LEDGER_PREFIX}{axis}.tsv"
 
 
-def ledger_files(pattern: str = "*", hand: str | None = None, root=None) -> list:
+def ledger_files(pattern: str = "*", hand: str | None = None, root=None, *, floating: bool = False) -> list:
     """Final ledger files of the hand — the **single entry** for reading ledgers.
     `hand=None` = the running hand (ACTIVE_HAND). Pass a name only to read another hand's adopted set
     (segment split --adopted-from, campaign report).
@@ -35,7 +42,7 @@ def ledger_files(pattern: str = "*", hand: str | None = None, root=None) -> list
     `dexengine.core.paths.main_root()`). Default: this file's tree.
     """
     h = hand or active_hand()
-    d = _paths().run_path("run_ledger", h, root=root)
+    d = _paths().run_path(_ledger_layer(floating), h, root=root)
     if not d.is_dir():
         return []
     return sorted(d.glob(f"{LEDGER_PREFIX}{pattern}.tsv"))

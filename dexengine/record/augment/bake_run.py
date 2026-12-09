@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dexengine.record.augment import floating as AF
 from dexengine.record.augment.bake import (
     ENV_POOL_DIR,
     ENV_POOL_KEY,
@@ -89,6 +90,8 @@ def bake_one(pool: Pool, src, shadow: Path, rec: dict, seed: dict, xr: bool, v: 
     if rc != 0:
         rec.update(status="reject", why="bake", detail=_abort_reason(log), bake=b)
         return rec
+    if AF.on(src.arm):  # floating length rule (no arm IK caches)
+        return AF.length_record(rec, tree, {s: Path(shadow) / src.wrist_rel[s] for s in ("right", "left")}, name, b)
     nr, nl, nq = SR.halfwrite_lengths(ikf["right"], ikf["left"], tree / "0/trajectory_kinematic.npz")
     kin = np.load(tree / "0/trajectory_kinematic.npz")
     b.update(
@@ -113,8 +116,9 @@ def bake_all(src, shadow: Path, recs: list[dict], bundle: Path, jobs: int | None
     if not todo:
         return {"boot_s": 0.0, "n": 0, "chunk": ctx["tag"], "active": ctx["active"], "log_dir": str(log_dir)}
     _z, xr, _f = base_kin(src)
-    v = values(src)
-    sd = {r["name"]: seeds(src, int(r["k"]), bundle) for r in todo}
+    fl = AF.on(src.arm)  # floating: no arm chain values, no IK seeds (augment.floating)
+    v = {} if fl else values(src)
+    sd = {r["name"]: {} if fl else seeds(src, int(r["k"]), bundle) for r in todo}
     for r in todo:
         clean_outputs(src, shadow, r["name"])
         r["alias"] = alias_base(src, shadow, r["name"])

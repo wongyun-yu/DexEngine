@@ -105,10 +105,10 @@ def audit_and_print(scene) -> dict:
 
 
 def _audit_floating(scene, hand: str) -> dict:
-    """Floating hand: the source of the per-side version = floating_hand.source_urdf (the data-world combo's canonical
-    sim body, limit suffix included)."""
+    """Floating hand: the source of the per-side version = floating_hand.source_urdf (the BODY_ARM combo's
+    canonical sim body, limit suffix included)."""
     _fh = hooks.floating_hand()
-    dw = _fh.DATA_WORLD_ARM
+    dw = _fh.BODY_ARM
     label = sim_hand_limits(dw, hand)
     head = f"[USD_VARIANT] hand={hand} variant=(floating hand · source {dw}) limits={label or 'vendor'}"
     urdf = _fh.source_urdf(hand)

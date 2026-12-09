@@ -210,8 +210,19 @@ case "$TAG" in
 esac
 NCLIP=$(grep -c . "$CLIPS")
 ground_check_clips
+# Floating hand (arms.ArmSpec.floating): f0 is shared, then the closed-form desk anchor replaces judge · arm IK · retime
+# · gate (dexengine.placement.floating_anchor — the one branch point; marker [FH_ANCHOR]).
+FH_BRANCH=0
+python3 -c 'import sys; from dexengine.core.arms import ARM_REGISTRY as R; sys.exit(0 if R[sys.argv[1]].floating else 1)' "$ARM" && FH_BRANCH=1
+if [ "$FH_BRANCH" = 1 ]; then   # arm-only options have no consumer on the floating branch: refuse, never ignore
+  for _o in "JUDGE_ONLY=$JUDGE_ONLY:0" "SKIP_JUDGE=$SKIP_JUDGE:0" "JUDGE_EXTRA=$JUDGE_EXTRA:" \
+            "PLACE_RESELECT=$PLACE_RESELECT:" "RETRY_REC=$RETRY_REC:" "EXH_RESUME=$EXH_RESUME:" \
+            "RETIME_ARM_PATH=$RETIME_ARM_PATH:off" "RETIME_SAFETY=$RETIME_SAFETY:1.15" "RETIME_MAX_STRETCH=$RETIME_MAX_STRETCH:3.0"; do
+    _kv=${_o%:*}; [ "${_kv#*=}" = "${_o##*:}" ] || { echo "[stage2] ✗ --arm $ARM: ${_kv%%=*}=${_kv#*=} is an arm-path option (no consumer on the floating branch)" >&2; exit 2; }
+  done
+fi
 # The judge loads the reach maps of both sides.
-pipeline_require "reach map (${COMBO})" "$POOL/${COMBO}_right/meta.npz" "$POOL/${COMBO}_left/meta.npz" || exit 2
+[ "$FH_BRANCH" = 1 ] || pipeline_require "reach map (${COMBO})" "$POOL/${COMBO}_right/meta.npz" "$POOL/${COMBO}_left/meta.npz" || exit 2
 if [ "$SKIP_JUDGE" = 1 ]; then
   # Resume: the judge outputs must be in that OUT (no silent bake of 0 clips).
   pipeline_require "judge plans (--skip-judge resume)" "$OUT/plans.jsonl" || exit 2
@@ -311,7 +322,23 @@ if [ ! -s "$OUT/clips_judge.txt" ]; then
   NROW=$(python3 -m dexengine.placement.ledger --count "$OUT/status_ledger.tsv") \
     || { echo "[stage2] cannot read the status ledger (all-f0-failed path — see the [status] lines) — $OUT/status_ledger.tsv" >&2; exit 1; }
   echo "[stage2] $TAG combo=$COMBO_V clips=$NCLIP · f0 failed $NF0 · ledger ${NROW} rows" | tee "$OUT/summary.txt"
+  if [ "$FH_BRANCH" = 1 ]; then exit 0; fi   # the floating world folds only its anchor rows (nothing adopted here)
   ground_fold
+  exit 0
+fi
+if [ "$FH_BRANCH" = 1 ]; then
+  [ -z "$VARIANT" ] || { echo "[stage2] --arm $ARM: --variant is not supported on the floating branch" >&2; exit 2; }
+  echo "[stage2] floating hand: desk anchor + bake → $TROOT (no placement search · arm IK · arm retime · gate)"
+  _fh_fold=(); if [ "$FOLD" = 1 ]; then _fh_fold=(--fold); fi   # into the floating world's own final ledger (its roster)
+  "$PYI" -m dexengine.placement.floating_anchor --hand "$HAND" --dataset "$DATASET" --emb "$EMB" \
+    --clips "$OUT/clips_judge.txt" --f0-root "$F0" --out "$OUT" "${_fh_fold[@]}" > "$OUT/floating.log" 2>&1
+  _fh_rc=$?
+  grep -a '^\[FH_ANCHOR\]\|^floating stage2' "$OUT/floating.log" | tail -n 3
+  if [ "$FOLD" = 1 ]; then grep -a '^\[FH_ANCHOR\] ledger:' "$OUT/floating.log"; fi
+  [ "$_fh_rc" = 0 ] || { echo "[stage2] ✗ floating branch rc=$_fh_rc — $OUT/floating.log" >&2; exit "$_fh_rc"; }
+  # Contact labels on the tree's (identity) time axis — the same arm-agnostic step as the arm path (3b).
+  NB=$(grep -c . "$OUT/baked_ok.txt" || true)
+  ground_contact_derive
   exit 0
 fi
 # Judgeability per clip, up front: the judge would stamp a clip without its inputs "rejected". It reads the f0 shadow
