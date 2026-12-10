@@ -77,6 +77,12 @@ tremor noted in `v0.5.5`. All opt-in switches preserve legacy defaults cleanly u
 
 ### Production fleet reliability & zero-leak pipeline engineering
 
+- **Built-in process-level THP compaction-storm guard (`dexengine/core/thp_guard.py`, `dexengine/__init__.py`, `scripts/stage4_record.py`):**
+  - Automatically exports `NUMPY_MADVISE_HUGEPAGE=0`, clears `THP_MEM_ALLOC_ENABLE`, and invokes unprivileged Linux
+    `prctl(PR_SET_THP_DISABLE, 1)` on startup (before NumPy import), inherited across `fork`/`exec` by all child
+    workers (Isaac Sim, renderer, ffmpeg) to prevent multi-worker direct memory compaction storms on `defrag=madvise`
+    hosts. Opt out via `DEXENGINE_ALLOW_THP=1`.
+
 - **Orphan-zero `ClaimLease`, `LeaseHeartbeat` & `reap_stale_claims` (`dexengine/record/pipeline/decoupled.py`):**
   - Replaces static lock directories with TTL-leased claims renewed by a background `LeaseHeartbeat` thread and
     automatically reclaimed on crash, OOMKill, or host disconnect so claims can never leak as permanent orphans.
