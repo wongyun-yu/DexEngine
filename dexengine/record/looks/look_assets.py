@@ -90,7 +90,7 @@ WILLOW_NOTICE = (
 
 # ---- local mirror ----
 def mirror_root() -> Path:
-    # [V054C_LOCAL_LOOKD] Allow local NVMe copy of collect_look_d (look_d.meta()['mirror'] stays canonical MIRROR_REL)
+    # Allow local NVMe copy of collect_look_d (look_d.meta()['mirror'] stays canonical MIRROR_REL)
     _ov = os.environ.get("DEXENGINE_LOOK_D_MIRROR", "").strip()
     if _ov and Path(_ov).is_dir():
         return Path(_ov)

@@ -266,8 +266,8 @@ def _check_dataset_and_side(parser, args_cli):
     _sd = os.path.abspath(args_cli.sequence_dir)
     if not os.path.isdir(_sd):
         parser.error(f"--sequence_dir does not exist: {_sd}")
-    # [V054C_SEQDIR_CACHE] Cache 2,000+ clip dir scan in persist_kit RAM keyed by (_sd, st_mtime_ns)
-    _sd_cache = globals().setdefault("_V054C_SEQDIR_MAP", {})
+    # Cache 2,000+ clip dir scan in persist_kit RAM keyed by (_sd, st_mtime_ns)
+    _sd_cache = globals().setdefault("_SEQDIR_MAP_CACHE", {})
     try:
         _sd_mt = os.stat(_sd).st_mtime_ns
     except OSError:

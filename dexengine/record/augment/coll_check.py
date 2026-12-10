@@ -30,7 +30,7 @@ _NPZ_CACHE: dict = {}
 
 
 def _load_rollouts_cached(run_dir: str):
-    # [V054_NPZ_INODE_LRU1] Key by (st_dev, st_ino) with LRU-1 and native dtype (fixes 15-30 GB leak).
+    # Key by (st_dev, st_ino) with LRU-1 and native dtype (fixes 15-30 GB leak).
     p = Path(run_dir) / "rollouts.npz"
     st = os.stat(p)
     key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -69,7 +69,8 @@ def hand_hand_min_mm(tree: Path, ds: str, main: Path, arm_names: dict, q: dict, 
     """Minimum hand-hand overlap (mm, negative = penetration) over frames every HH_STRIDE of q {side: (T,7)} · fingers
     {side: (T,n)}. The object block is the tree qpos (same frame, the last frame at the end; (1) has no objects)."""
     m = _hh_model(tree, ds, main)
-    qpos = np.load(tree / "0/trajectory_kinematic.npz")["qpos"]
+    with np.load(tree / "0/trajectory_kinematic.npz") as _kz:
+        qpos = _kz["qpos"]
     T = min(len(q["right"]), len(q["left"]))
     best = HH_DISTMAX
     for t in range(0, T, HH_STRIDE):
@@ -88,12 +89,12 @@ def hand_hand_min_mm(tree: Path, ds: str, main: Path, arm_names: dict, q: dict, 
 
 
 def _ik(path: Path):
-    z = np.load(path, allow_pickle=True)
-    return (
-        [str(x) for x in z["arm_joint_names"]],
-        np.asarray(z["arm_joint_positions_all"], np.float64),
-        np.asarray(z["base_xyz"], float),
-    )
+    with np.load(path, allow_pickle=True) as z:
+        return (
+            [str(x) for x in z["arm_joint_names"]],
+            np.asarray(z["arm_joint_positions_all"], np.float64),
+            np.asarray(z["base_xyz"], float),
+        )
 
 
 def _check(c: dict, tree: Path, q: dict, fingers=None) -> tuple[bool, str, float]:
@@ -178,7 +179,7 @@ def post_one(arg) -> dict:
     ci = int(z["kept_clip"][j])
     name = str(z["clip_names"][ci])
     off, L = int(z["kept_offset"][j]), int(z["kept_length"][j])
-    S = np.asarray(z["states"][off : off + L], np.float64)  # [V054_SLICE_F64]
+    S = np.asarray(z["states"][off : off + L], np.float64)
     tree = Path(shadow) / c["trees_rel"] / name
     names, q, fing, base = {}, {}, {}, None
     for s in ("right", "left"):

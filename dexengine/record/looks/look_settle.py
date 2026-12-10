@@ -13,10 +13,11 @@ from dexengine.record.looks.look_assets import MARK
 SETTLE_TOL, SETTLE_MAX = 0.6, 60
 # Settle stage 1 (loading): mean pixel |delta| (8 bit) between consecutive captures (4 renders each) must drop below
 # SETTLE_TOL within SETTLE_MAX rounds, otherwise the run dies.
-# Plateau (two-eye settle only): converged also when, from round FLAT_N on, the last FLAT_K deltas have a relative
-# half-window difference < FLAT_EPS, a linear trend (change over the window / mean) of magnitude < FLAT_EPS, and a
-# mean < FLAT_CAP (a large desk in both eyes keeps the noise floor above SETTLE_TOL after loading has finished).
-SETTLE_FLAT_N, SETTLE_FLAT_K, SETTLE_FLAT_EPS = 56, 16, 0.05
+# Plateau: converged also when, from round FLAT_N on (20 rounds = 100 renders), the last FLAT_K=12 deltas (60 renders)
+# have a relative half-window difference < FLAT_EPS, a linear trend (change over the window / mean) of magnitude <
+# FLAT_EPS, and a mean < FLAT_CAP (bright/beautify scenes keep a flat TAA noise floor above SETTLE_TOL once loading
+# has finished; previously FLAT_N=56 spun blindly for 280 renders before checking).
+SETTLE_FLAT_N, SETTLE_FLAT_K, SETTLE_FLAT_EPS = 20, 12, 0.05
 SETTLE_FLAT_CAP = 2 * SETTLE_TOL
 # Settle stage 2 (light-transport drift): channel-mean difference of two captures DRIFT_GAP renders apart, after
 # DRIFT_EXTRA renders, until < DRIFT_TOL (8 bit), at most DRIFT_MAX times; hitting the cap is recorded in
@@ -80,7 +81,7 @@ def settle_load(rig, info: dict | None = None) -> int:
     below SETTLE_TOL; returns the number of rounds. Two-eye settles also converge on a plateau (settle_flat, from
     round SETTLE_FLAT_N; recorded in info). Dies when it never converges."""
     prev, trace = None, []
-    flat_on = SETTLE_CAMS == ("egoL", "egoR")
+    flat_on = True  # allow plateau convergence on bright egoL+exo scenes too
     use_gpu = callable(getattr(rig, "capture_gpu", None))
     for r in range(SETTLE_MAX):
         cur = _settle_capture(rig, use_gpu)
@@ -105,7 +106,8 @@ def settle_load(rig, info: dict | None = None) -> int:
                     f"(above {SETTLE_TOL}; flat = loading done)",
                     flush=True,
                 )
-                print(f"{SETTLE_EYES_MARK} {SETTLE_CAMS} · {SETTLE_EYES_ENV}=2", flush=True)
+                if SETTLE_CAMS == ("egoL", "egoR"):
+                    print(f"{SETTLE_EYES_MARK} {SETTLE_CAMS} · {SETTLE_EYES_ENV}=2", flush=True)
                 if info is not None:
                     info.update(plateau=True, rounds=r + 1, **f)
                 return r + 1

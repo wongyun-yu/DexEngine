@@ -83,6 +83,11 @@ class HandSpec:
     """Independent finger joints, ACTION order (must match the retarget dataset
     qpos order after the 6 virtual-wrist dims for fully-actuated hands)."""
 
+    finger_joint_group_idx: tuple[int, ...]
+    """SSOT per-joint finger index (0=thumb, 1=index, 2=middle, 3=ring, 4=pinky) aligned 1:1
+    with ``finger_joint_names_right``. Used for per-finger contact-gated rewards without fragile
+    joint-name string heuristics (handles numeric dg5f_s, xhand_pro ltspalm->4, sharpa_wave 5-dof thumb/pinky)."""
+
     coupled_joint_names_right: tuple[str, ...]
     """Mimic-coupled joints (empty for fully-actuated hands)."""
 
@@ -426,6 +431,16 @@ class HandSpec:
             raise ValueError(
                 f"HandSpec({self.name!r}): vendor_mjcf and rig_palm_site go together (a vendor_mjcf rig states its "
                 f"palm site; a URDF rig derives it from palm_site_offset)"
+            )
+        if len(self.finger_joint_group_idx) != len(self.finger_joint_names_right):
+            raise ValueError(
+                f"HandSpec({self.name!r}): finger_joint_group_idx length {len(self.finger_joint_group_idx)} "
+                f"!= finger_joint_names_right length {len(self.finger_joint_names_right)}"
+            )
+        bad_g = [g for g in self.finger_joint_group_idx if g not in (0, 1, 2, 3, 4)]
+        if bad_g:
+            raise ValueError(
+                f"HandSpec({self.name!r}): finger_joint_group_idx has out-of-range values {bad_g} (need 0..4)"
             )
         allow = self.sim_finger_hyperext_allow_deg
         if allow is not None:

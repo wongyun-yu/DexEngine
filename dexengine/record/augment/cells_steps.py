@@ -97,7 +97,7 @@ def judge_script(
             ". scripts/_isaac_py.sh || exit 2",
             "PYI=$(isaac_py) || exit 2",
             f"exec bash scripts/capped.sh -m {q(mem)} -n augcells-{mode}-{os.getpid()}-{int(time.time())}{_ntag} -- "
-            "nice -n 10 "  # [V054_JUDGE_NICE10]
+            "nice -n 10 "
             f'timeout -k 60 {int(timeout_s)} "$PYI" dexengine/placement/judge/core.py {" ".join(map(q, head))} '
             f"$CANON_JUDGE_FLAGS {' '.join(map(q, tail))}",
         ]
@@ -118,7 +118,9 @@ def judge_env(cond: dict, gpu: str) -> dict:
     )
 
 
-def _run_judge_one(cond: dict, mode: str, bundle: Path, clips: list[str], gpu: str, chunk: str, mem: str, shard_tag: str = "") -> dict:
+def _run_judge_one(
+    cond: dict, mode: str, bundle: Path, clips: list[str], gpu: str, chunk: str, mem: str, shard_tag: str = ""
+) -> dict:
     """One judge run: rc 0 ∧ clips of the DONE line = list ∧ end marker lines = list (same set) -> measured seconds."""
     _sfx = f"_{shard_tag}" if shard_tag else ""
     work = bundle / "_judge" / f"{mode}_{dt.datetime.now().strftime('%Y%m%dT%H%M%S')}_{os.getpid()}{_sfx}"
@@ -183,7 +185,14 @@ def run_judge(cond: dict, mode: str, bundle: Path, clips: list[str], gpu: str, c
     for o in outs:
         per_all.update(o["per_clip"])
     say(f"judge {mode} SHARDED x{_n_shards} DONE clips {len(clips)} · wall {wall_all:.0f} s · shards {len(outs)}")
-    return {"work": outs[0]["work"], "shards": outs, "sec": round(wall_all, 1), "per_clip": per_all, "boot_sec": round(max(o["boot_sec"] for o in outs), 1), "rc": 0}
+    return {
+        "work": outs[0]["work"],
+        "shards": outs,
+        "sec": round(wall_all, 1),
+        "per_clip": per_all,
+        "boot_sec": round(max(o["boot_sec"] for o in outs), 1),
+        "rc": 0,
+    }
 
 
 # ── stage state (skipped only with the same fingerprint)

@@ -106,7 +106,7 @@ def check(
     with _tree_scene(tree):
         ctx, desk_xy, fingers = _inputs(arm, hand, tree, q, qpos=qpos, fingers=fingers)
         _sups = SSF.scene_supports(tree)
-        # [V054_FAST_REJECT] Mathematically exact coarse-subset reject (zero false rejects, zero false accepts)
+        # Mathematically exact coarse-subset reject (zero false rejects, zero false accepts)
         _ok_fast, _why_fast = SCL.pen_cross_guard_fast_reject(
             ctx, q, z_off, desk_xy, fingers=fingers, supports=_sups
         )

@@ -4,6 +4,130 @@ Every version lists its changes in behaviour or output against the version befor
 written here in the same commit as the code that makes it. Changes that leave every output unchanged are listed last
 in their version.
 
+## v0.6 (from v0.5.5)
+
+`v0.6` upgrades DexEngine from `v0.5.5` with **end-to-end mass-scale Stage-4 rendering acceleration** (auto
+VRAM-tiered `K`-batched `TiledCameraCfg`, hardware NVENC H.264, lossless `zstd-6` depth, streaming `144×`-lower-RAM
+LeRobot stats, and a production CLI for CPU/GPU decoupled workers), **full robot body + 4-hand 3-channel PBR visual
+beautification with a zero-untextured-objects guarantee (`V06_BEAUTIFY=1`)**, **zero-leak production reliability**
+(`ClaimLease`, `fcntl.flock` FIFO `ResourceGate`, `scratch_guard`, progress/GPU watchdog, preflight validator, and
+SIGPIPE/zombie-safe worker reapers), and **Post-Grasp Contact-Gated Finger Smoothness** resolving the post-grasp finger
+tremor noted in `v0.5.5`. All opt-in switches preserve legacy defaults cleanly unless enabled.
+
+### Stage-4 mass-scale rendering, encoding & CPU/GPU decoupling
+
+- **End-to-end auto VRAM-tiered `K`-batched `TiledCameraCfg` rendering (`V05_BATCH_ENVS=auto|4`, `dexengine/record/render/{batched,episode,clip_session,markers_scene,cameras,clip_all}.py`, `dexengine/record/looks/augvis/{scene,render}.py`, `dexengine/record/scene/supports.py`, `dexengine/record/session/{entry,persist_kit}.py`, `dexengine/rl/{cli,env_setup/scene_look}.py`):**
+  - Completes end-to-end temporal-batched rendering over `v0.5.5`'s `BatchedRig` foundation: anchors `GridCloner` `env_0`
+    at `(0, 0, 0)` with `24.0 m` zero-overlap/UV-aligned room spacing (`BATCH_ENV_SPACING_M`), cloning Look-D rooms,
+    walls, floors, ceilings, baseboards, ceiling panels, props, distractors, and per-trajectory supports/extras/place
+    markers onto `env_1..K-1`.
+  - Adds automatic VRAM-tiered batch sizing (`auto_batch_envs` / `V05_BATCH_ENVS=auto` scaling across 16–80 GiB GPUs)
+    and sub-windowed temporal `K`-chunking (`capture_frames_batched`, bounded `<= 40` frames/env host buffer) across
+    both Look-D and every random augvis look with exact sequential `EpisodeWriter` order and 1 batched async D2H sync
+    per step.
+  - Empirically verified on a 48 GiB GPU (197 frames × 5 looks, Ego L/R 720p + Exo 1920p + Ego Depth): **2.34×–2.45×**
+    faster frame rendering (`13.1 s → 5.3–5.6 s`, `25.5 ms/frame` vs `61.1 ms/frame`) at **13.9 GiB VRAM** (`K=4`
+    sweet spot), with **0.009 mm depth MAE (0.000 mm p99)** across all 5 looks and **40.0 dB RGB PSNR** on `env_0`
+    (`K=1` `TiledCameraCfg` remains available at `41.0–41.4 dB` RGB PSNR and `0.00000 mm` depth MAE).
+- **Hardware NVENC encoding, lossless `zstd-6` depth & `144×` streaming LeRobot stats (`dexengine/record/render/writer.py`, `dexengine/record/store/{lerobot,store}.py`):**
+  - Added `V05_NVENC=1` (`h264_nvenc`, auto-probing system `/usr/bin/ffmpeg` with automatic first-frame fallback to
+    `libx264`), removing the CPU `libx264` write bottleneck (`2.7–4.1 s/ep`) exposed by `K=4` rendering.
+  - Added configurable `V05_DEPTH_ZSTD_LEVEL` (default `12`; `6` measured **`6.6 s → 3.6 s` = `1.83×` faster** at exact
+    **0.00000 mm / max 0 mm** lossless depth parity).
+  - Replaced full-episode in-memory stats accumulation in `lerobot.py` with streaming Welford/min-max statistics
+    (`~144×` lower peak RAM during large-bundle dataset finalization).
+- **Production CLI for CPU/GPU decoupled Stage-4 pipeline (`dexengine/record/pipeline/decoupled.py`, `scripts/stage4_record.py`):**
+  - Added `scripts/stage4_record.py decoupled` CLI (`enqueue`, `cpu-worker`, `gpu-worker`, `reclaim`, `requeue-failed`,
+    `status`) with `v0.6` `gpu_env_defaults` (`V05_TILED_CAMERA=1`, `V05_BATCH_ENVS=auto`, `V05_FIRST_WARMUP=8`,
+    `V05_NVENC=1`, `V05_DEPTH_ZSTD_LEVEL=6`).
+- **Render-hang watchdog & look-settle optimization (`dexengine/record/session/launch.py`, `dexengine/record/looks/look_settle.py`):**
+  - Lowered per-job `persist_kit` stall timeout (`V05_PERSIST_STALL_S`) to `360 s` (6 min) and enabled flat-settle early
+    exit (`flat_on=True`) in `look_settle.py`.
+
+### Visual beautification, full robot/4-hand 3-channel PBR textures & zero-untextured-objects (`V06_BEAUTIFY=1`)
+
+- **Procedural 3-channel tileable PBR texture engine (`dexengine/record/looks/pbr_tex.py`):**
+  - Pure NumPy+PIL seamlessly periodic `256×256` generator producing correlated `albedo` (sRGB), `roughness` (raw L),
+    and tangent-space `normal` (RGB) maps across 8 physically grounded surface archetypes (`brushed`, `beadblast`,
+    `silicone`, `fabric`, `wood`, `ceramic`, `organic`, `leather`) bound via object-space triplanar `OmniPBR.mdl`.
+- **Full RB-Y1 robot body + ALL 4 hands textured & wrist-adapter default (`dexengine/core/hand_looks.py`, `dexengine/robots/usd/{hand_look,render_body}.py`):**
+  - **RB-Y1 body (`render_body.py`)**: upgrades flat CAD arm & torso materials to 3-channel brushed satin aluminum,
+    satin bead-blasted silver, and dark-anodized graphite, with arm-hand wrist adapters (`render_parts.add()`) baked by
+    default.
+  - **Sharpa Wave W01 (4-tone, 60/60 visual units)**: dark anodized wrist (`flange_B`/`wrist_B`), CNC brushed silver
+    knuckles (`*_VL`, symmetric L/R), cool anodized slate-silver outer shell, and vendor-matched slate-grey
+    micro-stippled tactile silicone fingertips (`elastomer_HB1_*`).
+  - **Wuji2 (56/56 visual units)**: woven matte-black technical twill/knit fabric glove (`pattern="fabric"`).
+  - **Tesollo DG-5F-S (50/50 painted units)**: brushed titanium-aluminum finger links + off-white micro-stippled
+    silicone fingertips while preserving the white/green logo cover.
+  - **XHand Pro (150/150 visual units — newly declared in `HAND_LOOKS`)**: satin pearl-white dorsal shells, velvety dark
+    silicone tactile sensors, anodized dark-slate finger/palm frames, and brushed silver wrist coupler while preserving
+    cyan LEDs.
+  - `hand_look.problems()` verifies all 3 texture channels (`diffuse_texture`, `reflectionroughness_texture`,
+    `normalmap_texture`), and `beautify.upgrade_robot_materials_on_stage()` upgrades cached robot USDs at render time
+    with zero physics mutations.
+- **Zero-Untextured-Objects Guarantee & Balanced Scene Beautify (`dexengine/record/looks/beautify.py`, `look_d.py`, `rev.py`, `augvis/{sources,allow,scene,render}.py`):**
+  - Enabled by default in `decoupled.gpu_env_defaults()` (`V06_BEAUTIFY=1`; `V06_BEAUTIFY=0` stays bit-exact Look-D).
+  - Every visible object mesh lacking an image texture (`UsdUVTexture` / `diffuse_texture`) receives a semantic
+    3-channel PBR texture set preserving non-clay authored hues while leaving scanned textured objects and all physics
+    colliders untouched (`beautify.untextured_object_meshes() == []`).
+  - Enables RTX AO (`0.35 m`, `0.65`), 1-bounce RTX Reflections (`maxRoughness=0.50`), 4000K-calibrated ambient fill,
+    natural Iray Reinhard tonemapping, warm medium-oak 3-channel PBR for `SM_Cupboard`, and expanded GSO distractor
+    exclusion.
+
+### Production fleet reliability & zero-leak pipeline engineering
+
+- **Orphan-zero `ClaimLease`, `LeaseHeartbeat` & `reap_stale_claims` (`dexengine/record/pipeline/decoupled.py`):**
+  - Replaces static lock directories with TTL-leased claims renewed by a background `LeaseHeartbeat` thread and
+    automatically reclaimed on crash, OOMKill, or host disconnect so claims can never leak as permanent orphans.
+- **FIFO `fcntl.flock` Python `ResourceGate` & `scratch_guard` (`dexengine/record/pipeline/gate.py`, `dexengine/core/capacity.py`):**
+  - Atomic `fcntl.flock` + live-PID JSON reservations (`os.kill(pid, 0)` auto-reaps dead reservations), strict FIFO
+    wait queue, cgroup v2/v1 + host `/proc/meminfo` RAM guards, per-stage concurrency limits (`max_concurrent_by_stage`),
+    co-tenancy `cap_vram_mib`, lifetime `max(measured_vram, stage_floor_mib)` per-GPU accounting, and `scratch_guard`
+    local disk-space protection.
+- **Outcome-based progress & GPU-utilization watchdog (`dexengine/record/pipeline/watchdog.py`, `--role watchdog`):**
+  - Supervises live artifact progress (`NO_PROGRESS_STALL`, default 30 min) and GPU utilization (`GPU_IDLE_STALL`,
+    `<5%` for 15 min with 0 new artifacts), emitting structured JSON alerts under `<queue>/alerts/` and cleanly
+    terminating the process group (`SIGTERM` -> `SIGKILL`).
+- **Pre-launch Stage-4 Preflight Validator (`dexengine/record/pipeline/preflight.py`, `scripts/stage4_record.py preflight`):**
+  - Validates `configs/record/user_holds.tsv`, canonical `seq_dir_identity()` tree paths, symlinks across `data/` and
+    `precompute/`, `augvis_v2/manifest.json` assets, and RL owner ledger checkpoints before scale-out (exit `2` on drift).
+- **Orphan-worker reaper hardening (`dexengine/record/session/persist_guard.py`):**
+  - Hardened `arm_kill` and `watch_owner` reapers against `SIGPIPE` short-circuiting (`trap '' PIPE` + decoupled
+    `kill -9`) and added `/proc/<owner>/stat` zombie (`Z`) detection so `render_clips` workers never outlive dead or
+    zombie parents.
+- **Stage-4 pipeline edge-case fixes (`dexengine/retarget/f0/{prejudge,repair_cfg}.py`, `dexengine/record/augment/{bake,bake_post}.py`, `configs/record/user_holds.tsv`):**
+  - Added `stage4_eligible_clips()` and `f0.prejudge --skip-user-holds`, raised deterministic `f0` `SIDE_BUDGET_EVALS`
+    from `45,000` to `75,000`, added configurable `DEXENGINE_BAKE_VARIANT_S` (`1800 s` default) + bounded CPU worker
+    threads (`2`), and recorded verified raw-mocap defect holds in `configs/record/user_holds.tsv`.
+
+### RL: Post-Grasp Contact-Gated Finger Smoothness (anti-tremor)
+
+- **Pure train-only contact-gated finger smoothness (`configs/rl/recipe.yaml`, `configs/robots/hands/{wuji2,sharpa_wave,xhand_pro,dg5f_s}.yaml`, `dexengine/core/hands/spec.py`, `dexengine/rl/{cli_args/tracking_ppo,launch/plan,tasks/mdp/rewards/task,train/overrides_rewards}.py`):**
+  - Added per-finger `finger_joint_group_idx` (`0..4`) SSOT to `HandSpec` across all 4 hands (29/29 CPU unit tests verified).
+  - Added contact-gated sticky envelope `c_f(t) = max(1[F_f > 0.05], 0.85 * c_f(t-1))` over `ContactMatchBase._robot_obj_force_mag`,
+    applying 1st- and 2nd-order finger action smoothness (`--finger_contact_rate_weight` / `FCARW`,
+    `--finger_contact_acc_weight` / `FCAAW`, optional `--finger_smooth_anneal_start` / `FS_ANNEAL`) **only after
+    contact**, leaving pre-grasp approach speed, action contract, switches, and Stage-4 unchanged.
+  - Verified on unimanual (`clean10_idleL`) and bimanual shared-object (`clean10_both_sh`, 40 finger joints) benchmarks
+    (seed 42, MI=1000, PARK judge): default `FCARW=0.35`, `FCAAW=0.50`, `FS_ANNEAL=0` preserved **100% (`6/6`)** of
+    baseline-passing clips while reducing held-phase 3-finger target acceleration by **-38% to -49%** (thumb peak
+    **-49%**, bimanual left hand **-57%**), obs direction flips by **-17% to -20%**, and `6 Hz+` high-frequency jitter
+    by **-25% to -26%** (set `0/0/0` to disable, or `0.50/1.00/0.50` for strong fixed-horizon smoothing).
+
+### Codebase cleanup & consolidation (output-preserving)
+
+- Removed 10 redundant/dead files (thin CLI shims `stage4_decoupled.py`/`stage4_preflight.py` folded into
+  `scripts/stage4_record.py`; orphaned `webmedia.py`/`auto_mi.py`; single-caller tiny modules `pipeline/clips.py`,
+  `rl/run_context.py`, `rl/tasks/mdp/surface.py`, `placement/status_fold_scope.py`, `robots/bake_meta.py`,
+  `robots/objects/render_overlay_tables.py` merged into their owning modules).
+- Deduplicated shared helpers (`run_identity.git_state`, `decoupled._run_worker_loop`, `bake._send_to_pool`,
+  `cameras._exo_cam_cfg`, `collision_groups.can_use_groups`, `token_policies._trunk_update_path`), removed hot-loop
+  unused imports, 8 dead methods, 13 dead constants, and noisy debug logs across `record/`, `rl/`, and `retarget/`.
+- Fixed Pillow `Image.fromarray(..., mode=...)` deprecation in `pbr_tex.py`, `driver_check.py` `git status` paths,
+  unclosed `np.load` / `open` handles, and synced
+  `docs/{acceleration,configuration,pipeline}.md` and `pyproject.toml` to `0.6.0` (`ruff` 0 errors, `code_shape` PASS).
+
 ## v0.5.5 (from v0.4)
 
 `v0.5.5` updates DexEngine from `v0.4` with built-in floating-hand embodiment support (`DEXENGINE_ARM=floating`),

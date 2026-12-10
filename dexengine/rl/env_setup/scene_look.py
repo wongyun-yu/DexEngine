@@ -38,6 +38,11 @@ def apply(env) -> str:
         raise SystemExit(str(e)) from None
     stage = env.scene.stage
     LD.apply(stage, lite=lite)
+    if not lite and int(getattr(env, "num_envs", 1)) > 1:
+        from dexengine.record.render import batched as BR
+
+        if BR.batch_envs() > 1:
+            BR.clone_room_prims(stage, env.scene.env_origins, lite=False)
     rec = {"lite": lite, "stage": LG.stage_key(stage)}
     setattr(env, _ATTR, rec)
     line = (

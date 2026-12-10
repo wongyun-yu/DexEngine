@@ -160,12 +160,17 @@ class ReferenceStateMixin:
             if frame_offset == 0
             else ((frame_ids + frame_offset).clamp(min=0) if frame_offset < 0 else frame_ids + frame_offset)
         )
-        out = self._ref_state_per_side_clock(eff) if self.per_side_clock else self._ref_state_at_abs(self._abs_frames(eff))
+        out = (
+            self._ref_state_per_side_clock(eff)
+            if self.per_side_clock
+            else self._ref_state_at_abs(self._abs_frames(eff))
+        )
         stash = {k: getattr(self, k) for k in _REF_STASH if hasattr(self, k)}
         if cur_vkey == vkey:
             self._tbl_cache_by_off[frame_offset] = (out, stash)
         else:
-            # Replace cached base slot only when empty or stale so one-off temporary tensors never evict episode_length_buf.
+            # Replace cached base slot only when empty or stale so one-off temporary tensors never evict
+            # episode_length_buf.
             cur_refs = getattr(self, "_tbl_cache_refs", None)
             stale = (
                 cur_vkey is None
@@ -511,7 +516,12 @@ class ReferenceStateMixin:
             state, stash_abs = self._ref_rows_eager(clips, frames, chunk, "abs")
             _, stash_envs = self._ref_rows_eager(clips, frames, chunk, "envs")
             tbl = {"T": T, "state": state, "stash_abs": stash_abs, "stash_envs": stash_envs}
-            for tk, src in (("packed_state", state), ("packed_stash_abs", stash_abs), ("packed_stash_envs", stash_envs)):
+            packed_specs = (
+                ("packed_state", state),
+                ("packed_stash_abs", stash_abs),
+                ("packed_stash_envs", stash_envs),
+            )
+            for tk, src in packed_specs:
                 packed = self._pack_table_dict(src)
                 if packed is not None:
                     tbl[tk] = packed
@@ -537,7 +547,7 @@ class ReferenceStateMixin:
     def _build_obj_derivs_table(
         self, state: dict[str, torch.Tensor], n_clips: int, T: int, dev: torch.device
     ) -> dict[str, torch.Tensor]:
-        """Precompute per-(clip, frame) 50 Hz object linear velocity and angular velocities (axis-angle + small-angle)."""
+        """Precompute per-(clip, frame) 50 Hz object linear velocity and angular velocities (axis-angle)."""
         from isaaclab.utils.math import axis_angle_from_quat, quat_conjugate, quat_mul
 
         clip_lens = self._loader.get_clip_lengths(torch.arange(n_clips, device=dev))
@@ -630,15 +640,3 @@ class ReferenceStateMixin:
                 "cache: the old sum-only key would have returned a stale reference → recomputed",
                 flush=True,
             )
-
-    def _check_cache_valid(self, env_step: int) -> bool:
-        """Check if cache is still valid for the current simulation step."""
-        if env_step != self._cache_step:
-            self._cache_step = env_step
-            self._cache_body_pos = None
-            self._cache_state = None
-            self._cache_state_key = -1
-            self._cache_state_p1 = None
-            self._cache_state_p1_key = -1
-            return False
-        return True

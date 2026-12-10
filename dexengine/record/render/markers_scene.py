@@ -130,7 +130,10 @@ def _env_mapper(tm, dz: float, dev, shift_z: float):
 def _marker_inputs(raw_env, tree_dir: Path, k: int, shift_z: float):
     """One-clip session and loader-clip checks -> (place single source PR, place targets pt, clip dz, to_env)."""
     if raw_env.num_envs != 1:
-        raise SystemExit(f"{MARK} {raw_env.num_envs} envs (one-clip sessions only)")
+        from dexengine.record.render import batched as BR
+
+        if not (BR.batch_envs() > 1 and raw_env.num_envs == BR.batch_envs()):
+            raise SystemExit(f"{MARK} {raw_env.num_envs} envs (one-clip sessions only)")
     PR = load_ref()
     pt = PR.place_target(tree_dir)
     if not pt:

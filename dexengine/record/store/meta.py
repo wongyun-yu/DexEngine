@@ -110,7 +110,7 @@ def _virtual_head(h: dict, names: list, pinned: dict, fr) -> dict:
             d = max(d, abs(v - float(pinned[n])))
         if d > HEAD_TOL_RAD:
             raise SystemExit(f"{MARK} virtual head joint {n}: frames move {d:.2e} rad (the virtual head is pinned)")
-        out[n] = dict(source=VIRTUAL_HEAD, render_deg=_deg(v), frame_max_diff_rad=d)
+        out[n] = {"source": VIRTUAL_HEAD, "render_deg": _deg(v), "frame_max_diff_rad": d}
     return out
 
 

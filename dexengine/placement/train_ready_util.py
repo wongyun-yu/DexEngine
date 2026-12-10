@@ -80,7 +80,7 @@ def _combo_is_floating(combo: str) -> bool:
     return bool(ARM_REGISTRY[arm].floating)
 
 
-_V054C_ROSTER_SRC_CACHE: dict = {}  # [V054C_ROSTER_CACHE]
+_ROSTER_SRC_CACHE: dict = {}
 
 
 def _roster_source(source, combo, dataset, emb, hand, variant, root):
@@ -105,15 +105,15 @@ def _roster_source(source, combo, dataset, emb, hand, variant, root):
         ck = (str(lp), st.st_size, st.st_mtime_ns)
     except OSError:
         ck = None
-    if ck is not None and ck in _V054C_ROSTER_SRC_CACHE:
-        c_clips, c_src, c_led = _V054C_ROSTER_SRC_CACHE[ck]
+    if ck is not None and ck in _ROSTER_SRC_CACHE:
+        c_clips, c_src, c_led = _ROSTER_SRC_CACHE[ck]
         return list(c_clips), c_src, list(c_led)
     clips = _adopted(str(lp))
     src, ledgers = f"ledger:{lp}", [(str(lp), sha256_file(lp))]
     if ck is not None:
-        if len(_V054C_ROSTER_SRC_CACHE) > 32:
-            _V054C_ROSTER_SRC_CACHE.clear()
-        _V054C_ROSTER_SRC_CACHE[ck] = (tuple(clips), src, tuple(ledgers))
+        if len(_ROSTER_SRC_CACHE) > 32:
+            _ROSTER_SRC_CACHE.clear()
+        _ROSTER_SRC_CACHE[ck] = (tuple(clips), src, tuple(ledgers))
     return clips, src, ledgers
 
 

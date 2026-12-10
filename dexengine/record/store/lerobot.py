@@ -131,7 +131,7 @@ _PRE_POOL: list = []
 PREWARM_STEP = "dexengine.record.store.lerobot:prewarm"
 
 
-_CKEY_STAT_CACHE: dict = {}  # [V054_CKEY_CACHE] (st_dev, st_ino, st_size, st_mtime_ns) -> sha256
+_CKEY_STAT_CACHE: dict = {}  # (st_dev, st_ino, st_size, st_mtime_ns) -> sha256
 
 
 def _ckey(p: Path) -> str:
@@ -296,17 +296,36 @@ def _decode(ffmpeg: str, p: Path, h: int, w: int, want: list[int]) -> tuple[list
     import tempfile
 
     f = int(w / 150) if w > h else int(h / 150)
+    frame_bytes = h * w * 3
     with tempfile.NamedTemporaryFile("r", suffix=".progress") as prog:
+        # Cap decoder threads (-threads 2): prevents all-core frame-buffer blowup when running multiple ffmpeg workers
         proc = subprocess.Popen(
-            [ffmpeg, "-v", "error", "-progress", prog.name, "-i", str(p), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-threads",
+                "2",
+                "-progress",
+                prog.name,
+                "-i",
+                str(p),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
         )
         out, keep, i = [], set(want), 0
-        while (buf := proc.stdout.read(h * w * 3)) and len(buf) == h * w * 3:
+        while (buf := proc.stdout.read(frame_bytes)) and len(buf) == frame_bytes:
             if i in keep:
                 img = np.frombuffer(buf, np.uint8).reshape(h, w, 3).transpose(2, 0, 1)
-                out.append(img if max(h, w) < 300 else img[:, ::f, ::f])
+                sub = img if max(h, w) < 300 else img[:, ::f, ::f]
+                # Copy the small downsampled slice (C-contiguous) so the full raw frame buffer is freed immediately
+                out.append(np.array(sub, copy=True, order="C"))
             i += 1
         proc.wait()
         rep = dict(x.split("=", 1) for x in prog.read().splitlines() if "=" in x)  # the last report wins
@@ -345,12 +364,18 @@ def numeric_stats(parquet: Path, features: dict, names: list[str]) -> dict:
         # Stack list-typed columns. Do not decide by the schema shape: write_parquet writes width-1 [L, 1] columns
         # as lists but records shape [1] (same as a scalar), and an object array would fail in np.std.
         col = t.column(n)
-        lst = PAT.is_fixed_size_list(col.type) or PAT.is_list(col.type) or PAT.is_large_list(col.type)
-        a = np.stack(col.to_numpy(zero_copy_only=False)) if lst else col.to_numpy()
+        if PAT.is_fixed_size_list(col.type) and col.null_count == 0 and len(col) > 0:
+            a = col.combine_chunks().values.to_numpy(zero_copy_only=False).reshape(len(col), col.type.list_size)
+        else:
+            lst = PAT.is_fixed_size_list(col.type) or PAT.is_list(col.type) or PAT.is_large_list(col.type)
+            a = np.stack(col.to_numpy(zero_copy_only=False)) if lst else col.to_numpy()
         if a.dtype == object:
             die(input_missing(f"{parquet}: column {n} is not numeric (type {col.type}), no stats"))
         out[n] = dict(_stat(a, 0, a.ndim == 1), count=[len(a)])
     return {n: {s: np.asarray(v).tolist() for s, v in d.items()} for n, d in out.items()}
+
+
+STATS_STEP = "dexengine.record.store.lerobot:stats"  # capacity.NEEDS key: bounded ffmpeg video-stats pool
 
 
 def episode_stats(parquet: Path, features: dict, skip: list[str], videos: dict, probe, ffmpeg: str) -> dict:
@@ -366,10 +391,43 @@ def episode_stats(parquet: Path, features: dict, skip: list[str], videos: dict, 
 
     from dexengine.core import capacity
 
-    step = "dexengine.record.store.lerobot:stats"  # capacity.NEEDS key: one thread per video (ffmpeg process)
-    with capacity.sized(step, len(videos)) as cap, ThreadPoolExecutor(cap.workers) as ex:
+    with capacity.sized(STATS_STEP, len(videos)) as cap, ThreadPoolExecutor(cap.workers) as ex:
         vs = dict(ex.map(one, list(videos)))
     return out | {n: {s: np.asarray(v).tolist() for s, v in d.items()} for n, d in vs.items()}
+
+
+def episodes_stats(
+    pq_paths: list[Path],
+    features: dict,
+    absents: list[list[str]],
+    vids: dict[str, list[Path]],
+    probe,
+    ffmpeg: str,
+) -> list[dict]:
+    """Compute per-episode LeRobot stats under one capacity-bounded pool (no nested ThreadPoolExecutors)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dexengine.core import capacity
+
+    n_eps = len(pq_paths)
+    vid_jobs = [(i, k, vids[k][i]) for i in range(n_eps) for k in vids]
+    vid_res: list[dict] = [{} for _ in range(n_eps)]
+    if vid_jobs:
+        def _one_vid(job):
+            idx, k, p = job
+            h, w = features[k]["shape"][:2]
+            return idx, k, video_stats(ffmpeg, p, h, w, probe)
+
+        with capacity.sized(STATS_STEP, len(vid_jobs)) as cap, ThreadPoolExecutor(cap.workers) as ex:
+            for idx, k, st in ex.map(_one_vid, vid_jobs):
+                vid_res[idx][k] = {s: np.asarray(v).tolist() for s, v in st.items()}
+    rows = []
+    num_keys = [n for n, f in features.items() if f["dtype"] != "video"]
+    for i in range(n_eps):
+        skip_set = set(absents[i])
+        num = numeric_stats(pq_paths[i], features, [n for n in num_keys if n not in skip_set])
+        rows.append({"episode_index": i, "stats": num | vid_res[i]})
+    return rows
 
 
 def write_stats(out: Path, lines: list[dict]) -> None:

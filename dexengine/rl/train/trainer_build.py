@@ -12,7 +12,9 @@ from dexengine.rl.train.agent_build import ensure_fused_adam_after_load, sync_lr
 from dexengine.rl.train.warm_start_guard import check_donor
 
 
-def _sanitize_sp(_rm, _rv, _cur_sp, _bi_sp, sp_mode: str, sp_count: float, sp_min_var: float, sp_dead_thr: float) -> int:
+def _sanitize_sp(
+    _rm, _rv, _cur_sp, _bi_sp, sp_mode: str, sp_count: float, sp_min_var: float, sp_dead_thr: float
+) -> int:
     _dead_mask = _rv < sp_dead_thr
     _n_dead = int(_dead_mask.sum().item())
     if _n_dead > 0 and sp_min_var > 0:
@@ -33,7 +35,9 @@ def _sanitize_sp(_rm, _rv, _cur_sp, _bi_sp, sp_mode: str, sp_count: float, sp_mi
     return _n_dead
 
 
-def _warm_start_same_emb(agent, _ws_path: str, _ws_ck: dict, _live_obs: int, sp_cfg: tuple, load_val: bool) -> None:
+def _warm_start_same_emb(
+    agent, _ws_path: str, _ws_ck: dict, _live_obs: int, sp_cfg: tuple, load_val: bool
+) -> None:
     sp_mode, sp_count, sp_min_var, sp_dead_thr = sp_cfg
     assert_checkpoint_obs_dim(_ws_path, _live_obs, "warm_start")
     agent.policy.load_state_dict(_ws_ck["policy"], strict=True)
@@ -42,22 +46,32 @@ def _warm_start_same_emb(agent, _ws_path: str, _ws_ck: dict, _live_obs: int, sp_
         agent.value.load_state_dict(_ws_ck["value"], strict=True)
         _val_tag = "loaded"
     _sp_tag = "fresh"
-    if sp_mode != "fresh" and "state_preprocessor" in _ws_ck and getattr(agent, "_state_preprocessor", None) is not None:
+    _has_sp = sp_mode != "fresh" and "state_preprocessor" in _ws_ck
+    if _has_sp and getattr(agent, "_state_preprocessor", None) is not None:
         try:
             _bi_sp = _ws_ck["state_preprocessor"]
             _cur_sp = agent._state_preprocessor.state_dict()
-            _rm = _bi_sp["running_mean"].to(device=_cur_sp["running_mean"].device, dtype=_cur_sp["running_mean"].dtype)
-            _rv = _bi_sp["running_variance"].to(device=_cur_sp["running_variance"].device, dtype=_cur_sp["running_variance"].dtype)
+            _rm = _bi_sp["running_mean"].to(
+                device=_cur_sp["running_mean"].device, dtype=_cur_sp["running_mean"].dtype
+            )
+            _rv = _bi_sp["running_variance"].to(
+                device=_cur_sp["running_variance"].device, dtype=_cur_sp["running_variance"].dtype
+            )
             _n_dead = _sanitize_sp(_rm, _rv, _cur_sp, _bi_sp, sp_mode, sp_count, sp_min_var, sp_dead_thr)
             agent._state_preprocessor.load_state_dict(_cur_sp)
             _c_eff = float(_cur_sp["current_count"].item()) if "current_count" in _cur_sp else -1.0
             _sp_tag = f"{sp_mode}(cnt={_c_eff:.0e},clamped_dead={_n_dead})"
-        except Exception as _e:
+        except (KeyError, RuntimeError, TypeError, ValueError) as _e:
             _sp_tag = f"skip({_e})"
-    print(f"[WARM_START_V2] same-emb ({_live_obs}d) policy=loaded value={_val_tag} sp={_sp_tag} from {_ws_path}", flush=True)
+    print(
+        f"[WARM_START] same-emb ({_live_obs}d) policy=loaded value={_val_tag} sp={_sp_tag} from {_ws_path}",
+        flush=True,
+    )
 
 
-def _warm_start_bi2uni(agent, _ws_path: str, _ws_ck: dict, _donor_obs: int, _live_obs: int, args_cli, sp_cfg: tuple) -> None:
+def _warm_start_bi2uni(
+    agent, _ws_path: str, _ws_ck: dict, _donor_obs: int, _live_obs: int, args_cli, sp_cfg: tuple
+) -> None:
     sp_mode, sp_count, sp_min_var, sp_dead_thr = sp_cfg
     _ws_side = str(getattr(args_cli, "side", os.environ.get("SIDE", "right"))).lower()
     _pfx = "trunk_l." if _ws_side == "left" else "trunk_r."
@@ -68,20 +82,30 @@ def _warm_start_bi2uni(agent, _ws_path: str, _ws_ck: dict, _donor_obs: int, _liv
     for _k in list(_cur_pol.keys()):
         if "._idx_" in _k or "log_std" in _k:
             continue
-        _src_k = _k.replace("trunk.", _pfx, 1) if _k.startswith("trunk.") else (_k.replace("mu_head.", _hpfx, 1) if _k.startswith("mu_head.") else None)
+        if _k.startswith("trunk."):
+            _src_k = _k.replace("trunk.", _pfx, 1)
+        elif _k.startswith("mu_head."):
+            _src_k = _k.replace("mu_head.", _hpfx, 1)
+        else:
+            _src_k = None
         if _src_k is not None and _src_k in _bi_pol and tuple(_bi_pol[_src_k].shape) == tuple(_cur_pol[_k].shape):
             _cur_pol[_k] = _bi_pol[_src_k].to(device=_cur_pol[_k].device, dtype=_cur_pol[_k].dtype)
             _mapped_n += 1
     agent.policy.load_state_dict(_cur_pol, strict=True)
     _sp_tag = "fresh"
-    if sp_mode != "fresh" and "state_preprocessor" in _ws_ck and getattr(agent, "_state_preprocessor", None) is not None:
+    _has_sp = sp_mode != "fresh" and "state_preprocessor" in _ws_ck
+    if _has_sp and getattr(agent, "_state_preprocessor", None) is not None:
         try:
             _bi_sp = _ws_ck["state_preprocessor"]
             _cur_sp = agent._state_preprocessor.state_dict()
             _new_rm = _cur_sp["running_mean"].clone()
             _new_rv = _cur_sp["running_variance"].clone()
             _seen = set()
-            for _ik in sorted([_x for _x in _cur_pol if _x.startswith("trunk._idx_")], key=lambda _s: int(_s.split("_")[-1])):
+            _idx_keys = sorted(
+                (_x for _x in _cur_pol if _x.startswith("trunk._idx_")),
+                key=lambda _s: int(_s.split("_")[-1]),
+            )
+            for _ik in _idx_keys:
                 _bik = _ik.replace("trunk.", _pfx, 1)
                 if _bik in _bi_pol:
                     _ui = _cur_pol[_ik].long().cpu()
@@ -93,9 +117,13 @@ def _warm_start_bi2uni(agent, _ws_path: str, _ws_ck: dict, _donor_obs: int, _liv
             agent._state_preprocessor.load_state_dict(_cur_sp)
             _c_eff = float(_cur_sp["current_count"].item()) if "current_count" in _cur_sp else -1.0
             _sp_tag = f"{sp_mode}({len(_seen)}/{_live_obs},cnt={_c_eff:.0e},clamped_dead={_n_dead})"
-        except Exception as _e:
+        except (KeyError, RuntimeError, TypeError, ValueError) as _e:
             _sp_tag = f"skip({_e})"
-    print(f"[WARM_START_V2_BI2UNI] side={_ws_side} ({_donor_obs}->{_live_obs}) policy={_mapped_n} value=fresh sp={_sp_tag} from {_ws_path}", flush=True)
+    print(
+        f"[WARM_START] bi2uni side={_ws_side} ({_donor_obs}->{_live_obs}) policy={_mapped_n} "
+        f"value=fresh sp={_sp_tag} from {_ws_path}",
+        flush=True,
+    )
 
 
 def _apply_warm_start(agent, wrapped, args_cli) -> None:
@@ -114,18 +142,26 @@ def _apply_warm_start(agent, wrapped, args_cli) -> None:
         float(os.environ.get("DEXENGINE_WARM_START_SP_MIN_VAR", "0.01")),
         float(os.environ.get("DEXENGINE_WARM_START_SP_DEAD_THR", "1e-4")),
     )
+    _has_bi_trunk = hasattr(agent.policy, "trunk") and any(k.startswith("trunk_r.") for k in _ws_ck["policy"])
     if _donor_obs == _live_obs:
         _warm_start_same_emb(agent, _ws_path, _ws_ck, _live_obs, sp_cfg, _ws_load_val)
-    elif _donor_obs > _live_obs and hasattr(agent.policy, "trunk") and any(k.startswith("trunk_r.") for k in _ws_ck["policy"]):
+    elif _donor_obs > _live_obs and _has_bi_trunk:
         _warm_start_bi2uni(agent, _ws_path, _ws_ck, _donor_obs, _live_obs, args_cli, sp_cfg)
     else:
-        raise RuntimeError(f"[WARM_START_V2] Incompatible obs dims: donor={_donor_obs} live={_live_obs} ({_ws_path})")
+        raise RuntimeError(f"[WARM_START] Incompatible obs dims: donor={_donor_obs} live={_live_obs} ({_ws_path})")
     _ws_std = float(os.environ.get("DEXENGINE_WARM_START_LOG_STD", "-1.0"))
+    _reset_names = []
     with torch.no_grad():
         for _pn, _p in agent.policy.named_parameters():
             if "log_std" in _pn:
                 _p.fill_(_ws_std)
-                print(f"[WARM_START_V2] reset {_pn} -> {_ws_std:.2f} (fresh Adam + fresh Cosine LR + curriculum=0)", flush=True)
+                _reset_names.append(_pn)
+    if _reset_names:
+        print(
+            f"[WARM_START] reset log_std ({', '.join(_reset_names)}) -> {_ws_std:.2f} "
+            "(fresh Adam + Cosine LR + curriculum=0)",
+            flush=True,
+        )
 
 
 def build_trainer(*, agent, env, rollouts, timesteps, wrapped, args_cli):

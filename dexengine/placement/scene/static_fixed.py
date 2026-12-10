@@ -29,7 +29,6 @@ def _coords():
     return C
 
 
-FIXED_TAG = "[DESK_FIXED]"
 #: Outline sample spacing (m) — convex hull edges split at this spacing measure the robot-spot overlap (small next to
 #: the spot radius).
 FIXED_EDGE_M = 0.01

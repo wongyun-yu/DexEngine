@@ -29,9 +29,6 @@ def shadow_root_lock(root: Path, run_id: str):
     """Lock the shadow root -> the locked file object (held until the process ends; closing releases it).
     Markers: one `[F0_ROOT_LOCK] acquired waited=…s root=…` line when acquired, `[F0_ROOT_LOCK] waiting …` while another
     process holds it (one elapsed line every 60 s). Beyond the limit it dies with `[F0_ROOT_LOCK] ✗`."""
-    if os.environ.get("V05_F0_DISJOINT_BUNDLE") == "1":  # [V054D2_F0_DISJOINT_BYPASS]
-        print(f"[F0_ROOT_LOCK] acquired waited=0s root={root} (disjoint-bundle LEDGER flock mode)", flush=True)
-        return None
     import fcntl  # noqa: PLC0415
 
     fh = open(root / F0_ROOT_LOCK_NAME, "a+")  # noqa: SIM115 — held until the process ends

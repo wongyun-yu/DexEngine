@@ -393,11 +393,11 @@ class Rig:
             self._v05_vhead_key = vkey
             return
 
-        self._v054e_clear_fresh()  # [V054E_RIG_BATCH_D2H]
-        jmap = getattr(self, "_v054e_jmap", None)
+        self._clear_fresh_cache()
+        jmap = getattr(self, "_joint_name_map", None)
         if jmap is None:
             jmap = {n: i for i, n in enumerate(self.robot.joint_names)}
-            self._v054e_jmap = jmap
+            self._joint_name_map = jmap
         rkey = tuple((n, float(v)) for n, v in rad.items())
         cached = getattr(self, "_v05_head_buf", None)
         if cached is not None and cached[0] == rkey:
@@ -410,13 +410,13 @@ class Rig:
         self.robot.write_joint_state_to_sim(pos, zeros, joint_ids=ids, env_ids=self.eids)
         self.robot.set_joint_position_target(pos, joint_ids=ids, env_ids=self.eids)
 
-    def _v054e_clear_fresh(self) -> None:
-        self._v054e_fresh_head = None
-        self._v054e_fresh_pose = None
+    def _clear_fresh_cache(self) -> None:
+        self._fresh_head = None
+        self._fresh_pose = None
 
     def _sync_kinematics(self) -> None:
         """Push written head joints through PhysX kinematics without paying a 5-camera RTX render."""
-        self._v054e_clear_fresh()
+        self._clear_fresh_cache()
         if self.virtual is not None:
             return  # the virtual head has no PhysX state: set_heads wrote the camera prims already
         self.env.sim.physics_sim_view.update_articulations_kinematic()
@@ -429,14 +429,14 @@ class Rig:
         return p, qr, f
 
     def render(self, n: int = STILL_WARMUP) -> None:
-        self._v054e_clear_fresh()
+        self._clear_fresh_cache()
         for _ in range(1 + n):
             self.env.sim.render()
         for k in self.active:
             self.cams[k].update(0.0, force_recompute=True)
 
     @staticmethod
-    def _v054e_quat_to_mat(q):  # [V054E_RIG_POSE_NUMPY] exact wxyz -> 3x3 rotation matrix (float64)
+    def quat_to_mat(q):  # exact wxyz -> 3x3 rotation matrix (float64)
         import numpy as np
 
         w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
@@ -458,7 +458,7 @@ class Rig:
         )
 
     @staticmethod
-    def _v054e_mat_to_quat(R):
+    def mat_to_quat(R):
         import numpy as np
 
         m00, m01, m02 = float(R[0, 0]), float(R[0, 1]), float(R[0, 2])
@@ -480,12 +480,12 @@ class Rig:
         n = float(np.linalg.norm(q))
         return q / n if n > 0.0 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
 
-    def _v054e_pose_from_T(self, Tc):
+    def pose_from_T(self, Tc):
         import numpy as np
 
         Rc = Tc[:3, :3] / np.linalg.norm(Tc[:3, :3], axis=0)
         fwd = -Rc[:, 2]
-        q_ros = self._v054e_mat_to_quat(Rc * np.array([1.0, -1.0, -1.0], dtype=np.float64))
+        q_ros = self.mat_to_quat(Rc * np.array([1.0, -1.0, -1.0], dtype=np.float64))
         return Tc[:3, 3].copy(), q_ros.astype(float), fwd, math.degrees(math.asin(max(-1.0, min(1.0, -float(fwd[2])))))
 
     def pose(self, key):
@@ -493,9 +493,9 @@ class Rig:
         import torch
 
         if self.virtual is not None:
-            return self._v054e_pose_from_T(self.virtual.camera_T(key))
+            return self.pose_from_T(self.virtual.camera_T(key))
         li, rel_T = self.rel[key]
-        fp = getattr(self, "_v054e_fresh_pose", None)
+        fp = getattr(self, "_fresh_pose", None)
         if fp is not None and key in fp:
             pos3, quat4 = fp.pop(key)
         else:
@@ -509,9 +509,9 @@ class Rig:
             )
             pos3, quat4 = pq[:3], pq[3:]
         Tl = np.eye(4, dtype=np.float64)
-        Tl[:3, :3] = self._v054e_quat_to_mat(quat4)
+        Tl[:3, :3] = self.quat_to_mat(quat4)
         Tl[:3, 3] = pos3
-        return self._v054e_pose_from_T(Tl @ rel_T)
+        return self.pose_from_T(Tl @ rel_T)
 
     def rgb(self, key):
         import numpy as np
@@ -557,7 +557,8 @@ class Rig:
 
     def desk_local(self, raw: bool = False) -> dict:
         """desk() in env coordinates (supporting surface of the support pillars)."""
-        d, o = self.desk(raw), self.desk(raw)["origin"]
+        d = self.desk(raw)
+        o = d["origin"]
         return dict(d, near_x=d["near_x"] - o[0], far_x=d["far_x"] - o[0], cy=d["cy"] - o[1], top_z=d["top_z"] - o[2])
 
     def frame_head(self, groups: dict | None, kz: dict, joint: float) -> None:
@@ -670,7 +671,7 @@ class Rig:
         }
 
     def apply_cached_cal(self, snap: dict) -> dict:
-        """[V054_CAL_CACHE] Apply exact orig_camera calibration cached in persist_kit worker RAM (0 RTX renders!)."""
+        """Apply exact orig_camera calibration cached in persist_kit worker RAM (0 RTX renders!)."""
         import copy
 
         import numpy as np
@@ -691,12 +692,6 @@ class Rig:
             torch.tensor(q0, dtype=torch.float32, device=self.dev).unsqueeze(0),
             convention="opengl",
             env_ids=self.eids,
-        )
-        head_deg = {n: round(math.degrees(v), 2) for n, v in self.pinned.items()}
-        print(
-            f"[COLLECT_CAM] cached orig_camera applied · head {head_deg} "
-            f"· exo Δ={snap['view_ref']['delta']:.4f} m (0 calibrate renders)",
-            flush=True,
         )
         return copy.deepcopy(snap["cal"])
 
@@ -730,9 +725,9 @@ class Rig:
         Floating hand: the virtual head's values (no dynamics: drawn = written)."""
         if self.virtual is not None:
             return self.virtual.readback()
-        fh = getattr(self, "_v054e_fresh_head", None)  # [V054E_RIG_HEAD_FAST]
+        fh = getattr(self, "_fresh_head", None)
         if fh is not None:
-            self._v054e_fresh_head = None
+            self._fresh_head = None
             return fh
         self.robot.update(1e-6)
         q = self.robot.data.joint_pos[self.e, self.head_ids].detach().cpu().tolist()
@@ -774,7 +769,7 @@ class Rig:
     def capture(self, n: int = STILL_WARMUP) -> dict:
         """Draw the current state (head = automatic pitch) n more times, then capture egoL, egoR (RGB uint8), depth_m
         (left eye, float) and exo via GPU-side slice/crop + single batched async D2H sync."""
-        import numpy as np  # [V054E_RIG_CAPTURE_SYNC1]
+        import numpy as np
         import torch
 
         self.set_heads(self.pinned)
@@ -802,6 +797,6 @@ class Rig:
         if state_c is not None:
             nh = len(self.head_ids)
             st_np = state_c.numpy().astype(np.float64)
-            self._v054e_fresh_head = [float(st_np[j]) for j in range(nh)]
-            self._v054e_fresh_pose = {"collect_ego_left": (st_np[nh : nh + 3].copy(), st_np[nh + 3 : nh + 7].copy())}
+            self._fresh_head = [float(st_np[j]) for j in range(nh)]
+            self._fresh_pose = {"collect_ego_left": (st_np[nh : nh + 3].copy(), st_np[nh + 3 : nh + 7].copy())}
         return {k: t.numpy() for k, t in cpu_bufs.items()}

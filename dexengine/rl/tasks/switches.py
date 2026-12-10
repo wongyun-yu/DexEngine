@@ -101,7 +101,7 @@ class RLSwitches:
     plant_profile: str = _sw(
         "",
         "DEXENGINE_PLANT_PROFILE",
-        "plant config profile: '' (default configs/rl/) | 'public' (same configs/rl/ four-hand plant configs)",
+        "plant config profile: '' (default configs/rl/) | 'public' (configs/rl/public_plants/ 4-hand realistic plants)",
         before="",
     )
     finger_plant: str = _sw(

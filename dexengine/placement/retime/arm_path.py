@@ -60,10 +60,15 @@ def _paths(arm: str, hand: str):
 
     cfg = ACP.load_config(ACP.config_path(arm))
     if not ACP.hand_matches(cfg, hand):
-        raise ValueError(
-            f"{MARK} hand {hand!r}: the arm plant of {arm} was identified with {cfg['identified_with_hand']!r} "
-            "mounted; --arm-path plant:<tol> refuses another hand"
-        )
+        pub_path = ACP.config_path(arm, profile="public")
+        pub_cfg = ACP.load_config(pub_path) if pub_path.is_file() else None
+        if pub_cfg is not None and ACP.hand_matches(pub_cfg, hand):
+            cfg = pub_cfg
+        else:
+            raise ValueError(
+                f"{MARK} hand {hand!r}: the arm plant of {arm} was identified with {cfg['identified_with_hand']!r} "
+                "mounted; --arm-path plant:<tol> refuses another hand"
+            )
     physics_dt, ops = float(cfg["physics_dt"]), ACP.numpy_ops()
 
     def make(side):

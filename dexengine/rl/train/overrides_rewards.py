@@ -21,7 +21,7 @@ def apply_reward_overrides(*, _residual_act_name, args_cli, cfg, total_timesteps
 
     _fplan, _fspan, _fspan_src, _res_l2_w, _wrist_l2 = _residual_l2_overrides(_residual_act_name, args_cli, cfg)
 
-    _action_rate_overrides(args_cli, cfg, _fplan, _fspan)
+    _action_rate_overrides(args_cli, cfg, _fplan, _fspan, total_timesteps=total_timesteps)
     _report_finger_penalty(cfg, args_cli, _fspan, _fspan_src, _fplan, _residual_act_name=_residual_act_name)
 
     wrist_hinge_and_force_overrides(args_cli, cfg, total_timesteps, _res_l2_w, _wrist_l2)
@@ -309,7 +309,7 @@ def _combined_residual_l2(args_cli, cfg, _res_l2, _res_l2_w):
             print("[train_cfg_overrides] (bimanual) WARNING: residual_l2_left missing — left anchor NOT set")
 
 
-def _action_rate_overrides(args_cli, cfg, _fplan, _fspan):
+def _action_rate_overrides(args_cli, cfg, _fplan, _fspan, total_timesteps: int = 0):
     """Wrist and finger action-rate penalties."""
     # WRIST ACTION-RATE: anti-trembling penalty on the step-to-step
     # CHANGE of the wrist residual (dims 0:6). Fingers excluded (grasp-quality
@@ -377,3 +377,70 @@ def _action_rate_overrides(args_cli, cfg, _fplan, _fspan):
                 f"[train_cfg_overrides] FINGER ACTION-RATE ({_fs}): weight={_far_term.weight:.6g} "
                 f"dims=({_fp_f.dims[0]},{_fp_f.dims[1]}) — anti-chatter on finger commands"
             )
+
+    _finger_contact_smooth_overrides(args_cli, cfg, _fplan, _fspan, total_timesteps=total_timesteps)
+
+
+def _finger_contact_smooth_overrides(args_cli, cfg, _fplan, _fspan, total_timesteps: int = 0):
+    """v0.6 contact-gated sticky finger smoothness (train-only reward, zero action-contract change)."""
+    _fcaa_w = float(getattr(args_cli, "finger_contact_acc_weight", 0.0) or 0.0)
+    _fcar_w = float(getattr(args_cli, "finger_contact_rate_weight", 0.0) or 0.0)
+    if not ((_fcaa_w > 0.0 or _fcar_w > 0.0) and hasattr(cfg, "rewards")):
+        return
+    _fcs_tmpl = getattr(cfg.rewards, "residual_l2", None)
+    if _fcs_tmpl is None:
+        raise InputMissingError(
+            "[train_cfg_overrides] --finger_contact_{acc,rate}_weight > 0 but cfg.rewards.residual_l2 "
+            "is missing — refusing to run without contact-gated finger smoothness"
+        )
+    from dexengine.core.hands import HAND_REGISTRY
+    from dexengine.rl.tasks.mdp.rewards.task import ResidualFingerContactSmooth as _fcs_cls
+
+    _hand_name = getattr(args_cli, "hand", None)
+    _hspec = HAND_REGISTRY.get(_hand_name)
+    if _hspec is None:
+        raise InputMissingError(f"[train_cfg_overrides] unknown hand {_hand_name!r} for finger_joint_group_idx")
+    _gidx = tuple(_hspec.finger_joint_group_idx)
+    _anneal = float(getattr(args_cli, "finger_smooth_anneal_start", 0.0) or 0.0)
+    if not (0.0 <= _anneal < 1.0):
+        raise ValueError(f"--finger_smooth_anneal_start must be in [0, 1) (got {_anneal})")
+    _tt = int(total_timesteps or 0)
+    if _anneal > 0.0 and _tt > 0:
+        _a_start = int(round(_anneal * _tt))
+        _a_end = max(_a_start + 1, int(round(min(1.0, max(_anneal + 0.25, 0.85)) * _tt)))
+    else:
+        _a_start, _a_end = 0, 0
+    _decay = float(getattr(args_cli, "finger_contact_sticky_decay", 0.85))
+    _fmin = float(getattr(args_cli, "finger_contact_f_min", 0.05))
+    _FcsTermCls = type(_fcs_tmpl)
+    _fcs_sides = (
+        ["right", "left"]
+        if bool(getattr(args_cli, "bimanual", 0))
+        else [str(getattr(args_cli, "side", "right") or "right")]
+    )
+    for _fs in _fcs_sides:
+        _act_f = f"{_fs}_hand_joint_pos"
+        _fp_f = _finger_penalty_side(cfg, args_cli, _fspan, _act_f, _fplan)
+        _eff_rate, _eff_acc = _fcar_w * _fp_f.w_scale, _fcaa_w * _fp_f.w_scale
+        _fcs_term = _FcsTermCls(
+            func=_fcs_cls,
+            weight=1.0,
+            params={
+                "side": _fs,
+                "dims": _fp_f.dims,
+                "group_idx": _gidx,
+                "rate_w": _eff_rate,
+                "acc_w": _eff_acc,
+                "f_min": _fmin,
+                "sticky_decay": _decay,
+                "anneal_start_step": _a_start,
+                "anneal_end_step": _a_end,
+            },
+        )
+        setattr(cfg.rewards, f"finger_contact_smooth_{_fs}", _fcs_term)
+        _finger_penalty_user(_fplan, _act_f, f"finger_contact_smooth_{_fs}", _fcar_w + _fcaa_w, _fcs_term)
+        print(
+            f"[train_cfg_overrides] FINGER CONTACT-SMOOTH ({_fs}): rate_w={_eff_rate:.6g} "
+            f"acc_w={_eff_acc:.6g} anneal_steps=[{_a_start},{_a_end}]/{_tt} decay={_decay:g} f_min={_fmin:g}N "
+            f"dims=({_fp_f.dims[0]},{_fp_f.dims[1]}) — v0.6 post-grasp contact-gated anti-bounce"
+        )

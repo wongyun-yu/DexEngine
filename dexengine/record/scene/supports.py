@@ -55,7 +55,10 @@ def show(raw_env, desk: dict | None, shift_z: float = 0.0) -> dict:
     from dexengine.rl.tasks.scene import object_pin as OP
 
     if raw_env.num_envs != 1:
-        raise SystemExit(f"{MARK} supports: {raw_env.num_envs} envs (one-clip sessions only)")
+        from dexengine.record.render import batched as BR
+
+        if not (BR.batch_envs() > 1 and raw_env.num_envs == BR.batch_envs()):
+            raise SystemExit(f"{MARK} supports: {raw_env.num_envs} envs (one-clip sessions only)")
     eids = torch.tensor([0], device=raw_env.device)
     rows = OP.support_disc_rows(raw_env, eids, "right")  # on · x · y · top · r do not depend on the side (own does)
     if rows is None:

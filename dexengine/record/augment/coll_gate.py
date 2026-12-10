@@ -263,9 +263,11 @@ def _post_all(todo, names, rank, a, c, fl, ref_kept, m, meta, nk, t0):
 def cmd_post(a) -> int:
     m = json.loads(a.variants.read_text())
     c = dict(_ctx_meta(m, a.shadow, bool(getattr(a, "no_ref", False))), main=str(a.main))
-    z = np.load(a.run / "rollouts.npz", allow_pickle=False)
-    meta = json.loads(str(z["meta"]))
-    names = [str(z["clip_names"][int(ci)]) for ci in z["kept_clip"]]
+    with np.load(a.run / "rollouts.npz", allow_pickle=False) as z:
+        meta = json.loads(str(z["meta"]))
+        all_cnames = [str(x) for x in z["clip_names"]]
+        names = [all_cnames[int(ci)] for ci in z["kept_clip"]]
+        rank = [int(r) for r in z["kept_rank"]]
     mine = {P.tree_name(v["name"]) for v in m["variants"]}
     todo = own_rows(names, m)
     nk = len(todo)
@@ -282,8 +284,7 @@ def cmd_post(a) -> int:
     t0 = time.time()
     fl = floors_mm()
     ref_kept = json.loads(a.ref.read_text())["kept"] if a.ref else None
-    rank = [int(r) for r in z["kept_rank"]]
-    has_pv = any("_pv00" in str(n) and P.tree_name(str(n)) in mine for n in z["clip_names"])
+    has_pv = any("_pv00" in n and P.tree_name(n) in mine for n in all_cnames)
     if getattr(
         a,
         "no_ref",
@@ -349,13 +350,13 @@ def _collect_post_batch_specs(a, clips: list[str], gens: list[tuple], shadow: Pa
     for clip, d, m, fo, rd, pj in clip_specs:
         rk_key = str(rd / "rollouts.npz")
         if rk_key not in npz_meta_cache:
-            z = np.load(rk_key, allow_pickle=False)
-            npz_meta_cache[rk_key] = (
-                json.loads(str(z["meta"])),
-                [str(z["clip_names"][int(ci)]) for ci in z["kept_clip"]],
-                [int(r) for r in z["kept_rank"]],
-                [str(x) for x in z["clip_names"]],
-            )
+            with np.load(rk_key, allow_pickle=False) as z:
+                npz_meta_cache[rk_key] = (
+                    json.loads(str(z["meta"])),
+                    [str(z["clip_names"][int(ci)]) for ci in z["kept_clip"]],
+                    [int(r) for r in z["kept_rank"]],
+                    [str(x) for x in z["clip_names"]],
+                )
         meta, names, rank, all_cnames = npz_meta_cache[rk_key]
         c_ctx = dict(_ctx_meta(m, shadow, fo), main=str(a.main))
         mine = {P.tree_name(v["name"]) for v in m["variants"]}
@@ -378,7 +379,9 @@ def _collect_post_batch_specs(a, clips: list[str], gens: list[tuple], shadow: Pa
     return per_clip_info, first_tasks
 
 
-def _run_post_waves(per_clip_info: list[dict], clip_res: dict, clip_done: dict, fl: dict, shadow: Path, coll_pool) -> None:
+def _run_post_waves(
+    per_clip_info: list[dict], clip_res: dict, clip_done: dict, fl: dict, shadow: Path, coll_pool
+) -> None:
     max_ranks = max((len(info["ranks"]) for info in per_clip_info), default=0)
     for r_i in range(1, max_ranks):
         wave_tasks, wave_map = [], []
@@ -404,7 +407,7 @@ def _run_post_waves(per_clip_info: list[dict], clip_res: dict, clip_done: dict, 
 
 
 def run_post_batch(a, cell: dict, clips: list[str], gens: list[tuple], shadow: Path, coll_pool=None) -> int:
-    """Run post-gate across ALL rolled clips of a bundle in ONE single warm pool (eliminates N subprocesses + cold rebuilds)."""
+    """Run post-gate across all rolled clips of a bundle in one warm pool (avoids N subprocesses + cold rebuilds)."""
     fl, commit = floors_mm(), _commit()
     t0_all = time.time()
     per_clip_info, first_tasks = _collect_post_batch_specs(a, clips, gens, shadow)
@@ -441,11 +444,6 @@ def run_post_batch(a, cell: dict, clips: list[str], gens: list[tuple], shadow: P
             "sec": round(tot_s / max(1, len(per_clip_info)), 1),
         }
         info["pj"].write_text(json.dumps(out, indent=1, ensure_ascii=False))
-    print(
-        f"{MARK} [BATCH_POST] clips {len(per_clip_info)} · rollouts checked "
-        f"{sum(len(clip_res[i]) for i in range(len(per_clip_info)))} · wall {tot_s} s",
-        flush=True,
-    )
     return len(per_clip_info)
 
 

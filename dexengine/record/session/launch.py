@@ -403,6 +403,19 @@ def run_once(
     return p.returncode, log.read_text(errors="replace")
 
 
+def persist_stall_s() -> int:
+    """Per-job stall watchdog cap for persistent render_clip sessions (V05_PERSIST_STALL_S, default 360 s = 6 min).
+
+    Decouples persistent Kit render-hang detection from V05_COLLECT_STALL_S (which may be raised for long Stage-1
+    record sessions) so a hung render job is reaped in minutes and automatically retried once instead of stalling for
+    90 minutes. Set V05_PERSIST_STALL_S=0 to inherit STALL_S unchanged.
+    """
+    raw = int(os.environ.get("V05_PERSIST_STALL_S", "360") or "0")
+    if raw <= 0:
+        return STALL_S
+    return min(STALL_S, max(30, raw))
+
+
 def session(tree: Path, gpu: str, args: list[str], log: Path, done_pat: str, runner=run_once, pause=time.sleep) -> None:
     """An Isaac record session; anything but ok dies. Only RETRY_KINDS (boot · stall · crash) start the same session
     once more (module doc)."""
@@ -412,7 +425,7 @@ def session(tree: Path, gpu: str, args: list[str], log: Path, done_pat: str, run
     if runner is run_once and stage == "render_clip":  # the Kit-reuse worker (canonical; session.persist)
 
         def runner(t, g, ar, lg, hd):
-            return PST.run(t, g, ar, lg, hd, stall_s=STALL_S, timeout_s=SESSION_TIMEOUT_S["render_clip"])
+            return PST.run(t, g, ar, lg, hd, stall_s=persist_stall_s(), timeout_s=SESSION_TIMEOUT_S["render_clip"])
 
     head = ""
     for attempt in (1, 2):

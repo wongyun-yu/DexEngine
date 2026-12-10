@@ -65,6 +65,16 @@ BOOT_S = 300
 #: (108 B) and the server dies in bind.
 SOCK_BASE = "/tmp"
 VARIANT_S = 900
+ENV_VARIANT_S = "DEXENGINE_BAKE_VARIANT_S"
+
+
+def variant_timeout_s(env: dict[str, str] | None = None) -> int:
+    """Single-variant bake timeout in seconds (env `DEXENGINE_BAKE_VARIANT_S`, default `VARIANT_S=900`, min 300)."""
+    src = os.environ if env is None else env
+    raw = str(src.get(ENV_VARIANT_S, "")).strip()
+    if raw.isdigit():
+        return max(300, int(raw))
+    return VARIANT_S
 #: env of the chain's final_guard ledger and the cross repair ledger: the augment does not write canonical ledgers
 #: (removed from the server and client env).
 NO_LEDGER_ENV = ("DEXENGINE_FINAL_GUARD_LEDGER", "DEXENGINE_XR_LEDGER")
@@ -175,9 +185,10 @@ def clip_ctx(src) -> dict:
 
 
 def floating_clip_ctx(src) -> dict:
-    """clip_ctx of a floating tree: no judge chunk and no status_final row exist (the floating Stage 2 is the closed-form
-    anchor). The adopted JSON is the record: it must come from the anchor (source == floating_anchor); its active sides
-    were derived by idle_arm.active_idle_for_tree, the rule the judge's 'auto' mode runs, so the bake sees 'auto'."""
+    """clip_ctx of a floating tree: no judge chunk and no status_final row exist (the floating Stage 2 is the
+    closed-form anchor). The adopted JSON is the record: it must come from the anchor (source == floating_anchor); its
+    active sides were derived by idle_arm.active_idle_for_tree, the rule the judge's 'auto' mode runs, so the bake sees
+    'auto'."""
     import json  # noqa: PLC0415
 
     combo = P.combo_id(AF.tree_arm(src.arm), src.hand)  # the floating world (callers may pass a stub without combo)
@@ -186,7 +197,11 @@ def floating_clip_ctx(src) -> dict:
         die(input_missing(f"[AUG_FLOATING] {src.tree_name}: no adopted record {ad_path} (floating Stage 2 not run)"))
     ad = json.loads(ad_path.read_text())
     if ad.get("source") != "floating_anchor":
-        die(input_missing(f"[AUG_FLOATING] {ad_path}: source={ad.get('source')!r} — a floating tree is adopted by the anchor"))
+        die(
+            input_missing(
+                f"[AUG_FLOATING] {ad_path}: source={ad.get('source')!r} — a floating tree is adopted by the anchor"
+            )
+        )
     return {"tag": "floating_anchor", "active": "auto"}
 
 
@@ -282,7 +297,6 @@ def alias_base(src, shadow: Path, name: str) -> list[str]:
     made = []
     hs = P.hand_spec_dir(src.hand)
     for _kind in ("contact_base", "contact_all"):
-        cb = P.layer_path(_kind, src.ds)
         _sc = {(c, s): P.sidecar_file(_kind, src.ds, c, s, hs) for c in (clip, vclip) for s in ("right", "left")}
         sd = {f.parent for f in _sc.values()}
         if len(sd) != 1:
@@ -291,16 +305,19 @@ def alias_base(src, shadow: Path, name: str) -> list[str]:
         have = [f for (c, _s), f in _sc.items() if c == clip and f.is_file()]
         if not have:
             if _kind == "contact_base":
-                die(input_missing(f"{src.ds}/{clip}: no original sidecar in {sd}: with 0 aliases the support stamp dies"))
+                die(
+                    input_missing(
+                        f"{src.ds}/{clip}: no original sidecar in {sd}: with 0 aliases the support stamp dies"
+                    )
+                )
             continue
-        if sd != cb:
-            print(f"[SIDECAR_OWN_ALIAS] {src.ds}/{clip} → {vclip} · {sd.relative_to(m)} · sides {len(have)}", flush=True)
         d = shadow_dir(shadow, m, str(sd.relative_to(m)))
         for f in have:
             if not (d / f.name).exists():
                 die(
                     input_missing(
-                        f"shadow {d} lacks the original sibling {f.name}: the layer disagrees with the base (relink_shadow)"
+                        f"shadow {d} lacks the original sibling {f.name}: "
+                        "the layer disagrees with the base (relink_shadow)"
                     )
                 )
             t = d / f.name.replace(clip, vclip, 1)
@@ -367,6 +384,29 @@ def bake_scene(src) -> str:
     return RR.f0_axis(src.ds, RR.ledger_axis_variant(RR.ledger_key(src.ds, src.emb)))["scene"]
 
 
+def _send_to_pool(pool_dir: Path, env: dict, specs: list[str], log: Path) -> int:
+    wait_s = variant_timeout_s(env)
+    r = subprocess.run(
+        [
+            sys.executable,
+            "dexengine/placement/bake/server.py",
+            "send",
+            "--pool",
+            str(pool_dir),
+            "--log",
+            str(log),
+            "--wait",
+            str(wait_s),
+            "--",
+            *specs,
+        ],
+        cwd=ROOT,
+        env=env,
+        timeout=wait_s * 2,
+    )
+    return r.returncode
+
+
 class Pool:
     """Starts n resident bake servers (dexengine/placement/bake/server.py, same device) and sends them the step list."""
 
@@ -400,25 +440,7 @@ class Pool:
         )
 
     def run(self, specs: list[str], log: Path) -> int:
-        r = subprocess.run(
-            [
-                sys.executable,
-                "dexengine/placement/bake/server.py",
-                "send",
-                "--pool",
-                str(self.dir),
-                "--log",
-                str(log),
-                "--wait",
-                str(VARIANT_S),
-                "--",
-                *specs,
-            ],
-            cwd=ROOT,
-            env=self.env,
-            timeout=VARIANT_S * 2,
-        )
-        return r.returncode
+        return _send_to_pool(self.dir, self.env, specs, log)
 
     def stop(self) -> None:
         for sk, p in self.procs:
@@ -446,25 +468,7 @@ class ExternalPool:
         self.boot_s = 0.0
 
     def run(self, specs: list[str], log: Path) -> int:
-        r = subprocess.run(
-            [
-                sys.executable,
-                "dexengine/placement/bake/server.py",
-                "send",
-                "--pool",
-                str(self.dir),
-                "--log",
-                str(log),
-                "--wait",
-                str(VARIANT_S),
-                "--",
-                *specs,
-            ],
-            cwd=ROOT,
-            env=self.env,
-            timeout=VARIANT_S * 2,
-        )
-        return r.returncode
+        return _send_to_pool(self.dir, self.env, specs, log)
 
     def stop(self) -> None:
         return None

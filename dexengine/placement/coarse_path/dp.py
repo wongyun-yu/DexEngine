@@ -354,11 +354,11 @@ def _arm_ik(urdf, a, ee, joints, OPG):
 
 
 def _load_pool_cached(pd: Path, tree, desk_rel: float, nx: int, ny: int, nz: int, A: int, n_joints: int):
-    """[V054_DP_POOL_CACHE] LRU-2 cached reach-map shard loader for resident bake/server.py."""
+    """LRU-2 cached reach-map shard loader for resident bake/server.py."""
     from dexengine.placement.reach_map import clearance as _CLR  # noqa: PLC0415
 
     _CLR.check_desk_top(pd, _VC.desk_top_for(_VC.tree_dataset(tree)))
-    _cache = globals().setdefault("_V054_POOL_CACHE", {})
+    _cache = globals().setdefault("_POOL_META_CACHE", {})
     _ck = (str(pd), round(float(desk_rel), 6), nx, ny, nz, A, n_joints)
     if _ck in _cache:
         return _cache[_ck]
@@ -421,7 +421,8 @@ def main() -> int:
         a, combo, base_xyz, palm_off, wd_inputs, _SCENE, DESK, base
     )
 
-    _load_pool = lambda: _load_pool_cached(pd, a.tree, desk_rel, nx, ny, nz, A, ik.n)
+    def _load_pool():
+        return _load_pool_cached(pd, a.tree, desk_rel, nx, ny, nz, A, ik.n)
 
     lo3 = np.array([axx[0], axy[0], axz[0]])
 

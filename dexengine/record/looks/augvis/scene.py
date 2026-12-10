@@ -1,5 +1,4 @@
-"""Record render visual augment (experiments only, not the default path), scene side: asset root, materials, light,
-swept volume and distractors.
+"""Record render visual augment, scene side: asset root, materials, light, swept volume and distractors.
 
 augvis.render (render order, measurement, outputs) calls these functions. Values (axes, options, rules) are owned by
 augvis.catalog.
@@ -200,9 +199,12 @@ def _lights(stage, spec: dict, man: dict, root: Path, desk_pt) -> dict:
     dome = spec.get("dome", "none")
     _dome(stage, dome, spec, man, root)
     _set_room_open(stage, dome != "none")
-    LOOK._set_many(
-        {LOOK.WHITE_K: LOOK.blackbody_rgb(AC.wb_kelvin(spec["light_k"])), AC.SAT_KEY: float(spec.get("sat", AC.D_SAT))}
-    )
+    from dexengine.record.looks import beautify as BT
+
+    sat = float(spec.get("sat", 1.0 if BT.enabled() else AC.D_SAT))
+    if BT.enabled():
+        sat = max(sat, 0.90)
+    LOOK._set_many({LOOK.WHITE_K: LOOK.blackbody_rgb(AC.wb_kelvin(spec["light_k"])), AC.SAT_KEY: sat})
     return {"panels": len(on), "gains": [round(g, 3) for g in gains], "dome": dome}
 
 
@@ -241,6 +243,10 @@ def apply_materials_lights(stage, spec: dict, man: dict, root: Path, aerial: boo
     ok["lights"] = _lights(stage, spec, man, root, desk_pt)
     if not all(ok.values()):
         raise SystemExit(f"{MARK} {spec['name']} apply failed {ok}")
+    from dexengine.record.render import batched as BR
+
+    if BR.batched_env_count(stage) > 1:
+        BR.mirror_augvis_room(stage, tag, spec, ok["lights"]["gains"], ok["lights"]["dome"] != "none")
     return ok
 
 

@@ -69,7 +69,7 @@ PLAN_KEYS = ("clip", "out", "seq_dir", "seq_list", "trajs", "episodes", "round",
 #:           the file only (LookRun.adopt; 0 measure renders: ghost of the original object) · for augment the
 #:           original is loaded only for calibrate
 #: a plan beyond that (episodes > the session cap, a choice without per_look) dies at the session entry.
-PER_LOOK_PHASES = ("choose", "choose_and_d", "measure", "fixed")  # [V054G_CHOOSE_AND_D]
+PER_LOOK_PHASES = ("choose", "choose_and_d", "measure", "fixed")
 HEAD_PHASES = ("choose", "measure")
 
 
@@ -91,12 +91,12 @@ def zero_by_rule(text: str) -> bool:
 def _check_session_rule_episodes(path, d: dict, ph: str | None) -> None:
     """Validate session-rule constraints on the episode list of a non-choice plan."""
     rule = d.get("session_rule")
-    if rule == "same_look_d" and any(e["look"] != "D" for e in d["episodes"]):  # [V054_SLD_GUARD]
+    if rule == "same_look_d" and any(e["look"] != "D" for e in d["episodes"]):
         raise SystemExit(f"{MARK} plan {path}: same_look_d session must contain only look D episodes")
-    if rule == "per_traj_random":  # [V054F_PTR_GUARD]
+    if rule == "per_traj_random":
         if len({e["traj"] for e in d["episodes"]}) != 1 or any(e["look"] == "D" for e in d["episodes"]):
             raise SystemExit(f"{MARK} plan {path}: per_traj_random must be 1 trajectory with random looks only")
-    if rule == "all_random" and any(e["look"] == "D" for e in d["episodes"]):  # [V054G_ALL_RANDOM_GUARD]
+    if rule == "all_random" and any(e["look"] == "D" for e in d["episodes"]):
         raise SystemExit(f"{MARK} plan {path}: all_random must contain random looks only")
     if ph != "fixed" and any(e["look"] != "D" for e in d["episodes"]) and ph not in HEAD_PHASES:
         raise SystemExit(
@@ -134,7 +134,7 @@ def load_plan(path) -> dict:
     if d.get("choose"):  # trajectory choice: the session picks, then fixes the episodes (episodes.plan n_choose)
         if d["episodes"] is not None or not isinstance(d["choose"].get("n"), int) or d["choose"]["n"] < 1:
             raise InputMissingError(f"{MARK} plan {path}: choose {d['choose']} but episodes already set or no n")
-        if ph not in ("choose", "choose_and_d"):  # [V054G_CHOOSE_PH]
+        if ph not in ("choose", "choose_and_d"):
             raise SystemExit(
                 f"{MARK} plan {path}: a choice plan with per_look={ph!r}; a choice session is "
                 "per_look=choose (first episode only, every other look in a new session)"
@@ -276,6 +276,10 @@ def _clear(raw_env, extras: dict, supports: dict) -> list[str]:
         rm(f"{SUP.ROOT}/pillar_{k}")
         rm(f"/World/AugMaterials/look_support_pillar_{k}")
     gone += PM.clear(stage)
+    if int(getattr(raw_env, "num_envs", 1)) > 1:
+        from dexengine.record.render import batched as BR
+
+        gone += BR.clear_batched_overlays(raw_env, supports)
     for root in (EXV.ROOT, SUP.ROOT):
         if stage.GetPrimAtPath(root).IsValid() and not list(stage.GetPrimAtPath(root).GetChildren()):
             rm(root)
@@ -289,7 +293,7 @@ LOOK_OWNED = ("/World/AugVis", "/World/AugMaterials/augvis_", "/World/AugMateria
 def _traj_owned(ps: set) -> set:
     """The set the prim oracle measures: without the look-layer prims (LOOK_OWNED; they change per look; owner
     looks.augvis.scene)."""
-    return {p for p in ps if not p.startswith(LOOK_OWNED)}
+    return {p for p in ps if not p.startswith(LOOK_OWNED) and "/AugVis" not in p}
 
 
 def restore(raw_env, T: dict, before: set) -> dict:

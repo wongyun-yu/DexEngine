@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 
 from dexengine.core.errors import input_missing
-from dexengine.record.augment.bake import ROOT, VARIANT_S, bake_env, die, isaac_py
+from dexengine.record.augment.bake import ROOT, bake_env, die, isaac_py, variant_timeout_s
 
 WORKER_TAG = "[AUG_BAKE_WORKER] "
 
@@ -46,7 +46,7 @@ def worker(env: dict, cmd: str, args: list[str], log_dir: Path) -> list[dict]:
             stdout=subprocess.PIPE,
             stderr=f,
             text=True,
-            timeout=VARIANT_S,
+            timeout=variant_timeout_s(env),
         )
     with open(log, "a") as f:  # step markers ([DESK_SUPPORT] · [AERIAL_SUPPORT] …) stay in the record too
         f.write(r.stdout)

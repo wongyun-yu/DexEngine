@@ -27,7 +27,6 @@ import torch
 from isaaclab.managers import ObservationTermCfg
 from isaaclab.utils.math import (
     matrix_from_quat,
-    quat_apply,
     quat_conjugate,
     quat_mul,
 )
@@ -45,13 +44,6 @@ def rot6d_from_quat(quat_wxyz: torch.Tensor) -> torch.Tensor:
     """6D rotation representation: first two COLUMNS of R (Zhou et al. 2019). (…,4)→(…,6)."""
     m = matrix_from_quat(quat_wxyz)  # (..., 3, 3)
     return torch.cat([m[..., :, 0], m[..., :, 1]], dim=-1)
-
-
-def q_rot_vecs(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """Rotate a batch of K vectors per env by one quat per env: q (N,4), v (N,K,3) → (N,K,3)."""
-    N, K = v.shape[0], v.shape[1]
-    q_e = q.unsqueeze(1).expand(N, K, 4).contiguous().reshape(-1, 4)
-    return quat_apply(q_e, v.contiguous().reshape(-1, 3)).reshape(N, K, 3)
 
 
 @torch.jit.script
@@ -184,7 +176,9 @@ class HandObservationV2(HandObservation):
         vw_pos, vw_quat, vw_lin_vel, vw_ang_vel, vw_conj, vw_rot = get_virtual_wrist_cached(
             env, self._side, asset, self._palm_body_id, self._link7_to_wrist_rot, self._link7_to_wrist_trans
         )
-        return self._proprio_features(env, env.num_envs, asset, vw_ang_vel, vw_conj, vw_lin_vel, vw_pos, vw_quat, vw_rot)
+        return self._proprio_features(
+            env, env.num_envs, asset, vw_ang_vel, vw_conj, vw_lin_vel, vw_pos, vw_quat, vw_rot
+        )
 
     def _proprio_features(self, env, N, asset, vw_ang_vel, vw_conj, vw_lin_vel, vw_pos, vw_quat, vw_rot):
         """Proprio + wrist/tip tracking via batched matmul rotations (2 matmuls instead of 10 quat_apply calls)."""

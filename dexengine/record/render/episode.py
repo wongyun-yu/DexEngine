@@ -140,6 +140,7 @@ class Session:
 
         self.wrapped, self.env, self.args_cli, self.ckpt = wrapped, raw_env, args_cli, checkpoint_path
         self.scene, self.dev = raw_env.scene, raw_env.device
+        self.k_envs = int(getattr(raw_env, "num_envs", 1))
         self.eids = torch.tensor([0], device=self.dev)
         self.look = RIG.collect_scene_look()
         self.k, self.rig, self.cal, self.off, self.body0, self.prims0 = 0, None, None, None, None, None
@@ -184,6 +185,11 @@ def _bind(S: Session, k: int, clip: str, path: str, tm: dict, hv: bool) -> dict:
         TR.write_states(scene, binds, s, eids)
         raw_env.sim.physics_sim_view.update_articulations_kinematic()
 
+    def write_batch(step_indices: list[int], eids_t) -> None:
+        idx = torch.as_tensor(step_indices, device=S.dev, dtype=torch.long)
+        TR.write_states(scene, binds, T["P"][idx], eids_t)
+        raw_env.sim.physics_sim_view.update_articulations_kinematic()
+
     step_dt = float(tf.meta["step_dt"])
     steps = frame_steps(st.shape[0], step_dt)
     print(
@@ -197,7 +203,12 @@ def _bind(S: Session, k: int, clip: str, path: str, tm: dict, hv: bool) -> dict:
     T["prep"] = clk() - t0
     t = clk()
     dk = rig.desk_local(raw=True)
+    first_body = S.body0 is None
     st_r, body, boxes = BODY.apply(raw_env, binds, st, bool(rig.desk_dz), write_any, dk, reuse=S.body0)
+    if first_body and getattr(S, "k_envs", 1) > 1:
+        from dexengine.record.render import batched as BR
+
+        BR.mirror_torso_and_desk(raw_env, binds, body)
     S.body0 = body
     rig.body = body
     tm["body"] += clk() - t
@@ -212,6 +223,7 @@ def _bind(S: Session, k: int, clip: str, path: str, tm: dict, hv: bool) -> dict:
     T.update(
         binds=binds,
         write=write,
+        write_batch=write_batch,
         steps=steps,
         step_dt=step_dt,
         body=body,
@@ -246,7 +258,7 @@ def _fast_ego_cam_at(rig, binds, clip: str, exo):
     def _at(t: int) -> dict | None:
         if t < 0 or t >= n_max:
             return None
-        R = rig._v054e_quat_to_mat(bq[t, li])
+        R = rig.quat_to_mat(bq[t, li])
         return {"ego_left": bp[t, li] + R @ rel_p, "exo": exo}
 
     return _at
@@ -296,13 +308,13 @@ def load_traj(
     if camera_only:
         IDLE.skipped(clip, "loaded only to fix the camera; this load is not drawn")
     elif clip not in S.idle:
-        # [V054_IDLE_CACHE] Reuse exact idle-hand measurement across persist_kit jobs of the same trajectory
+        # Reuse exact idle-hand measurement across persist_kit jobs of the same trajectory
         try:
             _ist = os.stat(path)
             _ikey = (clip, str(path), _ist.st_size, _ist.st_mtime_ns, int(bool(getattr(rig, "desk_dz", 0))))
         except OSError:
             _ikey = None
-        _ic = globals().setdefault("_V054_IDLE_CACHE", {})
+        _ic = globals().setdefault("_IDLE_HAND_CACHE", {})
         if _ikey is not None and _ikey in _ic and os.environ.get("V05_CACHE_IDLE", "1") == "1":
             S.idle[clip] = _ic[_ikey]
             print(f"{IDLE.MARK} idle hand cached for {clip} (reused across looks)", flush=True)
@@ -333,6 +345,12 @@ def load_traj(
     tm["calibrate"] += clk() - t
     extras = {"placed": []} if skip_scene else _load_scene_extras(S, T, clip, wshift, tm)
     write(0)
+    if getattr(S, "k_envs", 1) > 1:
+        from dexengine.record.render import batched as BR
+
+        if not skip_scene:
+            BR.mirror_traj_overlays(raw_env, supports, extras)
+        BR.sync_batched_cameras(rig, raw_env, S.cal)
     T.update(**idle_kw, look=dict(S.look, supports=supports), supports=supports, extras=extras, view=view)
     if marker is not None:
         T["marker"] = marker
@@ -352,10 +370,37 @@ def probe_view(S: Session, k: int, clip: str, path: str) -> dict:
         )
     tm = dict.fromkeys(TM_KEYS, 0.0)
     t = time.perf_counter()
-    T = _bind(S, k, clip, path, tm, hv=True)  # [V054G_PROBE_HV_CACHE] fills TRACK_CACHE for partD/partR
+    T = _bind(S, k, clip, path, tm, hv=True)  # fills TRACK_CACHE for partD/partR
     T["write"](0)
     ev = ego_view_meta(S.cal, RCL.check_view(S.rig, T["groups"]), T["grasp"])
     return dict(ev, probe_s=round(time.perf_counter() - t, 2))
+
+
+def _capture_episode_frames(S, T, clk, heads, tm, tap, W, tally, hv):
+    """Dispatch single-env or K-batched frame capture for one episode."""
+    if getattr(S, "k_envs", 1) > 1:
+        from dexengine.record.render import batched as BR
+
+        return BR.capture_frames_batched(
+            T["steps"],
+            clk,
+            T["write_batch"],
+            S.rig,
+            S.env,
+            heads,
+            tm,
+            tap,
+            W,
+            tally,
+            T["per"],
+            S.cal,
+            hv,
+            T["hv_sides"],
+            0.0,
+        )
+    return EFR.capture_frames(
+        T["steps"], clk, T["write"], S.rig, heads, tm, tap, W, tally, T["per"], S.cal, hv, T["hv_sides"], 0.0
+    )
 
 
 def render_episode(
@@ -377,15 +422,7 @@ def render_episode(
 
     if "idle" not in T:  # load_traj camera_only: the idle hand was not measured
         raise RuntimeError(f"{IDLE.MARK} {T['clip']} was loaded camera-only (idle hand not measured): it is not drawn")
-    clk, rig, steps, per, hv_sides, write, cal = (
-        time.perf_counter,
-        S.rig,
-        T["steps"],
-        T["per"],
-        T["hv_sides"],
-        T["write"],
-        S.cal,
-    )
+    clk, rig, steps, hv_sides, cal = time.perf_counter, S.rig, T["steps"], T["hv_sides"], S.cal
 
     look_settle, extra, tap = LOOK.rev().settle_gate(rig, T, extra, gate, FPS, tm)
     out.mkdir(parents=True, exist_ok=True)
@@ -393,10 +430,7 @@ def render_episode(
     W = CW.EpisodeWriter(out, len(steps), VIDEOS, FPS, DEPTH_FILE)
     heads, tally = [], VIS.Tally(VIS.object_margins(T["binds"]))
     hv = HV.Recorder({s: v["links"] for s, v in hv_sides.items()}) if hv_sides is not None else None
-    first_cap = 0.0
-    first_cap, aborted = EFR.capture_frames(
-        steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, hv, hv_sides, first_cap
-    )
+    first_cap, aborted = _capture_episode_frames(S, T, clk, heads, tm, tap, W, tally, hv)
     c = clk()
     vis_meta = tally.meta(len(steps))
     tm["visible"] += clk() - c

@@ -116,7 +116,7 @@ def _loaded_trees(plan, clip_names):
 
 def _plan_todo_for_phase(ph: str | None, plan: dict, LR, summ: dict) -> list[dict]:
     if ph == "choose_and_d":
-        if LR is not None and not getattr(LR, "_v054g_loaded_allow", False):
+        if LR is not None and not getattr(LR, "_loaded_allow_cache", False):
             return []
         d_eps = [dict(e, index=idx) for idx, e in enumerate(plan["episodes"] or []) if e["look"] == "D"]
         if d_eps:
@@ -225,7 +225,7 @@ def _probe_candidates(trajs, cands, need, S, loaded, plan) -> None:
         )
 
 
-def choose_phase(S, plan: dict, loaded: list[str], summ: dict, raw_env) -> list[dict]:
+def choose_phase(S, plan: dict, loaded: list[str], summ: dict, raw_env) -> tuple[list[dict], object]:
     """Trajectory choice (record.episodes.choose): load the original to fix the camera (load_traj -> calibrate) and
     remove it, then measure the candidate variants in turn (render.episode.probe_view, no render). Stops when n
     variants are visible (the original is not chosen). Returns the chosen trajectories' episode plan; summ['choice']
@@ -293,7 +293,7 @@ def choose_phase(S, plan: dict, loaded: list[str], summ: dict, raw_env) -> list[
     return EPI.aug_episodes(orig["name"], row0, chosen, int(plan["deck"]["n_rows"])), LR
 
 
-_V054_ORIG_CAL_CACHE: dict = {}  # [V054_ORIG_CAL_CACHE] (clip, orig_traj_path, mtime_ns) -> cal snapshot
+_ORIG_CAL_CACHE: dict = {}  # (clip, orig_traj_path, mtime_ns) -> cal snapshot
 
 
 def orig_camera(S, plan: dict, loaded: list[str], summ: dict, raw_env, measure: bool) -> tuple[dict, object]:
@@ -317,17 +317,17 @@ def orig_camera(S, plan: dict, loaded: list[str], summ: dict, raw_env, measure: 
         )
     except OSError:
         _ckey = None
-    # [V054_ORIG_CAL_HIT] On fixed drawing sessions (measure=False), reuse exact cached calibration in worker RAM!
+    # On fixed drawing sessions (measure=False), reuse exact cached calibration in worker RAM!
     if (
         not measure
         and _ckey is not None
-        and _ckey in _V054_ORIG_CAL_CACHE
+        and _ckey in _ORIG_CAL_CACHE
         and os.environ.get("V05_CACHE_ORIG_CAM", "1") == "1"
     ):
         from dexengine.record.render import clip_session as RCL
         from dexengine.record.render import rig as RIG
 
-        snap = _V054_ORIG_CAL_CACHE[_ckey]
+        snap = _ORIG_CAL_CACHE[_ckey]
         S.rig = RIG.Rig(raw_env, S.args_cli)
         S.cal = S.rig.apply_cached_cal(snap)
         S.off = RCL.cams_off(S.rig)
@@ -345,9 +345,9 @@ def orig_camera(S, plan: dict, loaded: list[str], summ: dict, raw_env, measure: 
         try:
             import copy as _copy
 
-            if len(_V054_ORIG_CAL_CACHE) > 16:
-                _V054_ORIG_CAL_CACHE.clear()
-            _V054_ORIG_CAL_CACHE[_ckey] = {
+            if len(_ORIG_CAL_CACHE) > 16:
+                _ORIG_CAL_CACHE.clear()
+            _ORIG_CAL_CACHE[_ckey] = {
                 "cal": _copy.deepcopy(S.cal),
                 "pinned": dict(S.rig.pinned),
                 "auto_deg": S.rig.auto_deg,

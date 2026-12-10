@@ -90,6 +90,9 @@ launcher:
     OBJ_FOLLOW_RAMP: "4" # object-following reward ramps 1 -> 4
     KP_W: "2.5"          # farthest-keypoint reward weight
     ENT_SCALE: "0.01"    # PPO entropy loss scale
+    FCARW: "0.35"        # v0.6 contact-gated finger 1st-order rate weight (Arm A default; 0 = off)
+    FCAAW: "0.50"        # v0.6 contact-gated finger 2nd-order Δ²a acc weight (Arm A default; 0 = off)
+    FS_ANNEAL: "0"       # v0.6 schedule_progress start for contact-gated smoothness ramp (0 = from iter 0)
   uni:
     DEXENGINE_RBY1_BASE_POS: "-0.70,0.0,0.0"   # RB-Y1 base position in the scene (m), restated for the run record
     EVAL_INTERVAL: "50"

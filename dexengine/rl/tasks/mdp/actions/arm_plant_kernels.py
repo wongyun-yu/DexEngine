@@ -527,21 +527,6 @@ def make_command_stepper():
     return _step
 
 
-def advance_command_ticks(
-    p: torch.Tensor,
-    v: torch.Tensor,
-    target: torch.Tensor,
-    t_start: float,
-    t_active: float,
-    count: int,
-    tick: float,
-    arrival: float,
-    acc: float,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Stateless wrapper for direct callers/tests (per-CommandPath users call ``make_command_stepper``)."""
-    return make_command_stepper()(p, v, target, t_start, t_active, count, tick, arrival, acc)
-
-
 class ArmModelWarpCache:
     """Pre-packed float32 Warp views of one arm's static chain + impedance parameters (allocated once per arm)."""
 

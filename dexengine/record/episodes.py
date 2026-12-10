@@ -49,20 +49,20 @@ EPISODES_PER_SESSION = 1
 
 
 def episodes_per_session(rule: str | None) -> int:
-    """[V054F_PER_TRAJ_RANDOM] Allow Look-D grouping ('same_look_d') and per-traj 4-look random grouping."""
+    """Allow Look-D grouping ('same_look_d') and per-traj 4-look random grouping."""
     if rule is None:
         return EPISODES_PER_SESSION
     if rule == "same_look_d":
         return 16
     if rule == "per_traj_random":
         return 4
-    if rule == "all_random":  # [V054G_ALL_RANDOM]
+    if rule == "all_random":
         return 16
     raise ValueError(f"session_rule={rule!r} — only None, 'same_look_d', 'per_traj_random', or 'all_random'")
 
 
 CHOOSE_RULE = "grasp_visible_first_aug_only"
-#: Kinematic collection mode: no choice by visibility (off-screen original skip and
+#: E5 kinematic baseline (experiments.policies.kin_data.collect): no choice by visibility (off-screen original skip and
 #: variant visibility choice both off; measured values are still recorded). Switched on by plan(kin=True) only (plan
 #: body field kin; the render cache fingerprint differs) · default off = same bytes.
 KIN_RULE = "e5_kin_no_visibility_select"

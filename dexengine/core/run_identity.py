@@ -15,6 +15,25 @@ def _git(args: list[str], cwd: str) -> str:
         return f"?({type(e).__name__})"
 
 
+def git_state(root: str | os.PathLike, *, include_tree: bool = True, timeout: int | None = 120) -> dict:
+    """Commit, branch, optional tree path, and dirty flag (tracked files only) of git checkout `root`."""
+    cwd = str(root)
+
+    def _g(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout
+        ).stdout.strip()
+
+    out = {
+        "commit": _g("rev-parse", "HEAD"),
+        "branch": _g("rev-parse", "--abbrev-ref", "HEAD"),
+        "dirty": bool(_g("status", "--porcelain", "--untracked-files=no")),
+    }
+    if include_tree:
+        out["tree"] = cwd
+    return out
+
+
 def tree_identity() -> dict:
     """Tree, commit, branch and dirty flag (tracked files only) of the checkout this package was imported from."""
     here = os.path.dirname(os.path.abspath(__file__))

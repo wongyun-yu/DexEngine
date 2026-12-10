@@ -74,9 +74,10 @@ both hands. It also has a `launcher` table of launcher-only defaults. Keys that 
 the Isaac Lab trainer process as environment variables. Every other key becomes part of the trainer's argv. Values a
 caller gives with `--set` win when they are non-empty. Per-hand settings come from
 `dexengine.core.hands.HAND_RL_RECIPES`, and the launch prints them as `[HAND_RECIPE]`. The switch `look_train_lite`
-(`--set look_train_lite=1`, default off) builds training and judge scenes without look D's visual-only parts
-(`dexengine.record.looks.look_d.TRAIN_LITE_DROP`); physics is the same, and the trainer prints
-`[SCENE_LOOK] mode=…`. Replay, record and render processes always build the full look and die with the switch on.
+(`DEXENGINE_LOOK_TRAIN_LITE`, default on in `configs/rl/recipe.yaml`; `--set look_train_lite=0` to disable) builds
+training and judge scenes without look D's visual-only parts (`dexengine.record.looks.look_d.TRAIN_LITE_DROP`); physics
+is the same, and the trainer prints `[SCENE_LOOK] mode=…`. Replay, record and render processes always build the full
+look and die with the switch on.
 
 **Shell stages.** `configs/pipeline.env` accepts only the keys in `PIPELINE_CONFIG_KEYS` (`scripts/_lib.sh`). Any
 other key, or a line that is not `KEY=VALUE`, stops the stage. Empty values mean "required": the stage dies and names
@@ -112,7 +113,8 @@ Every stage entry point takes `--data-root DIR`:
 
 They declare it with `config.add_data_root_arg` and apply it with `config.apply_data_root` right after parsing, which
 exports it as `DEXENGINE_MAIN_ROOT` for the process and its children. A dispatcher that hands its command line on
-uses `config.take_data_root`. No entry module reads the data root at import time, so the value reaches every reader.
+uses `config.take_data_root`. No entry module reads the data root at import time, so the value reaches every reader
+(`tests/core/test_data_root_cli.py`).
 
 Other commands the docs name take no `--data-root` and read `DEXENGINE_MAIN_ROOT` (else `configs/layout.yaml:
 data_root`, else the checkout), so export it when the data root is not the checkout:
@@ -182,7 +184,7 @@ gym entry point, at import time, where no command line reaches.
 | `DENSE_PLACE_REF_DIR` | rendering with place markers on (`DENSE_PLACE_MARKER`; a figure option) | folder of a frozen place-marker source that this repository does not ship (md5 checked by `record.render.markers_geom`); no default — a marker render dies without it |
 | `ANTHROPIC_API_KEY` | `stage4_record.py text` | language-annotation requests (or the key file named in `dexengine/record/text/api.py`) |
 | `DEXENGINE_POOL_ROOT` | placement judge, bake | reach-map root other than the canonical one (experiments only) |
-| `DEXENGINE_PLUGINS` | RL tasks | comma-separated external modules that register task hooks (`dexengine.rl.tasks.hooks`) |
+| `DEXENGINE_PLUGINS` | RL tasks | comma-separated modules that register task hooks (`dexengine.rl.tasks.hooks`; used by `experiments/`) |
 
 **Set by the launchers.** Users do not set these:
 

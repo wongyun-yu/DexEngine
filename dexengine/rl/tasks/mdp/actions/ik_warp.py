@@ -6,13 +6,45 @@ Replaces the per-substep PyTorch/cuBLAS/cuSOLVER sequence in ``ArmKinematicsMixi
 (1 thread per env, reads directly from PhysX body/joint/Jacobian buffers, 0 intermediate GPU allocations).
 """
 
-from typing import Optional
 
 import torch
 
 _WP_MOD = None
 _IK_KERNEL = None
 _ZERO_LEAD_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _make_cholesky_helper(wp, Mat66, Mat67, Vec6):
+    @wp.func
+    def _cholesky_solve6(J: Mat67, err: Vec6, lambda_sq: float) -> Vec6:
+        L = Mat66()
+        for r in range(6):
+            for c in range(r + 1):
+                acc = lambda_sq if r == c else 0.0
+                for k in range(7):
+                    acc = acc + J[r, k] * J[c, k]
+                for k in range(c):
+                    acc = acc - L[r, k] * L[c, k]
+                if r == c:
+                    L[r, r] = wp.sqrt(wp.max(acc, 1.0e-12))
+                else:
+                    L[r, c] = acc / L[c, c]
+        z = Vec6()
+        for r in range(6):
+            s = err[r]
+            for k in range(r):
+                s = s - L[r, k] * z[k]
+            z[r] = s / L[r, r]
+        y = Vec6()
+        for r_rev in range(6):
+            r = 5 - r_rev
+            s = z[r]
+            for k in range(r + 1, 6):
+                s = s - L[k, r] * y[k]
+            y[r] = s / L[r, r]
+        return y
+
+    return _cholesky_solve6
 
 
 def _make_wp_helpers(wp, Mat66, Mat67, Vec6):
@@ -65,36 +97,7 @@ def _make_wp_helpers(wp, Mat66, Mat67, Vec6):
             q_err[3] * inv_s,
         )
 
-    @wp.func
-    def _cholesky_solve6(J: Mat67, err: Vec6, lambda_sq: float) -> Vec6:
-        L = Mat66()
-        for r in range(6):
-            for c in range(r + 1):
-                acc = lambda_sq if r == c else 0.0
-                for k in range(7):
-                    acc = acc + J[r, k] * J[c, k]
-                for k in range(c):
-                    acc = acc - L[r, k] * L[c, k]
-                if r == c:
-                    L[r, r] = wp.sqrt(wp.max(acc, 1.0e-12))
-                else:
-                    L[r, c] = acc / L[c, c]
-        z = Vec6()
-        for r in range(6):
-            s = err[r]
-            for k in range(r):
-                s = s - L[r, k] * z[k]
-            z[r] = s / L[r, r]
-        y = Vec6()
-        for r_rev in range(6):
-            r = 5 - r_rev
-            s = z[r]
-            for k in range(r + 1, 6):
-                s = s - L[k, r] * y[k]
-            y[r] = s / L[r, r]
-        return y
-
-    return _qmul, _qmat, _pose_err6, _cholesky_solve6
+    return _qmul, _qmat, _pose_err6, _make_cholesky_helper(wp, Mat66, Mat67, Vec6)
 
 
 def _get_kernel():
@@ -131,23 +134,20 @@ def _get_kernel():
         out_q: wp.array2d(dtype=wp.float32),
     ):
         i = wp.tid()
+        eb = ee_body_idx
+        jb = jac_body_idx
         rq = wp.vec4(root_quat_w[i, 0], root_quat_w[i, 1], root_quat_w[i, 2], root_quat_w[i, 3])
         rinv = 1.0 / wp.max(rq[0] * rq[0] + rq[1] * rq[1] + rq[2] * rq[2] + rq[3] * rq[3], 1.0e-12)
         rq_inv = wp.vec4(rq[0] * rinv, -rq[1] * rinv, -rq[2] * rinv, -rq[3] * rinv)
         R_inv = _qmat(rq_inv)
 
         dp_w = wp.vec3(
-            body_pos_w[i, ee_body_idx, 0] - root_pos_w[i, 0],
-            body_pos_w[i, ee_body_idx, 1] - root_pos_w[i, 1],
-            body_pos_w[i, ee_body_idx, 2] - root_pos_w[i, 2],
+            body_pos_w[i, eb, 0] - root_pos_w[i, 0],
+            body_pos_w[i, eb, 1] - root_pos_w[i, 1],
+            body_pos_w[i, eb, 2] - root_pos_w[i, 2],
         )
         ee_p = R_inv * dp_w
-        eq_w = wp.vec4(
-            body_quat_w[i, ee_body_idx, 0],
-            body_quat_w[i, ee_body_idx, 1],
-            body_quat_w[i, ee_body_idx, 2],
-            body_quat_w[i, ee_body_idx, 3],
-        )
+        eq_w = wp.vec4(body_quat_w[i, eb, 0], body_quat_w[i, eb, 1], body_quat_w[i, eb, 2], body_quat_w[i, eb, 3])
         ee_q = _qmul(rq_inv, eq_w)
         des_p = wp.vec3(des_pos_b[i, 0], des_pos_b[i, 1], des_pos_b[i, 2])
         des_q = wp.vec4(des_quat_b[i, 0], des_quat_b[i, 1], des_quat_b[i, 2], des_quat_b[i, 3])
@@ -156,8 +156,8 @@ def _get_kernel():
         J = Mat67()
         for c in range(7):
             jid = arm_jids[c]
-            vl = R_inv * wp.vec3(jac_all[i, jac_body_idx, 0, jid], jac_all[i, jac_body_idx, 1, jid], jac_all[i, jac_body_idx, 2, jid])
-            va = R_inv * wp.vec3(jac_all[i, jac_body_idx, 3, jid], jac_all[i, jac_body_idx, 4, jid], jac_all[i, jac_body_idx, 5, jid])
+            vl = R_inv * wp.vec3(jac_all[i, jb, 0, jid], jac_all[i, jb, 1, jid], jac_all[i, jb, 2, jid])
+            va = R_inv * wp.vec3(jac_all[i, jb, 3, jid], jac_all[i, jb, 4, jid], jac_all[i, jb, 5, jid])
             J[0, c] = vl[0]
             J[1, c] = vl[1]
             J[2, c] = vl[2]
@@ -167,7 +167,7 @@ def _get_kernel():
 
         y = _cholesky_solve6(J, err, lambda_sq)
         for c in range(7):
-            dq_c = float(0.0)
+            dq_c = 0.0
             for r in range(6):
                 dq_c = dq_c + J[r, c] * y[r]
             if has_lead != 0:
@@ -192,8 +192,8 @@ def solve_dls_ik_7dof_indexed(
     arm_jids_i32: torch.Tensor,
     lambda_val: float,
     *,
-    lead_dq: Optional[torch.Tensor] = None,
-    out: Optional[torch.Tensor] = None,
+    lead_dq: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-copy fused DLS IK directly from full PhysX body/joint/Jacobian tensors (1 Warp launch)."""
     wp, kernel = _get_kernel()

@@ -30,7 +30,6 @@ import argparse
 import collections
 import datetime
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -102,15 +101,9 @@ RELEASE = SiteRules()
 
 
 def git_state() -> dict:
-    def g(*a):
-        return subprocess.run(["git", "-C", str(P.WT), *a], capture_output=True, text=True, timeout=120).stdout.strip()
+    from dexengine.core.run_identity import git_state as _git_state
 
-    return {
-        "commit": g("rev-parse", "HEAD"),
-        "branch": g("rev-parse", "--abbrev-ref", "HEAD"),
-        "tree": str(P.WT),
-        "dirty": bool(g("status", "--porcelain", "--untracked-files=no")),
-    }
+    return _git_state(P.WT, include_tree=True, timeout=120)
 
 
 def sources(hand: str, site: SiteRules = RELEASE) -> list[dict]:

@@ -37,23 +37,23 @@ from dexengine.rl.train import dist_mps as _dist_mps
 _dist_mps.configure_before_skrl()
 
 import skrl
-import isaaclab_rl.skrl  # noqa: F401
 import skrl.agents.torch.ppo
 import skrl.memories.torch
 import skrl.resources.preprocessors.torch
 import skrl.trainers.torch  # noqa: F401
 
+import isaaclab_rl.skrl  # noqa: F401
+
 _dist_mps.install_scaler_sync()
 
+import dexengine.rl.agents.models  # noqa: F401
+import dexengine.rl.env_setup.build  # noqa: F401
 import dexengine.rl.judge.arm_penetration  # noqa: F401
 import dexengine.rl.judge.rollouts  # noqa: F401
+import dexengine.rl.judge.snapshot_metrics  # noqa: F401
 import dexengine.rl.tasks.mdp.actions.contract  # noqa: F401
-import dexengine.rl.agents.models  # noqa: F401
 import dexengine.rl.train.nonfinite_guard  # noqa: F401
 import dexengine.rl.train.rollouts  # noqa: F401
-import dexengine.rl.judge.snapshot_metrics  # noqa: F401
-import dexengine.rl.env_setup.build  # noqa: F401
-
 from dexengine.rl.train import (
     agent_build,
     aux_loss,
@@ -67,13 +67,12 @@ from dexengine.rl.train import (
     summary,
     trainer_build,
 )
-from dexengine.rl.run_context import bind_run_context
 from dexengine.rl.train.trainer_build import _resolve_curriculum_step_offset
 
 #: Returned by a split-out step that did not return early (its caller then goes on).
 _CONTINUE = object()
 
-# Entry-module context (RunContext), bound by run_train -> bind_run_context.
+# Entry-module context (RunContext), bound by run_train -> ctx.bind_globals.
 args_cli = None
 create_env = None
 GYM_ID_MAP = None
@@ -85,7 +84,7 @@ _residual_act_name = None
 
 def run_train(ctx):
     """PPO training: reference-base + residual policy (single stage). ``ctx`` is the entry module's RunContext."""
-    bind_run_context(globals(), ctx)
+    ctx.bind_globals(globals())
     (
         _OT_VAR,
         _dist,

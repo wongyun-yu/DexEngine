@@ -1,12 +1,12 @@
-"""Single owner of the record render output write layer: one background thread writes an episode's mp4s (egoL, egoR,
-exo; H.264) and depth (format below). Both render entries (render.episode.render_selected,
-render.clip_session.render_clip) use the same path.
+"""Single owner of the record render output write layer: parallel background threads write an episode's mp4s (egoL,
+egoR, exo; H.264 via libx264 or optional V05_NVENC=1 h264_nvenc) and depth (format below). Both render entries
+(render.episode.render_selected, render.clip_session.render_clip) use the same path.
 
-  EpisodeWriter(out, n, videos, fps, depth_file): one thread + a bounded queue (QUEUE_FRAMES frames; RGB is never
-    held for the whole episode). add(cap) = put one frame into the queue (main thread; waits when full). Thread =
-    append_data to the imageio writers (args MP4_ARGS) and stream each uint16 depth frame
-    (render.cameras.depth_to_png16) directly into ``nice -n 10 zstd -12 --stream-size=<raw>`` (opened on the first
-    frame, producing the exact same .npy.zst bytes as write()).
+  EpisodeWriter(out, n, videos, fps, depth_file): 4 parallel worker threads (3 video + 1 depth) with bounded queues
+    (QUEUE_FRAMES frames; RGB is never held for the whole episode). add(cap) = enqueue one frame (main thread; waits
+    when full). Threads = append_data to the video writers (MP4_ARGS / NVENC) and stream each uint16 depth frame
+    (render.cameras.depth_to_png16) directly into ``nice -n 10 zstd -<zstd_level()> --stream-size=<raw>`` (opened on
+    the first frame, producing lossless .npy.zst bytes).
   Frame guard: the constructor and add() call looks.look_guard.require (no frame without the canonical look).
   seal(): end mark -> the thread closes the mp4s, closes the zstd stream, and verifies frame integrity via ``zstd -t``
     (xxHash content checksum + exact --stream-size length check) in the background.
@@ -60,9 +60,119 @@ MP4_ARGS = {
         "-preset",
         "veryfast",
         "-threads",
-        os.environ.get("V05_FFMPEG_THREADS", "4"),  # [V054_FF_THREADS]
+        os.environ.get("V05_FFMPEG_THREADS", "4"),
     ],
 }
+_NVENC_LOCK = threading.Lock()
+_NVENC_PROBE_CACHE: tuple[bool, str | None] | None = None
+_NVENC_RUNTIME_FAILED = False
+
+
+def clear_nvenc_cache() -> None:
+    """Clear the per-process NVENC probe/runtime-failure cache (mainly for unit tests)."""
+    global _NVENC_PROBE_CACHE, _NVENC_RUNTIME_FAILED  # noqa: PLW0603
+    with _NVENC_LOCK:
+        _NVENC_PROBE_CACHE = None
+        _NVENC_RUNTIME_FAILED = False
+
+
+def _has_cuda_gpu() -> bool:
+    """True when a CUDA GPU is visible to this process ([PRE_APP] safe: never imports torch/numpy)."""
+    from dexengine.record.render import batched as BR  # noqa: PLC0415
+
+    return BR.gpu_vram_gib() > 0.0
+
+
+def nvenc_mode() -> str:
+    """Normalized V05_NVENC mode: 'auto' (default), 'on', or 'off'."""
+    raw = os.environ.get("V05_NVENC", "auto").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("0", "false", "no", "off"):
+        return "off"
+    if raw in ("1", "true", "yes", "on"):
+        return "on"
+    raise ValueError(f"V05_NVENC={raw!r}: expected 'auto', '0'/'false'/'no', or '1'/'true'/'yes'")
+
+
+def nvenc_enabled() -> bool:
+    """Hardware H.264 NVENC enablement (V05_NVENC default 'auto': on iff CUDA GPU + h264_nvenc ffmpeg exist)."""
+    mode = nvenc_mode()
+    if mode == "off" or _NVENC_RUNTIME_FAILED:
+        return False
+    if mode == "on":
+        return True
+    return _has_cuda_gpu() and _probe_nvenc_ffmpeg() is not None
+
+
+def _probe_nvenc_ffmpeg() -> str | None:
+    """Return an ffmpeg executable supporting h264_nvenc (system /usr/bin/ffmpeg preferred), or None."""
+    global _NVENC_PROBE_CACHE
+    with _NVENC_LOCK:
+        if _NVENC_PROBE_CACHE is not None:
+            return _NVENC_PROBE_CACHE[1]
+        cands: list[str] = []
+        for c in (os.environ.get("V05_NVENC_FFMPEG"), shutil.which("ffmpeg"), "/usr/bin/ffmpeg"):
+            if c and os.path.isfile(c) and os.access(c, os.X_OK) and c not in cands:
+                cands.append(c)
+        found: str | None = None
+        for exe in cands:
+            try:
+                out = subprocess.run(
+                    [exe, "-hide_banner", "-encoders"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                ).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if "h264_nvenc" in out:
+                found = exe
+                break
+        _NVENC_PROBE_CACHE = (found is not None, found)
+        return found
+
+
+def mp4_args(use_nvenc: bool | None = None) -> tuple[dict, str | None]:
+    """Return (imageio_writer_kwargs, ffmpeg_exe_override_or_None). V05_NVENC=0 is bit-identical to MP4_ARGS."""
+    want = nvenc_enabled() if use_nvenc is None else bool(use_nvenc)
+    if not want or _NVENC_RUNTIME_FAILED:
+        return dict(MP4_ARGS), None
+    ff_exe = _probe_nvenc_ffmpeg()
+    if ff_exe is None:
+        return dict(MP4_ARGS), None
+    return (
+        {
+            "codec": "h264_nvenc",
+            "quality": None,
+            "bitrate": None,
+            "pixelformat": "yuv420p",
+            "macro_block_size": 8,
+            "ffmpeg_params": [
+                "-preset",
+                os.environ.get("V05_NVENC_PRESET", "p4"),
+                "-rc",
+                "vbr",
+                "-cq",
+                os.environ.get("V05_NVENC_CQ", "19"),
+                "-b:v",
+                "0",
+            ],
+        },
+        ff_exe,
+    )
+
+
+def zstd_level() -> int:
+    """Lossless zstd compression level for depth_mm.npy.zst (V05_DEPTH_ZSTD_LEVEL, default canonical ZSTD_LEVEL=12)."""
+    raw = os.environ.get("V05_DEPTH_ZSTD_LEVEL", "").strip()
+    if not raw:
+        return ZSTD_LEVEL
+    try:
+        return max(1, min(19, int(raw)))
+    except ValueError:
+        return ZSTD_LEVEL
 QUEUE_FRAMES = 4  # cap of queued frames (1280x720 x2 + 1920x1920 RGB ≈ 16.6 MB per frame -> <= 66 MB)
 # cap of a queue put or finish wait; beyond it the write counts as stalled (measured ≈ 8 s/episode)
 STALL_S = 600.0
@@ -84,22 +194,23 @@ class EpisodeWriter:
     """mp4 and depth writing of one episode — 4-way parallel threads (bit-identical bytes, 3x faster flush)."""
 
     def __init__(self, out: Path, n: int, videos: tuple, fps: int, depth_file: str):
-        LG.require(f"render.writer.EpisodeWriter({Path(out).name})")  # [V054E_PARALLEL_WRITER]
+        LG.require(f"render.writer.EpisodeWriter({Path(out).name})")
         self.out, self.n, self.videos, self.fps, self.depth_file = Path(out), int(n), tuple(videos), fps, depth_file
         self.out.mkdir(parents=True, exist_ok=True)
         self._vqs: dict[str, queue.Queue] = {v: queue.Queue(maxsize=QUEUE_FRAMES) for v in self.videos}
         self._dq: queue.Queue = queue.Queue(maxsize=QUEUE_FRAMES)
         self.err: BaseException | None = None
         self._err_lock = threading.Lock()
-        self._zs = None
         self.depth_info: dict | None = None
         self.frames = 0
         self._vframes: dict[str, int] = dict.fromkeys(self.videos, 0)
+        self._vcodec: dict[str, str] = dict.fromkeys(self.videos, "libx264")
         self._dframes = 0
         self._vwork: dict[str, float] = dict.fromkeys(self.videos, 0.0)
         self._vclose: dict[str, float] = dict.fromkeys(self.videos, 0.0)
         self._dwork = 0.0
         self._zwork = 0.0
+        self._zlevel = zstd_level()
         self.work = {"mp4": 0.0, "depth": 0.0, "close": 0.0, "zstd": 0.0}
         self.wait_frames, self.wait_end, self.qmax, self.added = 0.0, 0.0, 0, 0
         self.nice, self.aborted = os.getpriority(os.PRIO_PROCESS, 0), False
@@ -191,6 +302,8 @@ class EpisodeWriter:
             "qmax": self.qmax,
             "queue_frames": QUEUE_FRAMES,
             "nice": self.nice,
+            "video_codec": dict(self._vcodec),
+            "zstd_level": self._zlevel,
         }
 
     def _raise_if_failed(self) -> None:
@@ -201,15 +314,24 @@ class EpisodeWriter:
 
     # ── per-camera background video thread ───────────────────────────────────
     def _run_video(self, v: str) -> None:
+        global _NVENC_RUNTIME_FAILED
         import imageio
 
         q = self._vqs[v]
         clk = time.perf_counter
+        out_mp4 = self.out / f"{v}.mp4"
         w = None
         ended = False
         aborted = False
         try:
-            w = imageio.get_writer(str(self.out / f"{v}.mp4"), fps=self.fps, **MP4_ARGS)
+            args, ff_exe = mp4_args()
+            if ff_exe is not None:
+                with _NVENC_LOCK:
+                    if not os.environ.get("IMAGEIO_FFMPEG_EXE"):
+                        os.environ["IMAGEIO_FFMPEG_EXE"] = ff_exe
+            using_nvenc = args.get("codec") == "h264_nvenc"
+            self._vcodec[v] = str(args.get("codec", "libx264"))
+            w = imageio.get_writer(str(out_mp4), fps=self.fps, **args)
             while True:
                 item = q.get()
                 if item is _END:
@@ -220,7 +342,21 @@ class EpisodeWriter:
                     aborted = True
                     break
                 c = clk()
-                w.append_data(item)
+                if using_nvenc and self._vframes[v] == 0:
+                    try:
+                        w.append_data(item)
+                    except Exception:  # noqa: BLE001 — fallback cleanly to libx264 on NVENC init/session cap error
+                        with contextlib.suppress(Exception):
+                            w.close()
+                        out_mp4.unlink(missing_ok=True)
+                        with _NVENC_LOCK:
+                            _NVENC_RUNTIME_FAILED = True
+                        using_nvenc = False
+                        self._vcodec[v] = "libx264"
+                        w = imageio.get_writer(str(out_mp4), fps=self.fps, **MP4_ARGS)
+                        w.append_data(item)
+                else:
+                    w.append_data(item)
                 self._vwork[v] += clk() - c
                 self._vframes[v] += 1
             c = clk()
@@ -228,7 +364,7 @@ class EpisodeWriter:
             w = None
             self._vclose[v] = clk() - c
             if aborted:
-                (self.out / f"{v}.mp4").unlink(missing_ok=True)
+                out_mp4.unlink(missing_ok=True)
             elif self._vframes[v] != self.n:
                 raise RuntimeError(f"{v} frames {self._vframes[v]} != plan {self.n}")
         except BaseException as e:  # noqa: BLE001
@@ -341,7 +477,7 @@ def zstd_threads(cores: int | None = None) -> int:
         from dexengine.core import capacity  # noqa: PLC0415
 
         cores = capacity.cpu_limit()[0]
-    # [V054_ZSTD_THREADS] Allow capping zstd threads on dual-slot pods while keeping canonical ZSTD_LEVEL=12
+    # Allow capping zstd threads on dual-slot pods (compression level set by zstd_level())
     _ov = int(os.environ.get("V05_ZSTD_THREADS", "0") or "0")
     if _ov > 0:
         return max(1, min(ZSTD_THREADS_MAX, _ov))
@@ -382,7 +518,7 @@ def _npy_header(shape: tuple[int, ...], dtype) -> bytes:
 
 
 class _StreamZstd:
-    """Stream uint16 depth frames directly into ``nice -n 10 zstd -12 --stream-size=<raw>`` while rendering.
+    """Stream uint16 depth frames directly into ``nice -n 10 zstd -<level> --stream-size=<raw>`` while rendering.
     finish() verifies the output via ``zstd -t`` (xxHash content checksum + exact --stream-size byte count),
     replacing an in-memory round-trip decompress."""
 
@@ -426,10 +562,11 @@ class _StreamZstd:
         self.tmp.unlink(missing_ok=True)
 
 
-def _open_zstd_stream(path: Path, shape: tuple[int, ...], level: int = ZSTD_LEVEL) -> _StreamZstd:
+def _open_zstd_stream(path: Path, shape: tuple[int, ...], level: int | None = None) -> _StreamZstd:
     """Open a streaming ``nice -n 10 zstd`` process and write the exact .npy header."""
     import numpy as np
 
+    lvl = zstd_level() if level is None else int(level)
     p = Path(path)
     if not str(p).endswith(EXT):
         raise ValueError(f"[COLLECT_DEPTH] a depth file must end with {EXT}: {p}")
@@ -446,7 +583,7 @@ def _open_zstd_stream(path: Path, shape: tuple[int, ...], level: int = ZSTD_LEVE
             _zstd_bin(),
             "-q",
             "-f",
-            f"-{level}",
+            f"-{lvl}",
             f"-T{zstd_threads()}",
             f"--stream-size={raw_bytes}",
             "-o",
@@ -473,10 +610,11 @@ def _decompress(p: Path) -> bytes:
         return r.read()
 
 
-def write(path: Path, depth_mm, level: int = ZSTD_LEVEL) -> dict:
+def write(path: Path, depth_mm, level: int | None = None) -> dict:
     """uint16 [N, H, W] -> path (*.npy.zst). Returns {bytes, raw_bytes, frames} after ``zstd -t`` checksum check."""
     import numpy as np
 
+    lvl = zstd_level() if level is None else int(level)
     path = Path(path)
     if not str(path).endswith(EXT):
         raise ValueError(f"[COLLECT_DEPTH] a depth file must end with {EXT}: {path}")
@@ -493,7 +631,7 @@ def write(path: Path, depth_mm, level: int = ZSTD_LEVEL) -> dict:
             _zstd_bin(),
             "-q",
             "-f",
-            f"-{level}",
+            f"-{lvl}",
             f"-T{zstd_threads()}",
             f"--stream-size={len(raw)}",
             "-o",
@@ -549,7 +687,7 @@ def _header_rows(f) -> int:
     return int(rd(f)[0][0])
 
 
-_PLACE_SHA_IDX: dict = {}  # [V054_O1_DEPTH_DEDUP] str(dir) -> {(size, sha256): Path}
+_PLACE_SHA_IDX: dict = {}  # str(dir) -> {(size, sha256): Path}
 
 
 def _file_sha256(p: Path) -> str:

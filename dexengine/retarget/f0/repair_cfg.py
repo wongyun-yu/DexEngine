@@ -254,9 +254,10 @@ CONTACT_MIN_PTS = 3  # ... and a LINK counts as touching at 3+ such points (igno
 # `RandomState(0)`, decimation is voxel clustering), and workers are pinned to one BLAS thread. Same input -> same
 # evaluation count -> same output, independent of machine, load and parallelism.
 #
-# Calibration: the canonical 50 clips were run with an unlimited budget to measure per-side `n_evals`; the
-# value is the maximum over successfully repaired sides times a margin.
-SIDE_BUDGET_EVALS = 45_000
+# Calibration: initially calibrated on 50 canonical TACO clips (max 29,351 -> 45,000), then expanded to 75,000
+# after full-fleet articulated ARCTIC verification (`s05-laptop_grab_01__0_seg03_t0` converged cleanly at 54,053
+# evals in 75.6s -> 75,000 = 1.39x margin). Deterministic: clips solving below 45,000 remain bit-identical.
+SIDE_BUDGET_EVALS = 75_000
 # Calibration measurement (canonical 50 clips, dg5f_s × TACO, one unlimited-budget run, 10 workers):
 #   every side repaired · n_evals median 16,418 · p95 23,287 · max 29,351
 #   (the maximum: a left side, class=wrist)

@@ -4,8 +4,8 @@ Eliminates N x ProcessPoolExecutor respawn + Pinocchio/URDF/Torso SDF cold rebui
 """
 from __future__ import annotations
 
+import contextlib
 import gc
-import multiprocessing
 import os
 import tempfile
 import threading
@@ -36,12 +36,10 @@ def _run_task(task):
             return ACK.post_one(arg)
     finally:
         gc.collect()
-        try:  # [V054_MALLOC_TRIM]
+        with contextlib.suppress(OSError, AttributeError):
             import ctypes
 
             ctypes.CDLL(None).malloc_trim(0)
-        except Exception:
-            pass
     raise ValueError(f"unknown coll_pool task kind {kind!r}")
 
 
@@ -49,7 +47,7 @@ class ResidentCollPool:
     """Owns one warm ProcessPoolExecutor and exposes a Unix-socket RPC for child place_gen processes."""
 
     def __init__(self, workers: int, initargs=()):
-        # [V054_COLL_DEFAULTS] Safe high-concurrency defaults now that _NPZ_CACHE leak is fixed
+        # Safe high-concurrency defaults now that _NPZ_CACHE leak is fixed
         _cap = int(os.environ.get("V05_COLL_POOL_MAX_WORKERS", "4") or "0")
         w = max(1, int(workers))
         if _cap > 0:
@@ -66,10 +64,6 @@ class ResidentCollPool:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, name="coll_pool_rpc", daemon=True)
         self._thread.start()
-        print(
-            f"[AUG_COLL_POOL] resident pool started workers={self.workers} recycle_every={self._recycle_every} sock={self.sock_path}",
-            flush=True,
-        )
 
     def _open_pool(self):
         from dexengine.core import capacity
@@ -103,11 +97,9 @@ class ResidentCollPool:
             kind, items = req["kind"], req["items"]
             res = self.map_tasks(kind, items)
             conn.send({"ok": True, "res": res})
-        except Exception as e:
-            try:
+        except Exception as e:  # noqa: BLE001 — RPC boundary forwards every worker exception to caller
+            with contextlib.suppress(OSError, EOFError):
                 conn.send({"ok": False, "err": f"{type(e).__name__}: {e}"})
-            except Exception:
-                pass
         finally:
             conn.close()
 
@@ -121,16 +113,12 @@ class ResidentCollPool:
 
     def stop(self):
         self._stop.set()
-        try:
+        with contextlib.suppress(OSError):
             self._listener.close()
-        except Exception:
-            pass
         self._ex.shutdown(wait=True, cancel_futures=True)
-        try:
+        with contextlib.suppress(OSError):
             Path(self.sock_path).unlink(missing_ok=True)
             self._dir.rmdir()
-        except Exception:
-            pass
 
 
 def call_remote(kind: str, items: list) -> list | None:

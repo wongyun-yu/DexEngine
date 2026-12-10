@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from isaaclab.managers import ManagerTermBase, ObservationTermCfg
@@ -40,6 +42,21 @@ def idle_object_obs(env, width: int = OBJECT_STATE_DIMS) -> torch.Tensor:
     return torch.zeros((env.num_envs, int(width)), device=env.device)
 
 
+def _load_object_surface_pointcloud(mesh_path: str, device: torch.device | str):
+    """Load pre-sampled object-local `(points, normals)` tensors `(N, 3)` from `<mesh_dir>/surface_points.npz`."""
+    mesh_dir = mesh_path if os.path.isdir(mesh_path) else os.path.dirname(mesh_path)
+    npz_path = os.path.join(mesh_dir, "surface_points.npz")
+    if not os.path.isfile(npz_path):
+        raise FileNotFoundError(
+            f"Surface point cloud not found at {npz_path}. "
+            f"Run: python dexengine/data/object_surface.py --mesh <mesh.obj>"
+        )
+    with np.load(npz_path) as data:
+        points = torch.from_numpy(data["points"]).float().to(device)
+        normals = torch.from_numpy(data["normals"]).float().to(device)
+    return points, normals
+
+
 class ObjectStateV2(ManagerTermBase):
     """87-dim object state (kinematics + ref tracking + surface geometry + privileged).
 
@@ -65,7 +82,6 @@ class ObjectStateV2(ManagerTermBase):
     def __init__(self, cfg: ObservationTermCfg, env: ManagerBasedEnv):
         super().__init__(cfg, env)
         from dexengine.rl.tasks.mdp.naming import resolve_palm_body_id, resolve_tip_body_names
-        from dexengine.rl.tasks.mdp.surface import load_object_surface_pointcloud
 
         self._side = cfg.params.get("side", "right")
         self._object_key = cfg.params.get("object_key", "object_right")
@@ -93,7 +109,7 @@ class ObjectStateV2(ManagerTermBase):
             list(resolve_link7_to_wrist_offset(hand, self._side)), device=env.device
         )
 
-        self._fingertip_body_ids(cfg, env, hand, load_object_surface_pointcloud, mesh_dir, resolve_tip_body_names)
+        self._fingertip_body_ids(cfg, env, hand, _load_object_surface_pointcloud, mesh_dir, resolve_tip_body_names)
         if self._fixed_layout:
             print(
                 f"[ObjectStateV2:{self._side}] [OBJ_OBS_FIXED] A-5 fixed layout — 87 + {FIXED_TAIL_DIMS} "
@@ -132,7 +148,7 @@ class ObjectStateV2(ManagerTermBase):
         self._surface_pts_multi = None
         self._surface_normals_multi = None
 
-        _clouds = [load_object_surface_pointcloud(d, env.device) for d in _dirs]
+        _clouds = [_load_object_surface_pointcloud(d, env.device) for d in _dirs]
 
         if len(_clouds) > 1:
             _maxp = max(p.shape[0] for p, _ in _clouds)
@@ -294,7 +310,9 @@ class ObjectStateV2(ManagerTermBase):
     def _contact_geometry_raw(self, env, N, device, hand, obj, obj_pos, obj_quat, origins):
         """Contact geometry (raw world vectors) + material properties for batched wrist-frame rotation."""
         from dexengine.rl.tasks.mdp.tip_surface_gpu import nearest_surface as _nearest_surface  # noqa: PLC0415
-        from dexengine.rl.tasks.mdp.tip_surface_gpu import nearest_surface_artic as _nearest_surface_artic  # noqa: PLC0415
+        from dexengine.rl.tasks.mdp.tip_surface_gpu import (
+            nearest_surface_artic as _nearest_surface_artic,  # noqa: PLC0415
+        )
 
         tip_pos = hand.data.body_link_pos_w[:, self._tip_body_ids, :] - origins.unsqueeze(1)  # (N,5,3)
         clip_ids = self._traj_mgr.clip_ids if self._surface_pts_multi is not None else None
@@ -302,7 +320,14 @@ class ObjectStateV2(ManagerTermBase):
         nrm_local = self._surface_normals_multi if self._surface_pts_multi is not None else self._surface_normals_local
         if self._artic_parts is not None:
             _, surface_vec, nearest_nrm = _nearest_surface_artic(
-                tip_pos, obj_pos, obj_quat, pts_local, nrm_local, self._artic_parts, obj.data.joint_pos[:, 0], clip_ids=clip_ids
+                tip_pos,
+                obj_pos,
+                obj_quat,
+                pts_local,
+                nrm_local,
+                self._artic_parts,
+                obj.data.joint_pos[:, 0],
+                clip_ids=clip_ids,
             )
         else:
             _, surface_vec, nearest_nrm = _nearest_surface(

@@ -74,7 +74,8 @@ TABLETOP = {
     "h2o",
     "oakink2",
     "hot3d",
-}  # hot3d: tabletop (object rest z≈−0.72 world, z-up), rest-estimate (D10) path
+    "capture_raw",
+}  # capture_raw: video front-end clips. hot3d: tabletop (object rest z≈−0.72 world, z-up), rest-estimate (D10) path
 # D10-g: arctic has no desk. The source has no desk mesh (marker sets only) and objects are mostly handled in the air
 # (lowest hand point p50 -9 cm). The delivered z0 is the object bottom at frame 0, so the rest estimate reads "table",
 # but that is only the frame definition. It goes to the deskless scene variant (aerial start): desk_mode none, not a
@@ -95,6 +96,9 @@ LOW_MARGIN = 0.03
 OFFICIAL_ZERO = {
     "hocap": "official world tag_1, desk plane = z 0 (D10-a)",
     "dexcanvas": "delivered z0 = object bottom (all clips), 0 by construction (D10-d)",
+    # the video front end measures the desk plane from stereo depth (raw-v1 meta support) and the
+    # capture_raw reader grounds every clip on it
+    "capture_raw": "front-end measured desk plane (stereo depth RANSAC, raw-v1 meta support) = z 0 by the reader",
 }
 OFFICIAL_ZERO_TOL = 0.01
 

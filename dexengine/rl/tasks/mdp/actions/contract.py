@@ -43,8 +43,6 @@ ACTION_CONTRACT_SPECIAL = (
     "finger_effort_anneal_start",  # effort curriculum: start progress + end = the HandSpec hardware cap (function body)
 )
 
-ACTION_CONTRACT_KEYS = ACTION_CONTRACT_SIMPLE + ACTION_CONTRACT_SPECIAL
-
 
 def _hand_specs_module():
     """The hand registry (stdlib-only module)."""

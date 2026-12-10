@@ -28,7 +28,7 @@ grounded at the support surface. A reader runs under one of four drivers:
 | Driver | Datasets | Command |
 |---|---|---|
 | `mano` | grab, arctic, h2o, oakink2 | `python -m dexengine.data.readers.<ds> --raw <data/<ds>/raw> --mano-dir <mano dir> --out <data/<ds>/mano/bimanual> --all` (GRAB adds `--subject-meshes <dir>`, H2O adds `--sides table`), then `python -m dexengine.data.objects.build <ds> --raw <data/<ds>/raw> --mano <data/<ds>/mano/bimanual> --out <data/<ds>/assets/objects> --workers <N>` |
-| `stage` | hot3d, dexcanvas | `python -m dexengine.data.read_raw <ds> read`, then `python -m dexengine.data.read_raw <ds> intake <hand>` |
+| `stage` | hot3d, dexcanvas, capture_raw | `python -m dexengine.data.read_raw <ds> read`, then `python -m dexengine.data.read_raw <ds> intake <hand>` |
 | `hoi` | hocap, hrdexdb | `python -m dexengine.data.read_raw.hoi --robot-type <spec> --dataset-root <stage> --datasets <ds>`, with `<stage>` laid out as below |
 | `taco` | taco | read inside stage 1 (`scripts/stage1_retarget.py`, phases convert and kinematic) |
 
@@ -87,6 +87,7 @@ grounded at the support surface. A reader runs under one of four drivers:
 | Dataset | Reader | Raw files the reader expects | Notes |
 |---|---|---|---|
 | ARCTIC | `readers/arctic.py` | under `data/arctic/raw`: `data/arctic_data/data/raw_seqs/<sNN>/<seq>.{mano,object}.npy` and `data/arctic_data/data/meta/object_vtemplates/<obj>/{mesh,bottom,top}.obj` | Articulated objects with one hinge each. The object joint value is an extra qpos column, and the variant suffix is `_artic`. Redistribution not allowed. |
+| capture_raw | `readers/capture_raw.py` | per recording `capture.npz` (`timestamps`, `joints21_left`/`joints21_right` MANO-21 in the +z-up world, `obj_pose`, `obj_measured`, `T_world_cam`), `meta.json` (schema `dexengine.capture/raw-v1`, `objects`, `support.desk_z_world`), `objects/<name>/visual.obj` | Clips from the video front end (`dexengine/capture`): one windowed clip per recording, estimated object meshes and poses, the desk plane measured from stereo depth (the reader grounds on it). `--check <recording dir>...` prints the reader's verdict without writing anything. |
 | DexCanvas | `readers/dexcanvas.py` | under `data/dexcanvas/raw`: `hf/mocap_ver0.1.parquet` (v0.1) and the toolkit's object meshes (`toolkit/mano_assets/objects`) | Right hand only. The hand-mesh vertex column is never loaded. |
 | GRAB | `readers/grab.py` | the official zips `grab__s<N>.zip`, `tools__object_meshes__contact_meshes.zip` (read in place) | Needs the per-subject hand templates from GRAB's `tools/subject_meshes` (`--subject-meshes`), with no fallback. An object goes to every hand that touches it often enough (`CONTACT_RATIO`). Redistribution not allowed. |
 | H2O | `readers/h2o.py` (+ `h2o_unpack.py`) | `dl/subject<k>_pose_v1_1.tar.gz`, `dl/object.zip` (the reader reads them in place); for the desk plane, the RGB-D archives `subject<k>_v1_1.tar.gz` (streamed once, below) | `--sides table\|contact` is required: `table` reproduces the delivered assignment in `configs/datasets/h2o/sides_delivered.json`, `contact` applies the reader's own contact rule. Redistribution not allowed. |
@@ -186,8 +187,8 @@ from the delivered task names (`dexengine.core.layout.clip_id_from_task`).
 4. **State its MANO left-model convention** in `mano_conventions.LEFT_FIX` if the reader poses MANO parameters.
 5. **Override the storage path** in `dexengine.core.layout.STORAGE`, but only if a hand-independent input layer has
    to live elsewhere.
-6. **Verify the registries**: check `python -m dexengine.core.paths --what datasets` and verify that the reader
-   module imports cleanly.
+6. **Run the registry tests**: `python -m pytest tests/core/test_registries.py tests/data/test_registries.py`. They
+   check that every dataset has a reader, that the reader modules exist, and that each driver's contract holds.
 7. **Run the pipeline.** Read the raw data, retarget (`reretarget <ds>`), then follow
    `dexengine/data/stages.py --status --datasets <ds>` through the base-layer steps, then cut the long-clip pieces
    and aerial tails with `ARM=<arm> CAMPAIGN_DIR=<log folder> python -m dexengine.data.stage1.split_apply <hand> --datasets <ds>`, then stage 2.

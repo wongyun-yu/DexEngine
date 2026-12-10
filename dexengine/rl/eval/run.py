@@ -30,9 +30,8 @@ from dexengine.rl.eval.contact_diag import contact_audit
 from dexengine.rl.judge.launch import check_launch
 from dexengine.rl.judge.rollouts import run_eval_balanced
 from dexengine.rl.judge.snapshot_metrics import _effective_fingertip_thresholds, _fmt_fingertip_thresholds
-from dexengine.rl.run_context import bind_run_context
 
-# Entry-module context (RunContext), bound by bind_run_context at the start of run_eval.
+# Entry-module context (RunContext), bound by ctx.bind_globals at the start of run_eval.
 args_cli = None
 create_env = None
 GYM_ID_MAP = None
@@ -44,7 +43,7 @@ _residual_act_name = None
 
 def run_eval(ctx):
     """Evaluate, replay or render a trained checkpoint under the eval overrides (see the module docstring)."""
-    bind_run_context(globals(), ctx)
+    ctx.bind_globals(globals())
     task = args_cli.task
     gym_id = GYM_ID_MAP[task]
     num_envs = args_cli.num_envs if args_cli.num_envs is not None else 1
@@ -155,7 +154,7 @@ def _run_in_env(_eval_cfg_overrides, _eval_train_parity, checkpoint_path, gym_id
 
 
 def _kr_skip_result(raw_env):
-    # [V054_SKIP_KR_PPO] Under --kinematic_replay --record_session, policy_fn is never called;
+    # Under --kinematic_replay --record_session, policy_fn is never called;
     # skip throwaway YAML/PPO/skrl Runner construction on every episode session!
     if not (
         getattr(args_cli, "record_session", False)
@@ -164,7 +163,7 @@ def _kr_skip_result(raw_env):
         and os.environ.get("DEXENGINE_CONTACT_AUDIT") != "1"
     ):
         return None
-    print("  [KR] --kinematic_replay -> policy not used, PPO/Runner build skipped (v0.5.4)", flush=True)
+    print("  [KR] --kinematic_replay -> policy not used, PPO/Runner build skipped", flush=True)
     if hasattr(raw_env, "trajectory_manager"):
         raw_env.trajectory_manager.schedule_progress = float(args_cli.eval_threshold_progress)
         if bool(getattr(args_cli, "rsi_enable", 0)):
@@ -260,7 +259,6 @@ def _print_eval_header(checkpoint_path, gym_id, num_envs, task):
     print(f"  Task: {gym_id}")
     print(f"  Checkpoint: {checkpoint_path or '(none — no-policy mode)'}")
     print(f"  Num envs: {num_envs}")
-    print(f"  Eval steps: {args_cli.eval_steps}")
     print(f"{'=' * 70}\n")
 
     # --finger_penalty_span: the two finger penalties it spans are training-only reward terms; eval scores success,

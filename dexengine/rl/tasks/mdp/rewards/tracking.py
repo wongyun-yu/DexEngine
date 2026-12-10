@@ -102,8 +102,6 @@ class RewardEefRot(_BimanualRewardBase):
         # can be enabled by wiring it there — not by editing this default.
         hinge_threshold_rad: float = 0.0,
     ) -> torch.Tensor:
-        from isaaclab.utils.math import quat_conjugate, quat_mul
-
         N = env.num_envs
         rh = env.scene["right_hand"]
         lh = env.scene["left_hand"]

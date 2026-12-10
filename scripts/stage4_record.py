@@ -6,6 +6,8 @@ Usage: python scripts/stage4_record.py <command> [args...]      (retarget venv p
   drive          drive record bundles over GPUs (dexengine.record.driver); needs DEXENGINE_MAIN_ROOT and
                  DEXENGINE_RL_QUEUE_ROOT
   bundle         record one bundle: stage 1 rollouts, render, store (dexengine.record.bundle)
+  decoupled      run CPU/GPU decoupled Stage-4 queue & workers (dexengine.record.pipeline.decoupled)
+  preflight      validate dataset trees, symlinks, holds, and augvis assets (dexengine.record.pipeline.preflight)
   merge          merge pieces into the final LeRobot dataset (dexengine.record.store.merge)
   scene-layout   write / check the scene layout sidecar of final datasets (dexengine.record.store.scene_layout)
   scene-manifest write / check the scene manifest sidecar of a final dataset (dexengine.record.store.scene_manifest)
@@ -28,6 +30,8 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMANDS = {
     "drive": "dexengine.record.driver",
     "bundle": "dexengine.record.bundle",
+    "decoupled": "dexengine.record.pipeline.decoupled",
+    "preflight": "dexengine.record.pipeline.preflight",
     "merge": "dexengine.record.store.merge",
     "scene-layout": "dexengine.record.store.scene_layout",
     "scene-manifest": "dexengine.record.store.scene_manifest",

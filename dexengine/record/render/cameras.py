@@ -325,8 +325,15 @@ def add_scene_cameras(cfg) -> str:
 
 
 def tiled_enabled() -> bool:
-    """Use IsaacLab TiledCameraCfg for collect cameras when V05_TILED_CAMERA=1 (1.48x at 1 env, 3.10x at 4 envs)."""
-    return os.environ.get("V05_TILED_CAMERA", "0") == "1"
+    """Use IsaacLab TiledCameraCfg for collect cameras (V05_TILED_CAMERA=1/0, or auto-on when batch_envs() > 1)."""
+    raw = os.environ.get("V05_TILED_CAMERA", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    from dexengine.record.render import batched as BR  # noqa: PLC0415
+
+    return BR.batch_envs() > 1
 
 
 def _collect_cam_cfg(cam_cls, tiled_cls, *, prim_path, height, width, data_types, spawn, offset):
@@ -478,17 +485,7 @@ def _add_floating_ego(cfg, CameraCfg, sim_utils, copy, *, tiled_cls=None) -> str
                 offset=CameraCfg.OffsetCfg(convention="ros"),
             ),
         )
-    exo = _collect_cam_cfg(
-        CameraCfg,
-        tiled_cls,
-        prim_path="{ENV_REGEX_NS}/CollectExoFront",
-        height=front.height,
-        width=front.width,
-        data_types=list(front.data_types),
-        spawn=copy.deepcopy(front.spawn),
-        offset=copy.deepcopy(front.offset),
-    )
-    cfg.scene.collect_exo_front = exo
+    cfg.scene.collect_exo_front = _exo_cam_cfg(front, CameraCfg, tiled_cls, copy)
     return (
         f"[COLLECT_CAM] added to the scene (floating hand): ego L/R = world prims "
         f"{'·'.join(FLOATING_EGO_LEAVES.values())} on the virtual RB-Y1 head (render.virtual_body) {k['mode']} "

@@ -142,7 +142,7 @@ class _LookRunSteps:
             if (_osha and _os.environ.get("V05_REUSE_ALLOW", "1") == "1")
             else None
         )
-        self._v054g_loaded_allow = _hit is not None
+        self._loaded_allow_cache = _hit is not None
         if _hit is not None:
             self.allow, self.scene_info, _cf = _hit
             print(f"[RENDER_CLIP] {ALLOW_MARK} from=cross_round_cache {_cf} · measure renders 0", flush=True)
@@ -226,7 +226,7 @@ class _LookRunSteps:
 
 
 def _ensure_swept_cached(run_obj, T: dict, clk) -> float:
-    # [V054_SWEPT_CACHE] Reuse identical build_swept() across random looks r0..r3 in worker RAM
+    # Reuse identical build_swept() across random looks r0..r3 in worker RAM
     import os as _os
 
     t = clk()
@@ -236,17 +236,12 @@ def _ensure_swept_cached(run_obj, T: dict, clk) -> float:
         _skey = (T["clip"], str(_sp), _sst.st_size, _sst.st_mtime_ns, bool(run_obj.aerial))
     except OSError:
         _skey = None
-    _sc = globals().setdefault("_V054_SWEPT_CACHE", {})
+    _sc = globals().setdefault("_SWEPT_BUILD_CACHE", {})
     if _skey is not None and _skey in _sc and _os.environ.get("V05_CACHE_SWEPT", "1") == "1":
         _sw, _sl = _sc[_skey]
         run_obj.sw = _sw
         run_obj.t_swept = 0.0
         run_obj.ctx = {"desk": run_obj.desk, "swept": _sw, "sightlines": _sl}
-        print(
-            f"[AUGVIS] scene {run_obj.clip} · {'aerial' if run_obj.aerial else 'desk'} · swept cached "
-            f"({len(_sl)} sightlines · 0.0 s)",
-            flush=True,
-        )
     else:
         run_obj.build_swept()
         if _skey is not None:

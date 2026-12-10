@@ -285,18 +285,6 @@ class RewardObjKeypointDiag(_TaskRewardBase):
         arr = np.load(path).astype(np.float32)  # (2, 3)
         return torch.tensor(arr, dtype=torch.float32, device=device)
 
-    def _kp_exp(self, env, kp_index: int, mesh_dir: str, N: int) -> torch.Tensor:
-        """(N,3) keypoint: shared (single mesh) or per-clip gather (--multi_object)."""
-        if not self._kps_loaded:
-            self._kps_multi = _load_kp_multi(mesh_dir, env.device)
-            if self._kps_multi is None:
-                self._kps = self._load_kps(mesh_dir, env.device)
-            self._kps_loaded = True
-        if self._kps_multi is not None:
-            kp_exp, _ = _kp_for_envs(self._kps_multi, self._traj_mgr, kp_index, self._kp_farthest)
-            return kp_exp
-        return self._kps[kp_index].unsqueeze(0).expand(N, 3)
-
     def _ensure_kps(self, env: ManagerBasedEnv, mesh_dir: str) -> None:
         if not self._kps_loaded:
             self._kps_multi = _load_kp_multi(mesh_dir, env.device)

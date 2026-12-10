@@ -158,8 +158,8 @@ def read(env, asset_name: str, kind: str) -> torch.Tensor:
 
 def read_buf(env, asset_name: str, kind: str) -> torch.Tensor:
     """Reusable CPU scratch mirror for writers that edit ``env_ids_cpu`` rows in-place and immediately pass the buffer
-    to :func:`write`. Eliminates cloning the full `(N, max_shapes, 3)` table on every reset while keeping ``slot['cpu']``
-    strictly isolated from caller mutations."""
+    to :func:`write`. Eliminates cloning the full `(N, max_shapes, 3)` table on every reset while keeping
+    ``slot['cpu']`` strictly isolated from caller mutations."""
     slot = _slot(env, asset_name, kind)
     _count_read(env, asset_name, kind, slot)
     buf = slot.get("scratch")
@@ -204,13 +204,13 @@ def write(
     if slot["pad"] is not None:  # PhysX drops padding cells: 0 in the cache too
         rows = rows.masked_fill(slot["pad"][env_ids_cpu], 0)
     slot["cpu"][env_ids_cpu] = rows
-    if slot.get("scratch") is not None and values is not slot["scratch"]:
-        slot["scratch"][env_ids_cpu] = rows
-    elif slot.get("scratch") is not None and (kind == "mass" or slot["pad"] is not None):
-        slot["scratch"][env_ids_cpu] = rows
+    scratch = slot.get("scratch")
+    if scratch is not None and (values is not scratch or kind == "mass" or slot["pad"] is not None):
+        scratch[env_ids_cpu] = rows
     if slot["dev"] is not None:
         dev = slot["dev"]
-        ids_d = env_ids_dev if (env_ids_dev is not None and env_ids_dev.device == dev.device) else env_ids_cpu.to(dev.device)
+        use_dev = env_ids_dev is not None and env_ids_dev.device == dev.device
+        ids_d = env_ids_dev if use_dev else env_ids_cpu.to(dev.device)
         dev[ids_d] = rows.to(dev.device, non_blocking=True)
 
 

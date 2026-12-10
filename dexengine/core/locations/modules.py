@@ -11,13 +11,6 @@ from dexengine.core import repo as _repo
 PV_SFX_PAT = data_layout.PV_SFX_PAT  # placement-variant suffix — owner data_layout (see variant_name)
 
 
-# The joint-trajectory keys inside an IK npz — so consumers do not memorise them each time.
-IK_JOINT_KEY = "arm_joint_positions_all"
-IK_ERR_KEY = "wrist_pos_error_all"
-TREE_QPOS_KEY = "qpos"
-CONTACT_KEY = "contact"
-
-
 def hand_rig_dir(spec_dir: str) -> Path:
     """The retargeting rig folder of one hand spec directory (see `dexengine.core.repo.hand_rig_dir`)."""
     return _repo.hand_rig_dir(spec_dir)

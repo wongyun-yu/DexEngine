@@ -46,6 +46,12 @@ def apply(req: Request, env: dict) -> str:
     """Put the identified values a training launch did not state into ``env``; return the marker line."""
     profile = env.get(PROFILE_ENV, "")
     want = identified(req.arm, req.hand, profile=profile) if profile else identified(req.arm, req.hand)
+    if not want and not profile:
+        pub_want = identified(req.arm, req.hand, profile="public")
+        if pub_want:
+            off = {ARM_ENV: ACP.IDEAL, FINGER_ENV: FP.NOMINAL}
+            all_off = all(env.get(k) == off[k] for k in pub_want)
+            want = pub_want if all_off else {PROFILE_ENV: "public", **pub_want}
     robot = f"{req.arm}/{req.hand}"
     if not want:
         return f"{MARK} {robot}: no identified plant (no config for this arm and hand)"

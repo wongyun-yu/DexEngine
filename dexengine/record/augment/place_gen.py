@@ -186,7 +186,7 @@ def _parser():
         "--bake-from",
         type=Path,
         default=None,
-        help="v4 only: instead of baking, reuse the bake files of this v2 shadow as they are ("
+        help="v4 only: instead of baking, the bake files of this v2 shadow as they are (experiments.real_kit.v4.bake; "
         "required with AUG_V4=1)",
     )
     return ap
@@ -199,9 +199,8 @@ def _gate_and_write(src, a, recs, bake, J):
 
     from dexengine.record.augment import coll_check as ACK
     from dexengine.record.augment import coll_gate as AC
-    from dexengine.record.augment import subrun as SR
-
     from dexengine.record.augment import coll_pool as ACP_POOL
+    from dexengine.record.augment import subrun as SR
 
     cg = AC.gate_ctx(src)
     _pv0_rec = next((r for r in recs if r["k"] == 0 and r["status"] == "ok"), None)
@@ -295,10 +294,6 @@ def _apply_prebake_cap(todo: list[dict], scale) -> list[dict]:
     for _r in todo:
         if _r["name"] not in _keep_set:
             _r.update(status="reject", why="bake_cap", detail=f"> {_bake_cap}")
-    print(
-        f"{MARK} smart pre-bake cap: baking top {len(_ordered)}/{len(_pts)} Mode-L passing cells (admit+farthest)",
-        flush=True,
-    )
     return _ordered
 
 

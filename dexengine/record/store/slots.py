@@ -123,7 +123,7 @@ def code_sha() -> str:
 
 
 def _fast_tree_sig(found: list[tuple[str, Path]], hand: str, arm: str, ds: str, csha: str) -> str:
-    """[V054C_STMT_CACHE] EFS-safe fast signature: root dir mtime_ns + entry count + stated_k stat + code_sha."""
+    """EFS-safe fast signature: root dir mtime_ns + entry count + stated_k stat + code_sha."""
     import hashlib
 
     parts = [csha, hand, arm, ds]
@@ -144,7 +144,7 @@ def _fast_tree_sig(found: list[tuple[str, Path]], hand: str, arm: str, ds: str, 
 
 
 def cache_path(hand: str, arm: str, ds: str) -> Path:
-    # [V054C_STMT_CACHE] Include code_sha()[:8] so different code versions never thrash each other!
+    # Include code_sha()[:8] so different code versions never thrash each other!
     p = path(hand, arm, ds)
     return p.with_name(f"stmt_scan_cache__{arm}_{hand}__{ds}__{code_sha()[:8]}.json")
 
@@ -437,15 +437,14 @@ def own(cols: dict, names: dict, forces: dict, meta: dict, clip: str, chans: lis
     }
     cols = {k: v for k, v in cols.items() if k not in drop}
     names = {k: v for k, v in names.items() if k not in drop}
-    out, nf = {}, 0
+    out = {}
     for k, (blk, nm) in forces.items():
         kind, rest = k.split(".", 1)
         if rest.rsplit(".", 1)[-1] in gone or rest in gone:  # partner is a parked slot, or the slot itself
-            nf += 1
             continue
         if kind == "force_object_partner" and any(n in gone for n in nm):
             keep = [i for i, n in enumerate(nm) if n not in gone]
-            blk, nm, nf = blk[:, :, keep], [nm[i] for i in keep], nf + 1
+            blk, nm = blk[:, :, keep], [nm[i] for i in keep]
         out[k] = (blk, nm)
     keep_ch = []
     for c in chans:
@@ -457,11 +456,6 @@ def own(cols: dict, names: dict, forces: dict, meta: dict, clip: str, chans: lis
             w = int(c["width"]) // len(c["names"]) * len(nm)
             c = dict(c, names=nm, width=w, hi=int(c["lo"]) + w)
         keep_ch.append(c)
-    print(
-        f"{OWN_MARK} {clip} · parked slots {sorted(gone)} · dropped object features {len(drop)} · force features "
-        f"{nf} · channel rows {len(chans) - len(keep_ch)}",
-        flush=True,
-    )
     return cols, names, out, keep_ch
 
 

@@ -96,6 +96,9 @@ python -m dexengine.cluster run --jobs jobs.jsonl --gpus 0,1,2,3 --log-dir logs/
     GPU indices follow `nvidia-smi` PCI bus order (matching `CUDA_VISIBLE_DEVICES` under `CUDA_DEVICE_ORDER=PCI_BUS_ID`
     or on homogeneous multi-GPU hosts). Set `DEXENGINE_CPU_AFFINITY=0` to opt out of `sched_setaffinity`, and
     `DEXENGINE_RL_THREADS=0` to opt out of RL worker thread-pool caps.
+  - **CUDA unit tests (`tests/conftest.py`):** `pytest` hides GPUs by default so CPU suites stay deterministic; pass
+    `DEXENGINE_TEST_CUDA=1 CUDA_VISIBLE_DEVICES=<gpu> pytest tests/rl_tasks/test_arm_plant.py` to execute the CUDA
+    Warp plant parity tests (`[TEST_CUDA] opt-in active`).
 
 ## Slurm: `slurm`
 

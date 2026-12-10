@@ -165,10 +165,26 @@ def wrist_caps(v: dict) -> str:
     return f"--wrist_pos_residual_max_m {v['WRIST_POS_MAX']} --wrist_rot_residual_max_deg {v['WRIST_ROT_MAX']}"
 
 
+def finger_smooth_flags(v: dict) -> str:
+    """Optional v0.6 contact-gated smoothness flags (omitted at defaults so legacy argv stays bit-identical)."""
+    parts = []
+    fcarw = (v.get("FCARW") or "").strip()
+    if fcarw and float(fcarw) > 0.0:
+        parts.append(f"--finger_contact_rate_weight {fcarw}")
+    fcaaw = (v.get("FCAAW") or "").strip()
+    if fcaaw and float(fcaaw) > 0.0:
+        parts.append(f"--finger_contact_acc_weight {fcaaw}")
+    anneal = (v.get("FS_ANNEAL") or "").strip()
+    if anneal and float(anneal) > 0.0:
+        parts.append(f"--finger_smooth_anneal_start {anneal}")
+    return " ".join(parts)
+
+
 def bi_train_flags(plan: Plan) -> str:
     """Bimanual training flags shared by training, judge and physics render (gates, reset, credit, wrist, parity)."""
     v = plan.values
     posm = f"{float(v['POSC']) / 100:g}"
+    fs = finger_smooth_flags(v)
     return (
         f"--obj_pos_thresh_start 0.10 --obj_rot_thresh_start 180 --tighten_steps_scale {v['TIGHTEN']} "
         f"--obj_pos_thresh_const_left {posm} --obj_rot_thresh_const_left {v['ROTC']} "
@@ -176,7 +192,9 @@ def bi_train_flags(plan: Plan) -> str:
         f"{hinge(v)} --strip_power_reward {v['STRIP_POWER']} --force_window_post {v['FDIR_POST']} "
         f"--obj_lag_window {v['LAGW']} --obj_lag_window_ahead {v['LAGAHEAD']} "
         f"--wrist_ref_lookahead_frames {v['LOOKAHEAD']} --ik_target_ema {v['IK_EMA']} "
-        f"--wrist_action_rate_weight {v['ARW']} --finger_action_rate_weight {v['FARW']} {PRESET_TRAIN_FLAGS}"
+        f"--wrist_action_rate_weight {v['ARW']} --finger_action_rate_weight {v['FARW']}"
+        + (f" {fs}" if fs else "")
+        + f" {PRESET_TRAIN_FLAGS}"
     )
 
 
@@ -194,11 +212,13 @@ def uni_side_flag(plan: Plan) -> str:
 
 def uni_common(v: dict) -> str:
     gains = arm_gains(v)
+    fs = finger_smooth_flags(v)
     return (
         f"--strip_power_reward {v['STRIP_POWER']} --force_window_post {v['FDIR_POST']} "
         f"--obj_lag_window {v['LAGW']} {gains + ' ' if gains else ''}--wrist_action_rate_weight {v['ARW']} "
         f"--finger_action_rate_weight {v['FARW']} --ik_target_ema {v['IK_EMA']} "
         f"--wrist_ref_lookahead_frames {v['LOOKAHEAD']} --obj_lag_window_ahead {v['LAGAHEAD']}"
+        + (f" {fs}" if fs else "")
     )
 
 

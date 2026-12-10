@@ -181,13 +181,6 @@ def _quat_mul_wxyz(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
 _LOADER_CACHE: dict = {}
 
 
-def surf_pts_for(term, env):
-    """(P,3) shared cloud, or (N,P,3) per-env clouds gathered by clip id (--multi_object)."""
-    if getattr(term, "_surf_multi", None) is None:
-        return term._surf_local
-    return term._surf_multi[env.trajectory_manager.clip_ids]
-
-
 def surf_pts_and_clips_for(term, env):
     """Return ``(surf_local, clip_ids)`` without materializing an ``(N, P, 3)`` gather tensor."""
     if getattr(term, "_surf_multi", None) is None:

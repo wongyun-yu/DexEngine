@@ -22,7 +22,7 @@ definition (stage-1 recorder). Head joint columns = render measurement, episode 
 from __future__ import annotations
 
 import json
-import os  # [V054_STORE_OS]
+import os
 import shutil
 from pathlib import Path
 
@@ -194,7 +194,7 @@ def rendered_episode(tf, TS, it: dict) -> tuple[dict, dict, dict]:
 
 
 def _link_or_copy(src: Path, dst: Path) -> None:
-    """[V054_STORE_OPT] Hardlink when on the same filesystem, else shutil.copy2."""
+    """Hardlink when on the same filesystem, else shutil.copy2."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
         dst.unlink()
@@ -270,19 +270,17 @@ def _add_optional_fields(rmeta, line, it, tx, tt, out, i, vfi, tinfo, tf):
 
 
 def _cached_traj_bundle(out: Path, it: dict, TF, TS, K: int, J: int) -> dict:
-    # [V054_TRAJ_DEDUP] Deduplicate TF.load / episode / OWN_SLOTS / f0_hold / task / forces across 5 visual looks
-    _tkey = (str(out), str(it["traj"]), it["clip"], K, J, str(it["task_info"]), (it.get("selection") or {}).get("source_clip"))
+    # Deduplicate TF.load / episode / OWN_SLOTS / f0_hold / task / forces across 5 visual looks
+    src_clip = (it.get("selection") or {}).get("source_clip")
+    _tkey = (str(out), str(it["traj"]), it["clip"], K, J, str(it["task_info"]), src_clip)
     tc = _STORE_TRAJ_CACHE.get(_tkey)
     if tc is not None:
         return tc
     tf = TF.load(it["traj"])
     ep_base = episode(tf, TS, it["clip"])
-    hold = CM.f0_hold(
-        Path(it["task_info"]),
-        ep_base["step_dt"],
-        np.concatenate([v for k, v in sorted(ep_base["cols"].items()) if k.startswith("reference.object_pose.")], axis=1),
-    )
-    task, tx, tt = episode_task(it["clip"], (it.get("selection") or {}).get("source_clip"))
+    ref_obj_cols = [v for k, v in sorted(ep_base["cols"].items()) if k.startswith("reference.object_pose.")]
+    hold = CM.f0_hold(Path(it["task_info"]), ep_base["step_dt"], np.concatenate(ref_obj_cols, axis=1))
+    task, tx, tt = episode_task(it["clip"], src_clip)
     tinfo = json.loads(Path(it["task_info"]).read_text())
     tc = {
         "tf": tf,
@@ -405,28 +403,10 @@ def fresh_out(out: Path) -> int:
 
 
 def _write_meta(out, info, source, eps, pq_path, features, absent, vids):
-    """info.json, collect.json and the per-episode stats."""
+    """info.json, collect.json and the per-episode stats (single capacity-bounded pool)."""
     (out / "meta/info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False, default=float))
     (out / "meta/collect.json").write_text(json.dumps(source, indent=1, ensure_ascii=False, default=float))
-    # [V054_PAR_STATS] Parallelize per-episode stats computation (exact index order preserved)
-    from concurrent.futures import ThreadPoolExecutor as _TPE
-
-    _ff = CL.ffmpeg_bin()
-
-    def _one_stat(i: int):
-        return {
-            "episode_index": i,
-            "stats": CL.episode_stats(
-                pq_path[i], features, absent[i], {k: v[i] for k, v in vids.items()}, _ffprobe, _ff
-            ),
-        }
-
-    _nw = min(4, max(1, os.cpu_count() or 2), max(1, len(eps)))
-    if _nw > 1 and len(eps) >= 4:
-        with _TPE(max_workers=_nw, thread_name_prefix="ep_stats") as _ex:
-            _rows = list(_ex.map(_one_stat, range(len(eps))))
-    else:
-        _rows = [_one_stat(i) for i in range(len(eps))]
+    _rows = CL.episodes_stats(pq_path, features, absent, vids, _ffprobe, CL.ffmpeg_bin())
     CL.write_stats(out, _rows)
 
 
@@ -448,7 +428,7 @@ def _count_check(out, info, items, total):
 def store(out: Path, items: list[dict], source: dict) -> dict:
     """items = [{traj, clip, render_dir, ...}] -> dataset at out. Returns a summary (counts)."""
     TF, TS = eval_modules()
-    _STORE_TRAJ_CACHE.clear()  # [V054_STORE_CLEAR]
+    _STORE_TRAJ_CACHE.clear()
     if n_old := fresh_out(out):
         print(f"[COLLECT_STORE] removed old store — {n_old} episodes · {out}", flush=True)
     tasks, eps, total, frates, pins, cams, feats, chans, fo = {}, [], 0, set(), set(), [], [], [], {}

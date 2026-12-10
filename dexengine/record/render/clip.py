@@ -8,8 +8,8 @@ round_excluded) and the aug session draws rows 0-3 (no visible variant = row 0 i
 a session even for a clip with 0 variant candidates (original visible: nothing to draw -> round_excluded; not visible:
 row 0 = the original).
 Store place = the round place (record.piece.round_dir: <out>/rounds/<round>/{dataset, preview}).
-The fixed session cost (boot, launcher dry run, first settle) is paid once per clip (GPU1 batch_render_probe: grouping
-envs does not lower the render cost).
+The fixed session cost (boot, launcher dry run, first settle) is paid once per clip (or amortized across K temporal
+chunks when `V05_BATCH_ENVS > 1` in `dexengine.record.render.batched`).
 
 Flow   base record (stage 1, record.bundle) -> augment physics (record.chain.after_store, up to the chosen variant
        trajectories) -> per clip stage2_clip (one dump, one session, plan.json) -> one store item per episode
@@ -110,6 +110,7 @@ def _render_sessions(prev, eps_plan, stamp, rfp, gone, clip, done, out, plan, ke
         out.mkdir(parents=True, exist_ok=True)
         (out / "plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
         alias = f"collectc_{key}"
+        _es = extra_slots_of(cell)
         tok = C.env_set(
             [t for t in cell["env"] if not t.startswith(("DEXENGINE_SEQ_LIST=", "SEQ_DIR="))],
             SEQ_DIR=seq_root,
@@ -118,12 +119,11 @@ def _render_sessions(prev, eps_plan, stamp, rfp, gone, clip, done, out, plan, ke
             DEXENGINE_MAIN_ROOT=main_r,
             DEXENGINE_RL_QUEUE_ROOT=a.queue_root,
             RENDER_ONLY="replay",
-            DEXENGINE_EXTRA_SLOTS=extra_slots_of(cell),
+            DEXENGINE_EXTRA_SLOTS=_es,
         )
-        # [V054_DRYRUN_CACHE] Reuse identical replay dump across clips with same (cell_folder, seq_root, extra, gpu)
-        _es = extra_slots_of(cell)
+        # Reuse identical replay dump across clips with same (cell_folder, seq_root, extra, gpu)
         _dkey = (str(cell["folder"]), str(seq_root), _es, str(main_r), str(a.gpu))
-        _dcache = globals().setdefault("_V054_DRYRUN_MAP", {})
+        _dcache = globals().setdefault("_DRYRUN_DUMP_CACHE", {})
         _hit_dump = _dcache.get(_dkey)
         if _hit_dump is not None and Path(_hit_dump).is_file():
             dump = Path(_hit_dump)
@@ -166,13 +166,13 @@ def _check_rendered(done, plan, out, clip):
     if not got.get("ok") or want != have:  # as sets, not counts
         raise SystemExit(f"{MARK} {clip}: missing {sorted(want - have)[:4]} · extra {sorted(have - want)[:4]}: {out}")
     PM.check_episodes(out / e["traj"] / e["look"] for e in eps_plan)  # drawn markers == requested (worker env mix-up)
-    if RD.redraw_problems(out, got):  # episodes left on the brightness-gate list = a silent pass
-        raise SystemExit(f"{MARK} {clip}: {RD.redraw_problems(out, got)[:3]} — {out}")
+    if (probs := RD.redraw_problems(out, got)):  # episodes left on the brightness-gate list = a silent pass
+        raise SystemExit(f"{MARK} {clip}: {probs[:3]} — {out}")
     return eps_plan, choice
 
 
 def _seq_root_for(cell: dict, a, main_r: Path) -> Path:
-    # [V054_SYMLINK_SEQDIR] Handle host staging where data/<ds>/trees is a symlink outside a.main
+    # Handle host staging where data/<ds>/trees is a symlink outside a.main
     _sd = Path(cell["seq_dir"])
     try:
         _rel = _sd.relative_to(a.main)

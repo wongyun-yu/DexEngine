@@ -28,11 +28,7 @@ LEFT_GROUP = "robot_l"
 MARK = "[SPLIT_OFF_GROUPS]"
 
 
-def can_use_groups(scene) -> bool:
-    """True when Isaac Lab builds per-env collision groups (non-replicated PostSpawnHookScene)."""
-    return bool(getattr(type(scene), "AUTHORS_ROBOT_OFF_GROUPS", False)) and not bool(
-        getattr(getattr(scene, "cfg", None), "replicate_physics", True)
-    )
+can_use_groups = CG.can_use_groups
 
 
 def plan(scene, env_roots: list[str]) -> int:
@@ -93,7 +89,7 @@ def _rows(stage, env_roots: list[str]) -> list:
             raise RuntimeError(f"{MARK} {root}: missing /Robot or /RobotL")
         rg = f"{CG.ROOT}/{CG.ROBOT_GROUP}{j}"
         parent = rg if rg in ix.filt else g
-        partners = sorted(G for G in adj.get(parent, ()) if G in ix.filt and G != rg)
+        partners = sorted(G for G in adj.get(parent, ()) if G in ix.filt and rg != G)
         out.append((root, g, j, parent, r_path, l_path, partners))
     return out
 

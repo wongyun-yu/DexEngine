@@ -109,7 +109,7 @@ def trajectories(final: Path, eps: list) -> dict:
 
 
 def _warm_self_pen(trajs: dict, *, use_cache: bool = True) -> dict:
-    """Batch-measure distinct trajectories in parallel (when ``use_cache=False``, bypasses RAM/SQLite for oracle check)."""
+    """Batch-measure distinct trajectories in parallel (``use_cache=False`` bypasses RAM/SQLite for oracle checks)."""
     if getattr(MF.self_penetration, "__module__", "") != MF.__name__:
         return {}
     from dexengine.placement.collision import self_pen as SP  # noqa: PLC0415

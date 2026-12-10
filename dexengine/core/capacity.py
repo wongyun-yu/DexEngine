@@ -129,9 +129,19 @@ NEEDS: dict[str, Need] = {
     "dexengine.record.looks.augvis.assets": unmeasured(8, "io"),
     "dexengine.record.store.merge_check": unmeasured(4, "process"),
     "dexengine.record.store.lerobot:prewarm": unmeasured(6, "process"),
-    "dexengine.record.store.lerobot:stats": unmeasured(16, "process"),
+    # Measured post-fix (144x raw-buffer copy fix + ffmpeg -threads 2 + single pool; note: in long-lived bundle
+    # processes RUSAGE_CHILDREN peak_job carries the process-lifetime max of earlier Isaac Sim record children).
+    "dexengine.record.store.lerobot:stats": Need(1.0, 0.8, 6, measured="lerobot_stats_v06"),
     "dexengine.placement.bundle.rl_bundle": unmeasured(8, "thread"),
     "dexengine.retarget.run": unmeasured(8),
+    # the capture front end: every pool runs at the count its config or caller states (option), as before this owner
+    "dexengine.capture.cli:e0_pack": unmeasured(8),
+    "dexengine.capture.cli:pack": unmeasured(8),
+    "dexengine.capture.report": Need(2.1, 2.4, 3, measured="finish_sweep1"),
+    "dexengine.capture.eval.pointtrack_ab": unmeasured(8),
+    "dexengine.capture.stages.common:prefetch": unmeasured(2, "io"),
+    "dexengine.capture.stages.common:background_process": unmeasured(1),
+    "dexengine.capture.stages.common:background_thread": unmeasured(1, "thread"),
     "dexengine.release.fromraw:read": unmeasured(8),
     "dexengine.record.augment.bake_run": unmeasured(8),
     "dexengine.record.augment.recv_clearance": unmeasured(4),

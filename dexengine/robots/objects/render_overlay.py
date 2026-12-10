@@ -54,10 +54,52 @@ from dexengine.robots.objects import cooked_hull as OCH
 from dexengine.robots.objects import overlay_manifest as OM
 from dexengine.robots.objects import tex_packs as RTP
 from dexengine.robots.objects import uv_transfer as RUT
-from dexengine.robots.objects.render_overlay_tables import write_link_table as _write_link_table
-from dexengine.robots.objects.render_overlay_tables import write_usd_table as _write_usd_table
 from dexengine.robots.textures import fill as OTF
 from dexengine.robots.textures import rules as OT
+
+
+def _img_cell(img) -> str:
+    return "|".join(img) if isinstance(img, list) else (img or "-")
+
+
+def _write_link_table(a, packs, rows):
+    """render_textures.tsv: one row per (asset, link); source columns only with --packs."""
+    with open(os.path.join(a.out, "render_textures.tsv"), "w", encoding="utf-8") as fo:
+        extra = packs is not None  # source columns only with --packs (off = table bytes unchanged)
+        fo.write(
+            "dataset\tasset\tartic\tlink\tstatus\tmesh_obj\timage\twhy"
+            + ("".join(f"\t{c}" for c in RTP.TABLE_EXTRA) if extra else "")
+            + "\n"
+        )
+        for r in rows:
+            for link, x in r["links"].items():
+                sr = x.get("source_row") or dict.fromkeys(RTP.TABLE_EXTRA, "-")
+                fo.write(
+                    f"{r['ds']}\t{r['oid']}\t{int(r['art'])}\t{link}\t{x['status']}\t{x.get('mesh_obj') or '-'}\t"
+                    f"{_img_cell(x.get('image'))}\t{x.get('why') or '-'}"
+                    + ("".join(f"\t{sr[c]}" for c in RTP.TABLE_EXTRA) if extra else "")
+                    + "\n"
+                )
+
+
+def _write_usd_table(rows, a, table):
+    """render_textures_table.json: mesh table and the USD kind counts per dataset."""
+    usd_ct = collections.Counter(
+        (
+            r["ds"],
+            "overlay(texture)"
+            if any(x.get("st") is not None or x.get("color") is not None for x in r["links"].values())
+            else ("no spec" if "*" in r["links"] else "overlay(no material)"),
+        )
+        for r in rows
+    )
+    with open(os.path.join(a.out, "render_textures_table.json"), "w", encoding="utf-8") as fj:
+        json.dump(
+            {"meshes": table, "usd": {f"{d}|{k}": v for (d, k), v in sorted(usd_ct.items())}},
+            fj,
+            ensure_ascii=False,
+            indent=1,
+        )
 
 TP = OCH.TP
 #: Asset kind -> links with a visual mesh (prim names of the training bake: rigid base_link, articulated base/moving).

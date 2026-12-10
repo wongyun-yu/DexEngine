@@ -8,7 +8,8 @@ launcher, carried in the switches file). It must be set before the env cfgs are 
 
 The floating hand is not a plugin: it is a built-in embodiment (``DEXENGINE_ARM=floating``). ``floating_hand()`` and
 ``floating_hand_action()`` register the built-in body (``BUILTIN_BODY``) and its action term (``BUILTIN_ACTION``) on
-first use when the active arm is the floating hand. External plugin modules named by recorded launch envs can register the same objects (registering the same
+first use when the active arm is the floating hand. The old plugin module named by recorded launch envs
+(``experiments.ablations.floating_hand.plugin``) is a thin alias that registers the same objects (registering the same
 object twice is legal).
 
 Hook names

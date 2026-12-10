@@ -57,9 +57,9 @@ def _rpy(r, p, y):
     return _rot((0, 0, 1), y) @ _rot((0, 1, 0), p) @ _rot((1, 0, 0), r)
 
 
-_V054E_CHAIN_CACHE: dict = {}  # [V054E_BODY_CACHE]
-_V054E_SOLVE_CACHE: dict = {}
-_V054E_BODY_MESH_CACHE: dict = {}
+_CHAIN_CACHE: dict = {}
+_SOLVE_CACHE: dict = {}
+_BODY_MESH_CACHE: dict = {}
 
 
 def chain(urdf: str | None = None, posture: dict | None = None) -> dict:
@@ -74,8 +74,8 @@ def chain(urdf: str | None = None, posture: dict | None = None) -> dict:
         sk = active_arm_spec().skeleton
         urdf, posture = urdf or str(repo_rel_path(sk.vendor_urdf)), posture or dict(sk.posture)
     _ck = (str(urdf), tuple(sorted((str(k), float(v)) for k, v in posture.items())))
-    if _ck in _V054E_CHAIN_CACHE:
-        return copy.deepcopy(_V054E_CHAIN_CACHE[_ck])
+    if _ck in _CHAIN_CACHE:
+        return copy.deepcopy(_CHAIN_CACHE[_ck])
     root = ET.parse(urdf).getroot()
     joints = {j.find("child").get("link"): j for j in root.iter("joint")}
     seq = []
@@ -108,14 +108,14 @@ def chain(urdf: str | None = None, posture: dict | None = None) -> dict:
             if m is not None:
                 mesh[m.get("filename").rsplit("/", 1)[-1].rsplit(".", 1)[0]] = ln.get("name")
     parent = {c: j.find("parent").get("link") for c, j in joints.items()}
-    _res = {  # [V054E_CHAIN_STORE]
+    _res = {
         "seq": seq,
         "q0": {s["name"]: float(posture[s["name"]]) for s in seq},
         "mesh": mesh,
         "parent": parent,
         "urdf": urdf,
     }
-    _V054E_CHAIN_CACHE[_ck] = copy.deepcopy(_res)
+    _CHAIN_CACHE[_ck] = copy.deepcopy(_res)
     return _res
 
 
@@ -145,17 +145,17 @@ def solve(ch: dict, dz: float, none_ok: bool = False) -> dict | None:
     """Torso solution whose chest pose (child link of the last pitch joint) = canonical + (0, 0, dz) (relative to base)
     with the smallest base x shift. No solution dies (None with none_ok). Returns q (all joints), base_dx (base x
     shift) and the check errors."""
-    import copy  # [V054E_SOLVE_CACHE_FN]
+    import copy
 
     _sk = (str(ch.get("urdf", "")), tuple(sorted(ch["q0"].items())), round(float(dz), 9), bool(none_ok))
-    if _sk in _V054E_SOLVE_CACHE:
-        return copy.deepcopy(_V054E_SOLVE_CACHE[_sk])
-    _sol_out = _v054e_solve_uncached(ch, dz, none_ok)
-    _V054E_SOLVE_CACHE[_sk] = copy.deepcopy(_sol_out)
+    if _sk in _SOLVE_CACHE:
+        return copy.deepcopy(_SOLVE_CACHE[_sk])
+    _sol_out = _solve_uncached(ch, dz, none_ok)
+    _SOLVE_CACHE[_sk] = copy.deepcopy(_sol_out)
     return _sol_out
 
 
-def _v054e_solve_uncached(ch: dict, dz: float, none_ok: bool = False) -> dict | None:
+def _solve_uncached(ch: dict, dz: float, none_ok: bool = False) -> dict | None:
     import numpy as np
 
     j1, j2, j3 = pitch_joints(ch)
@@ -403,7 +403,7 @@ def body_boxes(raw_env, binds, body: dict) -> dict:
     if body["method"] == "torso":
         d = deltas(ch, body["_sol"]["q"], body["_sol"]["base_dx"], body["root_z_offset_m"])
     V = np.array(UsdGeom.Xformable(vis).GetLocalTransformation()).T
-    import os as _os  # [V054E_BODY_MESH_CACHE_FN]
+    import os as _os
 
     _asset_key = None
     try:
@@ -417,12 +417,12 @@ def body_boxes(raw_env, binds, body: dict) -> dict:
         loc = np.array(UsdGeom.Xformable(c).GetLocalTransformation()).T
         M = R @ (link_delta(ch, d, ch["mesh"][c.GetName()]) if d is not None else V) @ loc
         _mk = (_asset_key, c.GetName()) if _asset_key is not None else None
-        if _mk is not None and _mk in _V054E_BODY_MESH_CACHE:
-            P, F = _V054E_BODY_MESH_CACHE[_mk]
+        if _mk is not None and _mk in _BODY_MESH_CACHE:
+            P, F = _BODY_MESH_CACHE[_mk]
         else:
             P, F = mesh_points(c, faces=True)
             if _mk is not None:
-                _V054E_BODY_MESH_CACHE[_mk] = (P, F)
+                _BODY_MESH_CACHE[_mk] = (P, F)
         if len(P):
             P = P @ M[:3, :3].T + M[:3, 3]
             out[c.GetName()] = (P.min(0), P.max(0), P, F)
@@ -449,10 +449,6 @@ def apply(raw_env, binds, st, aerial: bool, write_states, desk: dict | None = No
         body["method"] != reuse["method"] or abs(body["root_z_offset_m"] - reuse["root_z_offset_m"]) > CONST_TOL_M
     ):
         if body["method"] == "torso" and reuse["method"] == "torso":
-            print(
-                f"{MARK} multi-dz torso rebuild {reuse['root_z_offset_m']:+.5f} -> {body['root_z_offset_m']:+.5f}",
-                flush=True,
-            )
             reuse = None
         else:
             raise SystemExit(

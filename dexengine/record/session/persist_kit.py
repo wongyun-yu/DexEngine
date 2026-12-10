@@ -59,6 +59,13 @@ def render_clip_launch(dump: str, seq_dir: str, plan_path: str) -> tuple[list[st
         raise SystemExit(f"{MARK} --seq-dir {seq_dir} != plan seq_dir {plan['seq_dir']}")
     set_arg(argv, "--videos_out_dir", os.path.join(plan["out"], "_videos"))
     env = dict(env, **{CC.ENV_SWITCH: "1"})
+    from dexengine.record.render import batched as BR
+
+    k_batch = BR.batch_envs()
+    if k_batch > 1:
+        set_arg(argv, "--num_envs", str(k_batch))
+        env.setdefault("V05_TILED_CAMERA", "1")
+        env["V05_BATCH_ENVS"] = str(k_batch)
     env.update(COLLECT_OUT=plan["out"], COLLECT_PLAN=os.path.abspath(plan_path), DEXENGINE_SEQ_LIST=plan["seq_list"])
     return argv, env
 
@@ -241,7 +248,7 @@ def _env_reset(env0: dict) -> str:
 #: memory growth watch: after every job the host RSS is compared with its value after the first job; above this factor
 #: the worker takes no further job and closes the app (the caller starts a new worker for the next job). Measured:
 #: clip 1 -> 2 -> 4 at 8.6 -> 9.1 -> 9.2 GB (small growth).
-# [V054_RSS_ENV] Support both env var names cleanly
+# Support both env var names cleanly
 RSS_GROW_MAX = float(
     os.environ.get("DEXENGINE_PERSIST_RSS_GROW_MAX")
     or os.environ.get("DEXENGINE_COLLECT_PERSIST_RSS_GROW_MAX")

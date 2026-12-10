@@ -109,7 +109,7 @@ def sweep_fingerprints(a, clips, stage_src, wrist_dirs, dst_tree, root, run_id, 
 def _solve_and_ledger(a, clips, dst_tree, dst_wrist_dirs, root, stage_src, wrist_dirs):
     """Run f0 on every clip through the GPU engine, appending one ledger row per clip as it completes."""
     rows = []
-    import fcntl  # [V054D_LEDGER_FLOCK] Lock only the microsecond LEDGER.tsv header/append for parallel f0
+    import fcntl  # Lock only the microsecond LEDGER.tsv header/append for parallel f0
 
     led = root / LEDGER_NAME
     led_lock = root / f".{LEDGER_NAME}.lock"

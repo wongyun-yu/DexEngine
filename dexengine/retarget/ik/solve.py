@@ -170,9 +170,6 @@ class Tracker:
         ]
         return float(np.mean(dist)), d
 
-    def _probe_score(self, q0: np.ndarray) -> float:
-        return self._probe_with_data(q0)[0]
-
     def _multistart_settled(self, q0: np.ndarray) -> tuple[np.ndarray, int, list[float], mujoco.MjData]:
         """Pick the frame-0 start and return its already-settled MjData so run() skips redoing INIT_SETTLE_STEPS."""
         s0, d0 = self._probe_with_data(q0)

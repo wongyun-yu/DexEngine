@@ -59,6 +59,7 @@ def _add_finger_penalty_args(parser) -> None:
         "Canonical 0.10. 0 = off. Measured finger "
         "target chatter 0.371/step on hard clips vs 0.092 on winners.",
     )
+    _add_finger_contact_smooth_args(parser)
     # Action span, weight scale and deadzone scale of the two finger penalties (split residual L2, finger action
     # rate); owner core.hands.finger_penalty_plan. None (default) = the training path resolves the canon
     # (core.hands.CANON_FINGER_PENALTY_SPAN); the penalty marker tells explicit from default.
@@ -77,6 +78,51 @@ def _add_finger_penalty_args(parser) -> None:
         "(core.hands.RETIRED_FINGER_PENALTY_SPANS: derived, derived_scaled) die. Train-only "
         "reward: the eval path marks it and consumes nothing. "
         "Owner: core.hands.finger_penalty_plan.",
+    )
+
+
+def _add_finger_contact_smooth_args(parser) -> None:
+    """v0.6 post-grasp contact-gated finger smoothness flags (opt-in; 0 = off)."""
+    parser.add_argument(
+        "--finger_contact_acc_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "v0.6 contact-gated 2nd-order Δ²a smoothness penalty on FINGER residual dims (scaled by w_scale). "
+            "Active only on fingers in object contact (with sticky envelope), leaving pre-grasp untouched. 0 = off."
+        ),
+    )
+    parser.add_argument(
+        "--finger_contact_rate_weight",
+        type=float,
+        default=0.0,
+        help="v0.6 contact-gated extra 1st-order Δa smoothness penalty on FINGER residual dims (scaled by w_scale). "
+        "Active only on fingers in object contact (with sticky envelope). 0 = off.",
+    )
+    parser.add_argument(
+        "--finger_smooth_anneal_start",
+        type=float,
+        default=0.0,
+        help="v0.6 schedule_progress in [0, 1) where contact-gated finger smoothness ramps 0 -> 1. "
+        "0.0 (default) = active from step 0; 0.5 = baseline-identical first 50% to preserve grasp discovery.",
+    )
+    parser.add_argument(
+        "--finger_contact_sticky_decay",
+        type=float,
+        default=0.85,
+        help=(
+            "Per-step decay of the per-finger sticky contact gate c_f(t)=max(1[F_f>f_min], decay*c_f(t-1)). "
+            "Default 0.85."
+        ),
+    )
+    parser.add_argument(
+        "--finger_contact_f_min",
+        type=float,
+        default=0.05,
+        help=(
+            "Object-filtered per-fingertip force threshold (N) activating the contact-gated finger smoothness. "
+            "Default 0.05."
+        ),
     )
 
 

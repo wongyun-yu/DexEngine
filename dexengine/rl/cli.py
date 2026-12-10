@@ -299,11 +299,16 @@ def _construct_env(gym_id, num_envs, data_dir, sequence, seed, extra_cfg_fn, rec
     if _is_arm_loop and hasattr(cfg.scene, "head_camera") and cfg.scene.head_camera is not None:
         # At num_envs > 1 the GPU descriptor pool (RTX ParameterBlocks + render products) runs out:
         # "Unable to allocate descriptor sets" / "Failed to allocate ParameterBlock resources".
-        if num_envs > 1:
+        _batch_rec = False
+        if args_cli.record_session:
+            from dexengine.record.render import batched as _batched
+
+            _batch_rec = _batched.batch_envs() > 1
+        if num_envs > 1 and not _batch_rec:
             cfg.scene.head_camera = None
             print(f"[create_env] head_camera stripped (num_envs={num_envs} > 1)")
         else:
-            print("[create_env] head_camera retained (num_envs=1)")
+            print(f"[create_env] head_camera retained (num_envs={num_envs})")
 
     env = _make_env(gym_id, num_envs, extra_cfg_fn, recipe_path, recipe_build_cap, _is_arm_loop, cfg)
     return env, cfg
@@ -312,9 +317,14 @@ def _construct_env(gym_id, num_envs, data_dir, sequence, seed, extra_cfg_fn, rec
 def _make_env(gym_id, num_envs, extra_cfg_fn, recipe_path, recipe_build_cap, _is_arm_loop, cfg):
     """Scene cameras of a drawing process, the cfg overrides, then gym.make."""
     # A drawing process (a record session, the pose still) gets the head camera every step and the front camera
-    # (owner record.render.cameras.add_scene_cameras); it draws one env.
+    # (owner record.render.cameras.add_scene_cameras); v0.6 batched record draws K=batch_envs() isolated rooms.
     if (args_cli.record_session or args_cli.pose_render_out) and _is_arm_loop:
-        if num_envs != 1:
+        _allow_k = 1
+        if args_cli.record_session:
+            from dexengine.record.render import batched as _batched
+
+            _allow_k = _batched.batch_envs()
+        if num_envs != 1 and not (args_cli.record_session and _allow_k > 1 and num_envs == _allow_k):
             raise SystemExit(f"[create_env] --record_session / --pose_render_out draw one env, got num_envs={num_envs}")
         from dexengine.record.render import cameras as _scene_cams
 
@@ -413,6 +423,16 @@ class RunContext:
     load_agent_yaml: Callable
     detect_side: Callable
     residual_act_name: Callable
+
+    def bind_globals(self, ns: dict) -> None:
+        """Bind RunContext fields into a runner module's globals()."""
+        ns["args_cli"] = self.args_cli
+        ns["create_env"] = self.create_env
+        ns["GYM_ID_MAP"] = self.gym_id_map
+        ns["_ACTIVE_OBJ_KEY"] = self.active_obj_key
+        ns["_active_side"] = self.active_side
+        ns["load_agent_yaml"] = self.load_agent_yaml
+        ns["_residual_act_name"] = self.residual_act_name
 
 
 def main():

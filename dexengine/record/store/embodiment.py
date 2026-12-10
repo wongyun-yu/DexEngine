@@ -1,7 +1,7 @@
 """Robot embodiment of a stored dataset — arm-attached or floating hand. The one owner of: the explicit field a floating
 dataset carries (info.collect and every episode line), the state schema rule (no arm or head joints in a floating
-state; the wrist = the free-root SE(3) root pose + target channels plus finger joints: wrist_column · wrist_features), the guard every arm-only reader calls, and the
-check that a floating final sits apart from arm finals.
+state; the wrist = the free-root SE(3) root pose + target channels plus finger joints: wrist_column · wrist_features),
+the guard every arm-only reader calls, and the check that a floating final sits apart from arm finals.
 
 Separation (no new naming rule): a final dataset lives at the data layout's collect layer under its combo id
 (``paths.combo_id(arm, hand)`` — ``floating_<hand>`` for the floating hand, ``rby1_<hand>`` for the arm; record.store
@@ -10,7 +10,7 @@ the combo component of the piece's kind.
 
 Arm datasets are unchanged: no field (absent = arm). A floating piece into an arm final (or the reverse), a merge of
 the two kinds, an arm-only reader on a floating dataset, arm/head joints in a floating state and an unknown field
-value all die (no silent mix). Stdlib only. Marker: ``[STORE_EMBODIMENT]``.
+value all die (no silent mix). Marker: ``[STORE_EMBODIMENT]``.
 """
 
 from __future__ import annotations
@@ -136,7 +136,9 @@ def wrist_features(cols: dict, arm: str, where: str) -> tuple[dict, dict]:
             die(f"{where}: arm {arm!r} episode has floating wrist columns {keys}")
         return {}, {}
     if not any(k.startswith(WRIST_POSE) for k in keys):
-        die(f"{where}: floating episode without a wrist pose column ({WRIST_POSE}<entity>) — the record lacks the wrist")
+        die(
+            f"{where}: floating episode without a wrist pose column ({WRIST_POSE}<entity>) — the record lacks the wrist"
+        )
     return {k: np.asarray(cols[k], dtype=np.float32) for k in keys}, {k: list(WRIST_DIMS) for k in keys}
 
 

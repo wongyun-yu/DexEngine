@@ -61,7 +61,27 @@ from dexengine.placement.judge.input_record import COLUMN as _JFP_COLUMN
 from dexengine.placement.judge.input_record import err_fields as _jfp_err_fields
 from dexengine.placement.ledger import read_status_ledger
 from dexengine.placement.ledger_cells import CARRY_COLUMNS, carry_cells
-from dexengine.placement.status_fold_scope import axis_keys
+
+
+def axis_keys(scope: set) -> tuple[str, ...]:
+    """Ledger axes = the keys candidates.axis_sets actually makes, for the datasets in `scope` only. Only a missing
+    base layer (BaseLayerMissing) is skipped; any other failure dies."""
+    out = []
+    hand = RR.hand_dir()
+    for ds in RR.DATASET_PROFILE:
+        if ds not in scope:
+            continue
+        for emb in ("bimanual", "right", "left"):
+            if not os.path.isdir(os.path.join(P.main_root(), "data", ds, "base", hand, emb)):
+                continue
+            try:
+                keys = TC.axis_sets(ds, hand, emb).keys()
+            except TC.BaseLayerMissing:
+                continue
+            for k in keys:
+                if k not in out:
+                    out.append(k)
+    return tuple(out)
 
 
 def _K(name: str, dataset: str = "taco") -> str:
@@ -74,7 +94,7 @@ _EXCLUDED_TEST: set[str] = set()
 
 ACTIVE_COMBO = RR.combo()
 RR_HAND = RR.active_hand()
-#: The ledger axes of the scope — set by main() (status_fold_scope.axis_keys(scope)); not computed at import.
+#: The ledger axes of the scope — set by main() (axis_keys(scope)); not computed at import.
 DATASETS: tuple[str, ...] = ()
 
 #: Final ledger columns — fifth = judge input fingerprint (judge.input_record.COLUMN) · then the cells adopted rows

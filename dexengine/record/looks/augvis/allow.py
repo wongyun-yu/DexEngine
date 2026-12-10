@@ -124,15 +124,27 @@ def _desk_options(tn, tabs, bright, obj, dd, alb_d, manifest, lim):
 
 
 def _distractor_options(scene, dis, manifest, out, tn):
-    """Distractors: names that match the clip or object words are excluded; big ones listed."""
+    """Distractors: names that match the clip or object words are excluded; big ones listed.
+
+    When `V06_BEAUTIFY=1`, also enforces `sources.GSO_WORD_EXCLUDE` at runtime so already-built manifests drop
+    miniature furniture, dollhouses, and toy props without re-downloading.
+    """
+    from dexengine.record.looks import beautify as BT
+    from dexengine.record.looks.augvis import sources as SR
+
     bad = words_of([scene["clip"], *scene.get("object_names", [])])
+    v06_drop = SR.GSO_WORD_EXCLUDE if BT.enabled() else ()
     dis_ok, dis_x = [], {}
     for k, e in dis.items():
         m = manifest["models"].get(e["id"])
+        id_low = str(e["id"]).lower()
+        hit_v06 = [w for w in v06_drop if w in id_low] if v06_drop else []
         if m is None:
             dis_x[k] = "not in the receipt list"
         elif m.get("excluded"):
             dis_x[k] = m["excluded"]
+        elif hit_v06:
+            dis_x[k] = f"v06 beautify exclude {hit_v06[0]}"
         elif bad & set(e["words"]):
             dis_x[k] = f"name overlap {sorted(bad & set(e['words']))}"
         else:

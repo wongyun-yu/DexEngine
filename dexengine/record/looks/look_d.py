@@ -58,6 +58,8 @@ CODE_FILES = (
     "dexengine/record/looks/usd_bind.py",  # material bindings and the room quads
     "dexengine/record/looks/scene_env.py",  # build-time scene inputs of the dumps (key light, focal length)
     "dexengine/record/looks/look_settle.py",  # the lighting settle before the first frame
+    "dexengine/record/looks/pbr_tex.py",  # v0.6 procedural 3-channel PBR textures
+    "dexengine/record/looks/beautify.py",  # v0.6 balanced beautify + robot/hand/object 3-channel PBR
 )
 #: Exposure 0.1109 s = metered 0.0784 x sqrt(2) (rev D4). Brightness gate values live in rev.LOOK_REV.
 TONEMAP = {
@@ -118,13 +120,30 @@ def log_problems(text: str, settle: bool = True) -> list[str]:
     return bad + rev().gate_problems(text)
 
 
+def active_tonemap() -> dict:
+    """Tonemapper settings active for this process (`TONEMAP_BEAUTIFY` when `V06_BEAUTIFY=1`, else `TONEMAP`)."""
+    from dexengine.record.looks import beautify as BT
+
+    return dict(BT.TONEMAP_BEAUTIFY) if BT.enabled() else dict(TONEMAP)
+
+
+def active_quality() -> dict:
+    """RTX quality settings active for this process (`QUALITY_BEAUTIFY` when `V06_BEAUTIFY=1`, else `QUALITY`)."""
+    from dexengine.record.looks import beautify as BT
+
+    return dict(BT.QUALITY_BEAUTIFY) if BT.enabled() else dict(QUALITY)
+
+
 def meta() -> dict:
     """Static look values stored in the episode metadata."""
+    from dexengine.record.looks import beautify as BT
+
     return {
         "render_preset": LOOK,
-        "tonemap": TONEMAP,
+        "beautify": BT.enabled(),
+        "tonemap": active_tonemap(),
         "whitepoint": blackbody_rgb(PANEL_K),
-        "rtx": dict(QUALITY),
+        "rtx": active_quality(),
         "panels": {
             "n": len(PANEL_XY),
             "watts": PANEL_W,
@@ -389,6 +408,13 @@ def build(stage, lite: bool = False) -> dict:
     removed, left = _strip_physics(stage.GetPrimAtPath(f"{LOOK_ROOT}/props"))
     if left:
         raise SystemExit(f"{MARK} {left} physics APIs left on props")
+    from dexengine.record.looks import beautify as BT
+
+    if BT.enabled():
+        BT.upgrade_robot_materials_on_stage(stage)
+        obj_roots = BT.scene_object_roots(stage)
+        if obj_roots:
+            BT.beautify_untextured_objects(stage, obj_roots, prefix="look_v06_obj")
     return dict(out, props=placed, physics_api_removed=removed, desk_tile_m=[tile], desks=len(woods))
 
 
@@ -404,7 +430,8 @@ def apply(stage, lite: bool = False) -> dict:
     except Exception as e:  # noqa: BLE001 — a failed measurement (a log line) must not stop the look
         print(f"{MARK} ego pitch measurement failed: {e}", flush=True)
     done = build(stage, lite)
-    _set_many({**TONEMAP, **QUALITY, WHITE_K: blackbody_rgb(PANEL_K)})
+    tm_cfg, q_cfg = active_tonemap(), active_quality()
+    _set_many({**tm_cfg, **q_cfg, WHITE_K: blackbody_rgb(PANEL_K)})
     _APPLIED.clear()
     _APPLIED.update(stage=LG.stage_key(stage), lite=lite, meta=None)
     if lite:
@@ -417,14 +444,15 @@ def apply(stage, lite: bool = False) -> dict:
     import carb
 
     s = carb.settings.get_settings()
-    rb = {k: s.get(k) for k in (*TONEMAP, *QUALITY, WHITE_K)}
+    rb = {k: s.get(k) for k in (*tm_cfg, *q_cfg, WHITE_K)}
     rb = {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in rb.items()}
+    q_tag = "beautify(AO+refl+fill)" if q_cfg.get("/rtx/ambientOcclusion/enabled") else "GI/reflections/AO off"
     print(
         f"{MARK} {LOOK} applied · exposure ISO {rb['/rtx/post/tonemap/filmIso']:.0f} · "
         f"{rb['/rtx/post/tonemap/exposureTime']} s · "
         f"f/{rb['/rtx/post/tonemap/fNumber']} · op {rb['/rtx/post/tonemap/op']} · WB {rb[WHITE_K]} · "
         f"panels {len(PANEL_XY)} × {PANEL_W:.0f} W {PANEL_K:.0f} K · dome/key {done['canon_lights_prev']} -> 0 · "
-        f"GI/reflections/AO off · materials 4 · desks {done['desks']} · props {len(done['props'])} · physics APIs "
+        f"{q_tag} · materials 4 · desks {done['desks']} · props {len(done['props'])} · physics APIs "
         f"removed {done['physics_api_removed']}, left 0 · mirror {done['mirror_files']} files",
         flush=True,
     )

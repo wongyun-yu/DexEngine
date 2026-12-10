@@ -80,9 +80,6 @@ def known_suffixes() -> tuple[str, ...]:
     )
 
 
-COLLISION_MARK = "~"  # collision-resolution suffix `~2`. A character banned in fields, so
-#   it can never clash with a normal name.
-
 WT = REPO_ROOT  # repository root
 
 # Identity inputs (hand, combo) have no silent default — there is no default-combo or default-hand constant.

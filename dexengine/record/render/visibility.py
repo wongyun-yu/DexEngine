@@ -140,7 +140,7 @@ def store(render_dir: Path, rmeta: dict, out: Path, i: int, clip: str) -> None:
 
     if "head_view" not in rmeta:
         raise InputMissingError(f"{MARK} {clip}: no head_view in the render meta")
-    import os as _os  # [V054_HV_LINK]
+    import os as _os
 
     dst = out / dataset_path(i)
     dst.parent.mkdir(parents=True, exist_ok=True)

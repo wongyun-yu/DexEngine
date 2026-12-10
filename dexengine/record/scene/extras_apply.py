@@ -265,7 +265,7 @@ def main_oracle(binds, tree_dir, ti: dict, z_off: float, origin: np.ndarray) -> 
     return worst
 
 
-def _place(cands, write, steps, binds, tree_dir, ti, dec, sh, raw_env, prox, origin, shift_z, cam_fn, per, fps):
+def _place(cands, pts, write, steps, binds, tree_dir, ti, dec, sh, raw_env, prox, origin, shift_z, cam_fn, per, fps):
     """Oracle of the main objects, overlap gate of the candidates, then spawn of the ones that pass."""
     oracle, placed = None, []
     if cands:
@@ -275,7 +275,6 @@ def _place(cands, write, steps, binds, tree_dir, ti, dec, sh, raw_env, prox, ori
         oracle = main_oracle(binds, tree_dir, ti, dec["z_off"], sh)
         ds = str(ti["dataset_name"])
 
-        pts = {r["name"]: scene_points(ds, dec["objs"][r["name"]], r["pose_render"], dec["z_off"]) for r in cands}
         rollout_overlap(
             raw_env,
             binds,
@@ -313,7 +312,7 @@ def prox_parts(ds: str, obj: dict) -> list:
     return parts
 
 
-_V054_EXV_CACHE: dict = {}  # [V054_EXV_CACHE]
+_EXV_CACHE: dict = {}
 
 
 def _apply_cached_or_place(
@@ -335,7 +334,7 @@ def _apply_cached_or_place(
     import os as _os
 
     _ekey = (clip, str(tree_dir), round(float(shift_z), 6), tuple(steps), tuple(round(float(x), 6) for x in origin))
-    _hit = _V054_EXV_CACHE.get(_ekey) if _os.environ.get("V05_CACHE_EXV", "1") == "1" else None
+    _hit = _EXV_CACHE.get(_ekey) if _os.environ.get("V05_CACHE_EXV", "1") == "1" else None
     if _hit is not None:
         dec, rows, prox, oracle = (
             _copy.deepcopy(_hit["dec"]),
@@ -355,20 +354,22 @@ def _apply_cached_or_place(
     cands = [r for r in rows if not r["reason"]]
     prox = OV.on(str(ti.get("dataset_name") or ""))
     ds = str(ti["dataset_name"])
-    _orig_usd = {r["name"]: r.get("usd") for r in rows}  # [V054_EXV_CACHE_V2]
+    _orig_usd = {r["name"]: r.get("usd") for r in rows}
     pts = (
         {r["name"]: scene_points(ds, dec["objs"][r["name"]], r["pose_render"], dec["z_off"]) for r in cands}
         if cands
         else {}
     )
-    oracle = _place(cands, write, steps, binds, tree_dir, ti, dec, sh, raw_env, prox, origin, shift_z, cam_fn, per, fps)
-    if len(_V054_EXV_CACHE) > 32:
-        _V054_EXV_CACHE.clear()
+    oracle = _place(
+        cands, pts, write, steps, binds, tree_dir, ti, dec, sh, raw_env, prox, origin, shift_z, cam_fn, per, fps
+    )
+    if len(_EXV_CACHE) > 32:
+        _EXV_CACHE.clear()
     _cached_rows = _copy.deepcopy(rows)
     for _cr in _cached_rows:
         if _cr.get("name") in _orig_usd:
             _cr["usd"] = _orig_usd[_cr["name"]]
-    _V054_EXV_CACHE[_ekey] = {
+    _EXV_CACHE[_ekey] = {
         "dec": _copy.deepcopy(dec),
         "rows": _cached_rows,
         "pts": pts,
@@ -397,14 +398,6 @@ def apply(raw_env, binds, write, steps, tree_dir, clip: str, shift_z: float, cam
         flush=True,
     )
     OCC.overhang_say(clip, rows)
-    for r in put:
-        print(
-            f"{MARK}   put {r['name']} {r['obj_id']} xyz={[round(v, 4) for v in r['scene_xyz']]} gap="
-            f"{r['f0_gap_m']} lowered {r.get('lowered_dz_m')} hand {r.get('hand_min_m')} rollout "
-            f"{r.get('clear_min_m')} "
-            f"usd={r['usd']}",
-            flush=True,
-        )
     keep = (
         "name",
         "obj_id",

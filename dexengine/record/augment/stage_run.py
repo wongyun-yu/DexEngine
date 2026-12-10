@@ -131,11 +131,11 @@ def _store_picked(picked, best, vby, zs, d, items, cell_ref, shadow, spec, clip,
 
 
 def _load_rollouts_cached(npz_p: Path) -> dict:
-    # [V054_SR_NPZ_CACHE] Inode LRU-1 cache avoids 30-50x reload of identical hardlinked bundle rollouts.npz
+    # Inode LRU-1 cache avoids 30-50x reload of identical hardlinked bundle rollouts.npz
     import numpy as np
     _st = os.stat(npz_p)
     _nk = (_st.st_dev, _st.st_ino, _st.st_size, _st.st_mtime_ns)
-    _nc = globals().setdefault("_V054_SR_NPZ", {})
+    _nc = globals().setdefault("_STAGE_RUN_NPZ_CACHE", {})
     if _nk not in _nc:
         _nc.clear()
         with np.load(npz_p, allow_pickle=False) as _zf:
@@ -247,7 +247,9 @@ def _start_coll_pool(env: dict) -> tuple[object | None, dict]:
     return pool, dict(env, **{_ACP_POOL.ENV_COLL_SOCK: pool.sock_path})
 
 
-def _write_run_summary(root: Path, fp: str, counts: list[dict], items: list[dict], skipped: dict, held: dict | None) -> dict:
+def _write_run_summary(
+    root: Path, fp: str, counts: list[dict], items: list[dict], skipped: dict, held: dict | None
+) -> dict:
     want = AP.PER_CLIP * len(counts)
     short = sum(max(0, AP.PER_CLIP - c["picked"]) for c in counts)  # the record-only path keeps <= CAND_MAX candidates
     unsecured = [c["clip"] for c in counts if (c.get("admit") or {}).get("secured", 0) < AP.SECURE]

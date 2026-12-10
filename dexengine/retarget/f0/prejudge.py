@@ -187,6 +187,24 @@ def _add_run_args(ap):
         default=retarget_py(),
         help="interpreter of the GPU workers (gpu --worker), with warp, pinocchio and mujoco",
     )
+    ap.add_argument(
+        "--skip-user-holds",
+        action="store_true",
+        help="skip clips listed in configs/record/user_holds.tsv (Stage-4 STEP_B mode)",
+    )
+
+
+def _filter_user_holds(clips: list[str], enabled: bool) -> list[str]:
+    if not enabled or not clips:
+        return clips
+    from dexengine.record.augment import cells_cond as ACC  # noqa: PLC0415
+
+    holds = ACC.hold_rows()
+    kept = [c for c in clips if c not in holds]
+    dropped = len(clips) - len(kept)
+    if dropped:
+        print(f"[f0_prejudge] skipped {dropped} user-held clip(s) from {ACC.HOLD_TABLE}", flush=True)
+    return kept
 
 
 def build_parser():
@@ -269,7 +287,7 @@ def main() -> int:
         return 2
     # Name normalisation happens **once, at the entrance**, in the owner function (one
     # normal form).
-    clips = read_clip_list(spec, dataset=a.dataset, label="f0_prejudge")
+    clips = _filter_user_holds(read_clip_list(spec, dataset=a.dataset, label="f0_prejudge"), a.skip_user_holds)
     sp = SPEC_DIR_OF[a.hand]  # hand → spec directory
     # Source clip root: layer_path(src_layer)/<hand spec>/<emb>.
     stage_src = layer_path(a.src_layer, a.dataset, hand=sp, emb=a.emb)

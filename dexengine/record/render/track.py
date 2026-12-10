@@ -22,7 +22,7 @@ from dexengine.record.rollout import recorder as REC  # owner of the force chann
 
 MARK = "[TRACK_CACHE]"
 _MEM: dict = {}  # key -> (groups, per, sides | None, trajectory name) · insertion/use order (LRU)
-_POSE_MEM: dict = {}  # [V054G_POSE_CACHE] key -> {bind.name: {body_pos, body_quat, root_pos, root_quat}}
+_POSE_MEM: dict = {}  # key -> {bind.name: {body_pos, body_quat, root_pos, root_quat}}
 _LAST_POSES: tuple | None = None  # (clip, n, poses_dict) for immediate consumers in same trajectory load
 MAX_KEEP = 16  # one trajectory ≈ 1 MB (steps x hand links x 3): room for one clip's original + variants
 
@@ -120,7 +120,7 @@ def track_points(
     return {"all": np.concatenate([H, ob]), "core": np.concatenate([Hc, ob]), "hand": Hc, "object": ob}, per
 
 
-def key(tf, st, clip: str, n: int, binds, hv: bool) -> str:
+def key(tf, st, clip: str, n: int, binds, hv: bool, *, _st_hash: str | None = None) -> str:
     import numpy as np
 
     sig = {
@@ -131,9 +131,10 @@ def key(tf, st, clip: str, n: int, binds, hv: bool) -> str:
         "ch": tf.meta["env"]["collect"]["channels"],
         "binds": [(b.name, b.kind, list(getattr(b.asset, "body_names", None) or [])) for b in binds],
     }
-    a = np.ascontiguousarray(st)
-    h = hashlib.sha1(f"{a.dtype}{a.shape}".encode() + a.tobytes()).hexdigest()
-    return h + ":" + hashlib.sha1(json.dumps(sig, sort_keys=True, default=str).encode()).hexdigest()
+    if _st_hash is None:
+        a = np.ascontiguousarray(st)
+        _st_hash = hashlib.sha1(f"{a.dtype}{a.shape}".encode() + a.tobytes()).hexdigest()
+    return _st_hash + ":" + hashlib.sha1(json.dumps(sig, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def _same(a, b) -> bool:
@@ -147,7 +148,7 @@ def tracked(tf, binds, write, n: int, sides: dict | None, st, clip: str) -> tupl
     filled in place. Also maintains _POSE_MEM & _LAST_POSES for rollout_overlap & build_swept."""
     global _LAST_POSES
     k = key(tf, st, clip, n, binds, sides is not None)
-    pk = key(tf, st, clip, n, binds, False)  # [V054G_POSE_KEY] hv-independent pose key
+    pk = k if sides is None else key(tf, st, clip, n, binds, False, _st_hash=k.split(":", 1)[0])
     got = _MEM.pop(k, None)
     if got is None:
         while len(_MEM) >= MAX_KEEP:
@@ -159,7 +160,6 @@ def tracked(tf, binds, write, n: int, sides: dict | None, st, clip: str) -> tupl
             _POSE_MEM.pop(next(iter(_POSE_MEM)))
         _POSE_MEM[pk] = poses
         _LAST_POSES = (clip, n, poses)
-        print(f"{MARK} fill · {clip} · steps {n} · key {k[:12]} · stored in this worker {len(_MEM)}", flush=True)
         return groups, per
     g0, p0, s0, _c = got
     pick = [0, n - 1]
@@ -211,5 +211,4 @@ def tracked(tf, binds, write, n: int, sides: dict | None, st, clip: str) -> tupl
         _LAST_POSES = None
     if sides is not None:
         sides.update(copy.deepcopy(s0))
-    print(f"{MARK} hit · {clip} · steps {n} · key {k[:12]} · checked {len(pick)} steps equal", flush=True)
     return copy.deepcopy(g0), copy.deepcopy(p0)

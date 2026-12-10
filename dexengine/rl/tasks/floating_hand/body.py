@@ -185,8 +185,6 @@ def require_no_arm_gains(given_flags, environ, ctx: str, actuator_keys=()) -> st
 #: head of the once-per-run reset line; the run checks of the E1-E3 jobs read it from the logs
 RESET_LINE = f"{MARK} reset applied:"
 
-_anchor_reset_stamp = anchor_reset_stamp  # the name before the split
-
 
 def reset_floating_hands_to_trajectory(env, env_ids) -> None:
     """Reset event: per hand, ROOT POSE = the reference wrist (the env's start frame) · root velocity 0.

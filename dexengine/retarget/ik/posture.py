@@ -188,38 +188,6 @@ class PosturePrior:
         )
 
     # --- per-step forces -----------------------------------------------------------------------------------------
-    def _phi(self, q: np.ndarray, j: FlexJoint) -> float:
-        return j.sign * (q[j.qadr] - j.neutral)
-
-    def _shaped_terms(self, q: np.ndarray, t: int, f: dict[int, float]) -> None:
-        """Synergy, mcp share, hyperextension, rest and abduction springs (all weighted by the contact weight)."""
-        for k, fg in enumerate(self.fingers):
-            w = self.weights[t, k]
-            p_mcp, p_pip, p_dip = self._phi(q, fg.mcp), self._phi(q, fg.pip), self._phi(q, fg.dip)
-            rho_dp = self.rho_dp if fg.has_dip else 1.0
-            if self.lam_syn > 0:
-                r1 = p_dip - rho_dp * p_pip
-                if self.one_sided:
-                    r1 = max(r1, 0.0)
-                f[fg.dip.dadr] += -self.lam_syn * w * r1 * fg.dip.sign
-                f[fg.pip.dadr] += self.lam_syn * w * rho_dp * r1 * fg.pip.sign
-            if self.lam_mcp > 0:
-                r2 = p_pip - self.rho_pm * p_mcp
-                if self.one_sided:
-                    r2 = max(r2, 0.0)
-                f[fg.pip.dadr] += -self.lam_mcp * w * r2 * fg.pip.sign
-                f[fg.mcp.dadr] += self.lam_mcp * w * self.rho_pm * r2 * fg.mcp.sign
-            if self.lam_hx > 0:
-                f[fg.pip.dadr] += -self.lam_hx * min(p_pip, 0.0) * fg.pip.sign
-                if fg.has_dip:
-                    f[fg.dip.dadr] += -self.lam_hx * min(p_dip, 0.0) * fg.dip.sign
-            if self.lam_rest > 0:
-                for j in [fg.mcp, fg.pip, fg.dip] if fg.has_dip else [fg.mcp, fg.pip]:
-                    f[j.dadr] += -self.lam_rest * w * (self._phi(q, j) - j.rest) * j.sign
-            if self.lam_abd > 0:
-                for j in fg.abd:
-                    f[j.dadr] += -self.lam_abd * w * (q[j.qadr] - j.neutral)
-
     def forces(self, q: np.ndarray, t: int, q_prev: np.ndarray | None) -> np.ndarray:
         """Force vector over `dof_adr` for the current configuration, frame `t` and the previous accepted frame."""
         out = np.zeros(self.dof_adr.size)

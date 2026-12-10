@@ -74,6 +74,10 @@ def metal0_prop(stage, root: str) -> str:
     c = shs[0].GetInput("Color").Get() if shs[0].GetInput("Color") else None
     tint = (c[0], c[1], c[2]) if c is not None else (1.0, 1.0, 1.0)
     mpath = Sdf.Path(f"/World/AugMaterials/look_metal0_{Path(root).name}")
+    from dexengine.record.looks import beautify as BT
+
+    if BT.enabled() and BT.is_dark_prop_tint(tint):
+        return BT.bind_warm_wood_prop(stage, prim, mpath)
     mat = UsdShade.Material.Define(stage, mpath)
     s = UsdShade.Shader.Define(stage, mpath.AppendChild("Shader"))
     s.SetSourceAsset("OmniPBR.mdl", "mdl")
@@ -102,7 +106,7 @@ def metal0_prop(stage, root: str) -> str:
 
 def exposure_s(ev: float) -> float:
     """Canonical exposure x 2^ev (s)."""
-    return LOOK.TONEMAP[EXPOSURE_KEY] * 2.0 ** float(ev)
+    return float(LOOK.active_tonemap()[EXPOSURE_KEY]) * 2.0 ** float(ev)
 
 
 def set_exposure(ev: float) -> float:

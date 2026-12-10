@@ -228,15 +228,9 @@ def counts(stmt: dict, size: dict) -> dict:
 
 def git_state() -> dict:
     """Commit, branch and dirty flag of the code tree."""
+    from dexengine.core.run_identity import git_state as _git_state
 
-    def g(*a):
-        return subprocess.run(["git", "-C", str(P.WT), *a], capture_output=True, text=True).stdout.strip()
-
-    return {
-        "commit": g("rev-parse", "HEAD"),
-        "branch": g("rev-parse", "--abbrev-ref", "HEAD"),
-        "dirty": bool(g("status", "--porcelain", "--untracked-files=no")),
-    }
+    return _git_state(P.WT, include_tree=False, timeout=None)
 
 
 def write_files_tsv(path: Path, stmt: dict, size: dict) -> None:

@@ -7,7 +7,7 @@ A launch is one run name plus a side (right|left = one hand, both = bimanual), t
   smoke   64-env 1-iteration boot check
   judge   fresh-process judge of one checkpoint (the paper's clip acceptance; `dexengine.rl.judge`)
   render  dump only: the frozen point of finished bimanual checkpoints (`render_ckpts`, read from `render_rundir`)
-          for a record session (or external closed-loop evaluation plugin)
+          for a record session (the E5 closed-loop evaluation, experiments.sim_eval)
   replay  dump only: the kinematic replay scene of each clip for the record render (scripts/stage4_record.py)
 The RL launcher starts no drawing process: render, replay and the one-hand judge's FROZEN_RENDER_OUT write dumps
 (DUMP_ONLY=1 or DRYRUN=1) that a record session replays (DRAW_MODES_DUMP_ONLY); started for real they die. Removed

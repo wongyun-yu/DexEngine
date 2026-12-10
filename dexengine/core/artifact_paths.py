@@ -411,8 +411,8 @@ def overlay_manifest_check(paths: list[str], root: str | None) -> str:
             "writes it for the overlays it bakes",
         }[rule]
         raise FileNotFoundError(f"[OVERLAY_MANIFEST] overlay manifest missing {mf} — {how}")
-    # [V054C_OV_CACHE] Cache manifest JSON & per-USD MD5 by (path, size, mtime_ns) in worker RAM
-    _mcache = globals().setdefault("_V054C_OV_MAN_CACHE", {})
+    # Cache manifest JSON & per-USD MD5 by (path, size, mtime_ns) in worker RAM
+    _mcache = globals().setdefault("_OV_MANIFEST_CACHE", {})
     _mst = os.stat(mf)
     _mk = (mf, _mst.st_size, _mst.st_mtime_ns)
     if _mk in _mcache:
@@ -424,7 +424,7 @@ def overlay_manifest_check(paths: list[str], root: str | None) -> str:
         if len(_mcache) > 8:
             _mcache.clear()
         _mcache[_mk] = (raw, man)
-    _fcache = globals().setdefault("_V054C_OV_MD5_CACHE", {})
+    _fcache = globals().setdefault("_OV_MD5_CACHE", {})
     bad = []
     for p in ovs:
         k = overlay_manifest_key(p)

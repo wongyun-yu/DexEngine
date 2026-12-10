@@ -48,7 +48,6 @@ MARKER = "[F0_SUMMARY]"
 
 #: File name rule (owned here only).
 _NAME_FMT = "f0_summary.{run_id}.json"
-NAME_GLOB = "f0_summary.*.json"
 
 #: Characters allowed in a run_id (safe in both file names and markers).
 _RUN_ID_OK = set("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_T")

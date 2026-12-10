@@ -50,6 +50,13 @@ def require_env_groups(cfg) -> None:
         scene.replicate_physics = False
 
 
+def can_use_groups(scene) -> bool:
+    """True when Isaac Lab builds per-env collision groups (non-replicated PostSpawnHookScene)."""
+    return bool(getattr(type(scene), "AUTHORS_ROBOT_OFF_GROUPS", False)) and not bool(
+        getattr(getattr(scene, "cfg", None), "replicate_physics", True)
+    )
+
+
 def plan(scene, env_root: str, roots: list) -> None:
     """Queue the robot-off roots of one env; a scene that cannot author groups before parsing fails."""
     if not getattr(type(scene), "AUTHORS_ROBOT_OFF_GROUPS", False):

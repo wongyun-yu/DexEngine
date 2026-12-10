@@ -32,6 +32,7 @@ finger_joint_names_right:
 - right_pinky_mcp_abd
 - right_pinky_pip
 - right_pinky_dip
+finger_joint_group_idx: [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]
 coupled_joint_names_right: []
 coupling_ratios: []
 coupling_source_idx: []

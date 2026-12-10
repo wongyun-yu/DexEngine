@@ -285,8 +285,9 @@ def rollout(a, cell: dict, vj: Path, d: Path, shadow: Path, launch_args=()) -> t
         raise SystemExit(f"{MARK} rollout failed: {rd}/session.log")
     log = (rd / "session.log").read_text(errors="replace")
     probs = REC.log_problems(log)
-    if f"dexengine.record.rollout.recorder.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)" not in log and f"collect_record.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)" not in log:
-        probs.append(f"keep cap marker 'collect_record.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)' missing")
+    keep_mark = f"dexengine.record.rollout.recorder.K_TOP → {AP.K_KEEP} (AUG_K_KEEP)"
+    if keep_mark not in log:
+        probs.append(f"keep cap marker '{keep_mark}' missing")
     if probs:
         raise SystemExit(f"{MARK} rollout record marker problems {probs}: {rd}/session.log")
     return V, spec, rd

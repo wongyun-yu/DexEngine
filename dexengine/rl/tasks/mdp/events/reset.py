@@ -12,7 +12,7 @@ from dexengine.rl.tasks import env_flags
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
-from dexengine.rl.tasks.mdp.events.reset_arm import reset_arm_to_trajectory  # noqa: F401
+from dexengine.rl.tasks.mdp.events.reset_arm import reset_arm_to_trajectory
 
 # Root orientation: y_180_x_m90 — matches the replay pipeline (Rule 13).
 # This compensates for the MJCF body quaternion lost during USD conversion.
@@ -51,8 +51,6 @@ def _can_coalesce_hand_arm(env, right_hand, rh_joint_ids, left_hand, lh_joint_id
     ih, ia = names.index("reset_hands"), names.index("reset_arm")
     if ih >= ia:
         return False
-    from dexengine.rl.tasks.mdp.events.reset_arm import reset_arm_to_trajectory  # noqa: PLC0415
-
     if cfgs[ia].func is not reset_arm_to_trajectory:
         return False
     for k in range(ih + 1, ia):

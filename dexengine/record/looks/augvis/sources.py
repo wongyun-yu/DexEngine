@@ -124,7 +124,7 @@ TINT_CLASS = {
 }
 # GSO selection rule: category exclusion · name-word exclusion · GSO_MAX spread evenly by name (refiltered by size
 # after download)
-GSO_CAT_EXCLUDE = frozenset({"Shoe", "Bag", "Hat", "Car Seat"})
+GSO_CAT_EXCLUDE = frozenset({"Shoe", "Bag", "Hat", "Car Seat", "Action Figures", "Toys", "Dollhouse"})
 GSO_WORD_EXCLUDE = frozenset(
     {
         "shoe",
@@ -151,6 +151,78 @@ GSO_WORD_EXCLUDE = frozenset(
         "hat",
         "cap",
         "seat",
+        # Miniature furniture / toys / figurines that look absurd on a manipulation tabletop
+        "sofa",
+        "couch",
+        "chair",
+        "bench",
+        "stool",
+        "bed",
+        "crib",
+        "dresser",
+        "cabinet",
+        "wardrobe",
+        "dollhouse",
+        "doll",
+        "figurine",
+        "figure",
+        "dinosaur",
+        "dino",
+        "horse",
+        "pony",
+        "turtle",
+        "frog",
+        "bear",
+        "rabbit",
+        "elephant",
+        "mario",
+        "tractor",
+        "truck",
+        "bus",
+        "train",
+        "airplane",
+        "helicopter",
+        "squirrel",
+        "bunny",
+        "cat",
+        "dog",
+        "giraffe",
+        "lion",
+        "penguin",
+        "owl",
+        "duck",
+        "bird",
+        "pig",
+        "cow",
+        "sheep",
+        "deer",
+        "fox",
+        "wolf",
+        "monkey",
+        "panda",
+        "whale",
+        "shark",
+        "fish",
+        "spider",
+        "bug",
+        "insect",
+        "statue",
+        "ornament",
+        "plush",
+        "stuffed",
+        "cartoon",
+        "toddler",
+        "baby",
+        "infant",
+        "rattle",
+        "fisher",
+        "vtech",
+        "playmobil",
+        "lego",
+        "duplo",
+        "melissa",
+        "toy",
+        "miniature",
     }
 )
 GSO_MAX = 120
@@ -244,7 +316,7 @@ ASSET_GEN = {
 }
 
 
-_V054C_ASSET_GEN_CACHE: dict = {}  # [V054C_ASSET_GEN_CACHE]
+_ASSET_GEN_CACHE: dict = {}
 
 
 def asset_gen_line(root) -> str:
@@ -261,7 +333,7 @@ def asset_gen_line(root) -> str:
     _st = _os.stat(sf)
     _use_cache = _os.environ.get("V05_CACHE_ASSET_GEN", "0") == "1"
     _ck = (str(r), _st.st_size, _st.st_mtime_ns, id(ASSET_GEN)) if _use_cache else None
-    _hit = _V054C_ASSET_GEN_CACHE.get(_ck) if _ck is not None else None
+    _hit = _ASSET_GEN_CACHE.get(_ck) if _ck is not None else None
     if _hit is not None:
         return _hit
     raw = sf.read_bytes()
@@ -276,7 +348,7 @@ def asset_gen_line(root) -> str:
     if got == want and not missing:
         _line = f"[AUG_VIS] assets canonical {ASSET_GEN['name']} · files {got['files']} · {got['bytes']:,} B · {root}"
         if _ck is not None:
-            _V054C_ASSET_GEN_CACHE[_ck] = _line
+            _ASSET_GEN_CACHE[_ck] = _line
         return _line
     raise SystemExit(
         f"[AUG_VIS] assets {root} are not the canonical {ASSET_GEN['name']}: {got} != {want}"

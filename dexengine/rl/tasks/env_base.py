@@ -423,7 +423,6 @@ class EvalEnv(ManagerBasedRLEnv):
                         break
                 except (AttributeError, IndexError, KeyError, RuntimeError, TypeError, ValueError) as _exc:
                     note_once("DEBUG_MARKERS left ee body", _exc)
-            print(f"[{type(self).__name__}] LEFT marker link7 idx = {self._debug_ee_idx_left}")
         left_robot = getattr(self, "_debug_left_robot", left_robot)
         if getattr(self, "_debug_ee_idx_left", None) is not None:
             try:

@@ -57,6 +57,7 @@ DZ_CELLS = {
     "grab": _THREE,
     "h2o": _THREE,
     "hot3d": _WIDE,
+    "capture_raw": _WIDE,  # the hot3d row (tabletop capture)
 }
 CELL_M = 0.035  # one dz cell (judge --dz-cells grid)
 SCENES = ("table", "aerial")
@@ -97,6 +98,7 @@ CENTER_SCENE: dict[str, tuple[float, float]] = {
     "hot3d": (-0.34, -0.02),
     "h2o": (-0.34, -0.02),
     "grab": (-0.34, -0.02),
+    "capture_raw": (-0.34, -0.02),  # the tabletop target shared by hot3d/h2o/grab
 }
 
 

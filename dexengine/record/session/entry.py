@@ -62,12 +62,16 @@ from dexengine.record.session.runner import (
 
 
 def _hook_gym(mod):
+    from dexengine.record.render import batched as BR
     from dexengine.record.render import cameras as CC
 
     _make = mod.make
 
     def _make_with_cameras(gym_id, *args, cfg=None, **kw):
         if cfg is not None:
+            if BR.batch_envs() > 1 and hasattr(cfg, "scene"):
+                cfg.scene.env_spacing = max(float(getattr(cfg.scene, "env_spacing", 2.0)), BR.BATCH_ENV_SPACING_M)
+                BR.install_origin_zero_hook()
             print(CC.add_collect_cameras(cfg), flush=True)
         return _make(gym_id, *args, cfg=cfg, **kw)
 

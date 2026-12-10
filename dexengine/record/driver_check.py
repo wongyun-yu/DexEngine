@@ -58,7 +58,7 @@ def tree_state(tree: Path) -> str:
     starts."""
     head = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"], capture_output=True, text=True)
     st = subprocess.run(
-        ["git", "-C", str(tree), "status", "--porcelain", "--", "scripts", "source", "pipeline"],
+        ["git", "-C", str(tree), "status", "--porcelain", "--", "scripts", "dexengine"],
         capture_output=True,
         text=True,
     )
@@ -114,7 +114,6 @@ def adopted(hand: str) -> set[tuple[str, str]]:
     not collected: collecting an old re-split piece (its replacement not yet trained; clip_deselect 'open_twin') would
     add the same motion twice once the replacement is trained (regeneration = a new generation; changes are not carried
     over). When the replacement is trained it enters as adopted ∧ canon."""
-    from dexengine.core import paths as P
     from dexengine.data import rules as RR
     from dexengine.placement import train_ready_util as TRU
 

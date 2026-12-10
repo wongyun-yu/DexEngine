@@ -142,7 +142,7 @@ class _Run:
         if pm is None or pm["body_pos"] is None or pm["body_quat"] is None:
             return None
         li, rel_T = rig.rel["collect_ego_left"]
-        R = rig._v054e_quat_to_mat(pm["body_quat"][t, li])
+        R = rig.quat_to_mat(pm["body_quat"][t, li])
         return pm["body_pos"][t, li] + R @ np.asarray(rel_T[:3, 3], dtype=np.float64)
 
     def _stamp_swept_steps(self, sw, n_steps: int, arts, pairs, orad) -> None:
@@ -246,7 +246,7 @@ class _Run:
             masks = {}
             import os as _os
 
-            _hid_n = int(_os.environ.get("V05_MEASURE_DEPTH_RENDERS", "2") or str(WARM))  # [V054G_FAST_DEPTH_MASK]
+            _hid_n = int(_os.environ.get("V05_MEASURE_DEPTH_RENDERS", "2") or str(WARM))
             for nm, paths in (("om", self.obj_paths), ("rm", self.robot_paths)):
                 for p in paths:
                     UsdGeom.Imageable(stage.GetPrimAtPath(p)).MakeInvisible()
@@ -330,9 +330,20 @@ class _Run:
         placed, dropped = (
             SW.place_distractors(self.stage, spec, self.ctx, self.man, self.root) if not self.aerial else ([], [])
         )
+        from dexengine.record.render import batched as BR
+
+        if not self.aerial and BR.batched_env_count(self.stage) > 1:
+            BR.mirror_distractors(self.stage)
         oc = spec.get("obj_color")  # flat colour object look (default none = nothing below this line)
+        if oc is None and not getattr(self, "_v06_obj_beautified", False):
+            from dexengine.record.looks import beautify as BT
+
+            if BT.enabled():
+                b_roots = BR.expand_env_roots(self.stage, self.paint_roots())
+                BT.beautify_untextured_objects(self.stage, b_roots, prefix="augvis_v06_obj")
+                self._v06_obj_beautified = True
         if oc is not None or getattr(self, "_obj_painted", False):
-            roots = self.print_split(spec)[0]
+            roots = BR.expand_env_roots(self.stage, self.print_split(spec)[0])
             r = (
                 SC.paint_objects(
                     self.stage, roots, oc, str(spec.get("name", "x")).replace("-", "_"), rough=spec.get("obj_rough")
@@ -349,7 +360,7 @@ class _Run:
             )
         ot = spec.get("obj_tint")  # original texture of the print look (default none = nothing below this line)
         if ot is not None or getattr(self, "_obj_tinted", False):
-            roots = self.print_split(spec)[0]
+            roots = BR.expand_env_roots(self.stage, self.print_split(spec)[0])
             # a clip with all roots removed = restore only
             r = SC.tint_objects(self.stage, roots, ot if roots or not spec.get("obj_keep") else None)
             self._obj_tinted = ot is not None

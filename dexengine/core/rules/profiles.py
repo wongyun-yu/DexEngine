@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from dexengine.core import paths as _paths_mod
 from dexengine.core.rules.source import _paths
 
-ALL = ("taco", "grab", "h2o", "hocap", "hot3d", "oakink2", "dexcanvas", "hrdexdb", "arctic")
+ALL = ("taco", "grab", "h2o", "hocap", "hot3d", "oakink2", "dexcanvas", "hrdexdb", "arctic", "capture_raw")
 
 
 def campaign_excluded() -> dict[str, str]:
@@ -153,6 +153,7 @@ DATASET_PROFILE = _with_workspace(
             variant="_artic",
             note="articulated (1 hinge) + no desk. On the rigid path (_aerial) the bake fails with OD-6",
         ),
+        "capture_raw": Profile(("bimanual", "right", "left"), "table", note="video front-end clips (raw-v1)"),
     }
 )
 

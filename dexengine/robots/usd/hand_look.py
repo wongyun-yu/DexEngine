@@ -20,6 +20,7 @@ import argparse
 import dataclasses
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 from pxr import Gf, Pcp, Sdf, Usd, UsdGeom, UsdShade
@@ -50,7 +51,11 @@ def look_for(arm: str, hand: str):
     if look is None:
         return None
     ee = re.escape(ee_link(arm))
-    return dataclasses.replace(look, rules=tuple((lre.replace(HL.EE_TOKEN, ee), m, p) for lre, m, p in look.rules))
+    out = []
+    for r in look.rules:
+        lre, mre, mesh_re, paint = HL.unpack_rule(r)
+        out.append((lre.replace(HL.EE_TOKEN, ee), mre, mesh_re, paint))
+    return dataclasses.replace(look, rules=tuple(out))
 
 
 def _in_scope(link: str, ee: str) -> tuple[bool, bool]:
@@ -58,9 +63,20 @@ def _in_scope(link: str, ee: str) -> tuple[bool, bool]:
     return link.startswith("{side}_"), link == ee
 
 
+def _mesh_name_of(u: Usd.Prim) -> str:
+    """Visual part name under `.../visuals/<part>/...` (or the Mesh prim name when absent), side-stripped."""
+    p = u.GetParent() if u.IsA(UsdGeom.Subset) else u
+    seg = str(p.GetPath()).split("/")
+    if "visuals" in seg:
+        idx = seg.index("visuals") + 1
+        if idx < len(seg):
+            return side_free(seg[idx])
+    return side_free(p.GetName())
+
+
 def _units(stage, ee: str):
     """The visual units of the hand (meshes and GeomSubsets with a binding):
-    (prim, side-stripped link, bound material name, material, its binding relationship)."""
+    (prim, side-stripped link, bound material name, material, its binding relationship, side-stripped mesh name)."""
     for p in stage.Traverse(Usd.TraverseInstanceProxies()):
         if not p.IsA(UsdGeom.Mesh) or "collision" in str(p.GetPath()).lower():
             continue
@@ -78,24 +94,25 @@ def _units(stage, ee: str):
         ]
         for u in units:
             m, rel = UsdShade.MaterialBindingAPI(u).ComputeBoundMaterial()
-            yield u, link, (m.GetPrim().GetName() if m else ""), m, rel
+            yield u, link, (m.GetPrim().GetName() if m else ""), m, rel, _mesh_name_of(u)
 
 
-def _rule(look, link: str, mat: str) -> int | None:
-    for i, (lre, mre, _paint) in enumerate(look.rules):
-        if re.fullmatch(lre, link) and re.fullmatch(mre, mat):
+def _rule(look, link: str, mat: str, mesh: str = "") -> int | None:
+    for i, r in enumerate(look.rules):
+        lre, mre, mesh_re, _paint = HL.unpack_rule(r)
+        if re.fullmatch(lre, link) and re.fullmatch(mre, mat) and re.fullmatch(mesh_re, mesh):
             return i
     return None
 
 
-def _rule_of(look, hand: str, link: str, mname: str) -> int | None:
+def _rule_of(look, hand: str, link: str, mname: str, mesh: str = "") -> int | None:
     """The oracle's rule number: i for an already painted material (hand_look_<hand>_<i>; None when the declaration
     has no such number), otherwise _rule."""
     own = f"hand_look_{hand}_"
     if mname.startswith(own):
         i = int(mname[len(own) :])
         return i if 0 <= i < len(look.rules) else None
-    return _rule(look, link, mname)
+    return _rule(look, link, mname, mesh)
 
 
 def _source(stage, p):
@@ -118,16 +135,63 @@ def _source(stage, p):
     return p
 
 
+def _pbr_tex_paths(stage, name: str, paint) -> tuple[str, str, str]:
+    """Generate deterministic tileable 3-channel PBR maps (`albedo`, `rough`, `normal`) next to USD or in tmp cache."""
+    from dexengine.record.looks import pbr_tex as PT  # noqa: PLC0415
+
+    rp = stage.GetRootLayer().realPath
+    if rp:
+        tex_dir = Path(rp).parent / "textures"
+        use_rel = True
+    else:
+        tex_dir = Path(tempfile.gettempdir()) / "dexengine_hand_look_textures"
+        use_rel = False
+    pat = getattr(paint, "pattern", "beadblast")
+    grain_scale = max(0.5, float(getattr(paint, "micro_grain", 0.05)) / 0.05)
+    maps = PT.generate_pbr_maps(
+        tex_dir,
+        name,
+        pattern=pat,
+        diffuse_lin=paint.diffuse,
+        roughness=paint.roughness,
+        grain=grain_scale,
+    )
+    if use_rel:
+        return (
+            f"./textures/{maps['albedo'].name}",
+            f"./textures/{maps['rough'].name}",
+            f"./textures/{maps['normal'].name}",
+        )
+    return str(maps["albedo"]), str(maps["rough"]), str(maps["normal"])
+
+
 def _material(stage, scope: Sdf.Path, name: str, paint) -> UsdShade.Material:
     mat = UsdShade.Material.Define(stage, scope.AppendChild(name))
     sh = UsdShade.Shader.Define(stage, mat.GetPath().AppendChild("Shader"))
     sh.SetSourceAsset("OmniPBR.mdl", "mdl")
     sh.SetSourceAssetSubIdentifier("OmniPBR", "mdl")
-    sh.CreateInput("diffuse_color_constant", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*paint.diffuse))
-    sh.CreateInput("metallic_constant", Sdf.ValueTypeNames.Float).Set(float(paint.metallic))
-    sh.CreateInput("reflection_roughness_constant", Sdf.ValueTypeNames.Float).Set(float(paint.roughness))
-    if paint.specular is not None:
-        sh.CreateInput("specular_level", Sdf.ValueTypeNames.Float).Set(float(paint.specular))
+    if getattr(paint, "micro_grain", 0.0) > 0.0:
+        from dexengine.record.looks import pbr_tex as PT  # noqa: PLC0415
+
+        alb_p, rgh_p, nrm_p = _pbr_tex_paths(stage, name, paint)
+        PT.bind_triplanar_pbr_inputs(
+            sh,
+            diffuse_lin=paint.diffuse,
+            metallic=paint.metallic,
+            roughness=paint.roughness,
+            specular=paint.specular,
+            albedo_path=alb_p,
+            rough_path=rgh_p,
+            normal_path=nrm_p,
+            tex_scale=float(getattr(paint, "tex_scale", 38.0)),
+            bump_factor=0.65,
+        )
+    else:
+        sh.CreateInput("diffuse_color_constant", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*paint.diffuse))
+        sh.CreateInput("metallic_constant", Sdf.ValueTypeNames.Float).Set(float(paint.metallic))
+        sh.CreateInput("reflection_roughness_constant", Sdf.ValueTypeNames.Float).Set(float(paint.roughness))
+        if paint.specular is not None:
+            sh.CreateInput("specular_level", Sdf.ValueTypeNames.Float).Set(float(paint.specular))
     out = sh.CreateOutput("out", Sdf.ValueTypeNames.Token)
     for o in (mat.CreateSurfaceOutput("mdl"), mat.CreateDisplacementOutput("mdl"), mat.CreateVolumeOutput("mdl")):
         o.ConnectToSource(out)
@@ -145,15 +209,16 @@ def apply(stage, arm: str, hand: str) -> list[str]:
     plan: dict[int, list] = {}
     bad = []
     ee = ee_link(arm)
-    for u, link, mname, _m, rel in _units(stage, ee):
+    for u, link, mname, _m, rel, mesh_name in _units(stage, ee):
         i = _rule(
-            look, link, mname
+            look, link, mname, mesh_name
         )  # paint only an unpainted body (render_body's copy of the source) — by the rule regex
         if i is None:
             if _in_scope(link, ee)[0]:
-                bad.append(f"{link}:{mname or '(no material)'}")
+                bad.append(f"{link}/{mesh_name}:{mname or '(no material)'}")
             continue
-        if look.rules[i][2] is None:
+        paint = HL.unpack_rule(look.rules[i])[3]
+        if paint is None:
             continue
         # re-bind the prim that actually decides the binding (possibly an ancestor's strongerThanDescendants binding)
         # with the same strength
@@ -173,7 +238,7 @@ def apply(stage, arm: str, hand: str) -> list[str]:
         )
     lines = []
     for i, srcs in sorted(plan.items()):
-        paint = look.rules[i][2]
+        _, mre, mesh_re, paint = HL.unpack_rule(look.rules[i])
         mat = _material(stage, stage.GetDefaultPrim().GetPath().AppendChild("Looks"), f"hand_look_{hand}_{i}", paint)
         uniq = {str(s.GetPath()): s for s in srcs}
         for k, s in uniq.items():
@@ -185,8 +250,8 @@ def apply(stage, arm: str, hand: str) -> list[str]:
             else:
                 UsdShade.MaterialBindingAPI(s).Bind(mat)
         lines.append(
-            f"{TAG} {hand} rule {i} {look.rules[i][1]!r} → colour {paint.diffuse} metallic {paint.metallic} "
-            f"roughness {paint.roughness} · units {len(srcs)} · re-bound sources {len(uniq)}"
+            f"{TAG} {hand} rule {i} {mre!r}/{mesh_re!r} → colour {paint.diffuse} metallic {paint.metallic} "
+            f"roughness {paint.roughness} grain {paint.micro_grain} · units {len(srcs)} · re-bound sources {len(uniq)}"
         )
     if not plan:
         raise SystemExit(
@@ -209,8 +274,11 @@ def _shader_vals(m):
                 _input_value(s, "metallic_constant"),
                 _input_value(s, "reflection_roughness_constant"),
                 _input_value(s, "specular_level"),
+                _input_value(s, "diffuse_texture"),
+                _input_value(s, "reflectionroughness_texture"),
+                _input_value(s, "normalmap_texture"),
             )
-    return None, None, None, None
+    return None, None, None, None, None, None, None
 
 
 def problems(stage, arm: str, hand: str) -> list[str]:
@@ -218,17 +286,18 @@ def problems(stage, arm: str, hand: str) -> list[str]:
     if look is None:
         return []
     bad, n, ee = [], 0, ee_link(arm)
-    for _u, link, mname, m, _rel in _units(stage, ee):
-        i = _rule_of(look, hand, link, mname)
+    for _u, link, mname, m, _rel, mesh_name in _units(stage, ee):
+        i = _rule_of(look, hand, link, mname, mesh_name)
         if i is None:
             if _in_scope(link, ee)[0]:
-                bad.append(f"{link}:{mname or '(no material)'} no rule")
+                bad.append(f"{link}/{mesh_name}:{mname or '(no material)'} no rule")
             continue
-        paint = look.rules[i][2]
+        paint = HL.unpack_rule(look.rules[i])[3]
         if paint is None:
             continue
         n += 1
-        c, mt, r, sp = _shader_vals(m) if m else (None, None, None, None)
+        c, mt, r, sp, dtex, rtex, ntex = _shader_vals(m) if m else (None,) * 7
+        has_maps = bool(dtex and str(dtex.path) and rtex and str(rtex.path) and ntex and str(ntex.path))
         ok = (
             c is not None
             and max(abs(float(a) - b) for a, b in zip(c, paint.diffuse, strict=False)) <= TOL
@@ -237,9 +306,10 @@ def problems(stage, arm: str, hand: str) -> list[str]:
             and r is not None
             and abs(float(r) - paint.roughness) <= TOL
             and (paint.specular is None or (sp is not None and abs(float(sp) - paint.specular) <= TOL))
+            and (paint.micro_grain <= 0.0 or has_maps)
         )
         if not ok:
-            bad.append(f"{link}:{mname} paint {c},{mt},{r},{sp} ≠ declared {paint}")
+            bad.append(f"{link}/{mesh_name}:{mname} paint {c},{mt},{r},{sp},maps={has_maps} ≠ declared {paint}")
     if n == 0:
         bad.append("0 meshes matched by a paint rule")
     return bad

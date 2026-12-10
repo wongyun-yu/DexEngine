@@ -160,7 +160,7 @@ class _TokenTrunk(nn.Module):
 
 
 def _trunk_update_path(trunk, obs):
-    """The gradient-computing trunk call: bf16 autocast + packed single-bmm tokenizer, output cast back to FP32."""
+    """Compiled bf16 trunk call (update & rollout/eval): packed single-bmm tokenizer, output cast back to FP32."""
     with torch.autocast("cuda", dtype=torch.bfloat16):
         w_pad, b_tot = trunk._packed_embed_grad()
         return trunk._trunk_fast(obs, w_pad, b_tot).float()
@@ -186,17 +186,10 @@ def _trunk_infer_eager_bf16(trunk: _TokenTrunk, obs: torch.Tensor) -> torch.Tens
         return trunk.ln_f(x).mean(dim=1).float()
 
 
-def _trunk_infer_path(trunk, obs):
-    """Compiled bf16 rollout/eval path reading live embedding params (immune to fused-Adam _version invariance)."""
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        w_pad, b_tot = trunk._packed_embed_grad()
-        return trunk._trunk_fast(obs, w_pad, b_tot).float()
-
-
 # Compiled as module-level functions, not instance attributes, so state_dict and deepcopy are unaffected.
 # Use default inductor mode (no mode="reduce-overhead" / CUDA graphs, which conflict with PhysX/Isaac Sim CUDA state).
 _trunk_update = torch.compile(_trunk_update_path)
-_trunk_infer = torch.compile(_trunk_infer_path, dynamic=True)
+_trunk_infer = torch.compile(_trunk_update_path, dynamic=True)
 
 
 class TokenResidualPolicy(GaussianMixin, Model):

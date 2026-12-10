@@ -212,16 +212,11 @@ def overhang_log_problems(text: str) -> list[str]:
     return [] if has else [f"overhang marker '{OVERHANG_MARK} on' missing"]
 
 
-if TYPE_CHECKING:
-    import numpy as np
-
-
 class RobotPtsError(RuntimeError):
     """Robot surface samples cannot be made."""
 
 
-_V054G_MESH_SAMPLE_CACHE: dict = {}  # [V054G_ROBOT_PTS_CACHE]
-_V054G_ROBOT_PTS_CACHE: dict = {}
+_MESH_SAMPLE_CACHE: dict = {}
 
 
 def _body_samples(body, xc, inv, sample_m):
@@ -262,7 +257,7 @@ def _body_samples(body, xc, inv, sample_m):
             h.update(np.ascontiguousarray(idx).tobytes())
             h.update(np.ascontiguousarray(M).tobytes())
             mkey = (h.digest(), float(sample_m))
-            hit = _V054G_MESH_SAMPLE_CACHE.get(mkey)
+            hit = _MESH_SAMPLE_CACHE.get(mkey)
             if hit is not None:
                 pts.append(hit)
                 continue
@@ -274,9 +269,9 @@ def _body_samples(body, xc, inv, sample_m):
             s += c
         arr = RH.mesh_samples(Vb, np.asarray(F, dtype=int), sample_m)
         if mkey is not None:
-            if len(_V054G_MESH_SAMPLE_CACHE) > 512:
-                _V054G_MESH_SAMPLE_CACHE.clear()
-            _V054G_MESH_SAMPLE_CACHE[mkey] = arr
+            if len(_MESH_SAMPLE_CACHE) > 512:
+                _MESH_SAMPLE_CACHE.clear()
+            _MESH_SAMPLE_CACHE[mkey] = arr
         pts.append(arr)
     return pts
 
@@ -293,22 +288,9 @@ def robot_local_points(raw_env, binds, sample_m: float, prim_path, select=None, 
     import omni.usd
     from pxr import Usd, UsdGeom, UsdPhysics
 
-    use_rcache = False  # exact per-mesh M.tobytes() cache only
-    if use_rcache:
-        rb = [b for b in binds if b.kind == "artic" and not b.name.startswith("object")]
-        rkey = (
-            tuple((b.name, prim_path(raw_env, b.name), tuple(b.asset.body_names)) for b in rb),
-            float(sample_m),
-        )
-        rhit = _V054G_ROBOT_PTS_CACHE.get(rkey)
-        if rhit is not None:
-            by_nm = {b.name: b.asset for b in rb}
-            return [(by_nm[nm], bi, arr) for nm, bi, arr in rhit]
-
     stage = omni.usd.get_context().get_stage()
     xc = UsdGeom.XformCache()
     out = []
-    cache_rows = []
     for b in binds:
         if not (select(b) if select is not None else (b.kind == "artic" and not b.name.startswith("object"))):
             continue
@@ -328,16 +310,9 @@ def robot_local_points(raw_env, binds, sample_m: float, prim_path, select=None, 
             inv = xc.GetLocalToWorldTransform(body).GetInverse()
             pts = _body_samples(body, xc, inv, sample_m)
             if pts:
-                arr = np.concatenate(pts)
-                out.append((a, bi, arr))
-                if use_rcache:
-                    cache_rows.append((b.name, bi, arr))
+                out.append((a, bi, np.concatenate(pts)))
     if not out and require:
         raise RobotPtsError("0 robot render mesh samples: the rollout overlap cannot be measured")
-    if use_rcache and cache_rows:
-        if len(_V054G_ROBOT_PTS_CACHE) > 8:
-            _V054G_ROBOT_PTS_CACHE.clear()
-        _V054G_ROBOT_PTS_CACHE[rkey] = cache_rows
     return out
 
 

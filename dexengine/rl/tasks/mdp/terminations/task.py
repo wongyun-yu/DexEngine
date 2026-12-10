@@ -204,7 +204,11 @@ class ObjectTrackingExceeded(ManagerTermBase):
                 cos_thr = 2.0
             else:
                 cos_thr = math.cos(0.5 * effective_rot_thresh)
-            pos_ok = (d_pos_sq <= pos_thr_sq) if effective_pos_thresh >= 0.0 else torch.zeros_like(d_pos_sq, dtype=torch.bool)
+            pos_ok = (
+                (d_pos_sq <= pos_thr_sq)
+                if effective_pos_thresh >= 0.0
+                else torch.zeros_like(d_pos_sq, dtype=torch.bool)
+            )
             rot_ok = dot >= cos_thr
             _lag_matched = (pos_ok & rot_ok).any(dim=1)
             pos_exceeded = (
@@ -285,36 +289,6 @@ class ObjectTrackingExceeded(ManagerTermBase):
         # DONE=1 is the termination frame; its pos_exc/rot_exc says whether pos or rot fired.
         if env_flags.get("DEXENGINE_OBJTRACK_DEBUG") == "1":
             _dbg_n = 4  # env 0..3 (env index = clip index in multi-object runs)
-            # once: which asset really stands under the object prim of env0..N (the USD truth)
-            if not getattr(env, f"_dbg_prim_dumped_{self._side}", False):
-                setattr(env, f"_dbg_prim_dumped_{self._side}", True)
-                try:
-                    _stage = env.scene.stage
-                    _ename = "object_left" if self._side == "left" else "object_right"
-                    _tmpl = env.scene[_ename].cfg.prim_path if _ename in env.scene.keys() else None  # noqa: SIM118  — InteractiveScene has no __contains__
-                    for _e in range(min(_dbg_n, env.num_envs)):
-                        _pp = str(_tmpl).replace("env_.*", f"env_{_e}") if _tmpl else f"/World/envs/env_{_e}/Object"
-                        _prim = _stage.GetPrimAtPath(_pp)
-                        _kids = [c.GetName() for c in _prim.GetChildren()][:4] if _prim else "(none)"
-                        _refs = []
-                        if _prim:
-                            from pxr import Usd as _U
-
-                            for _c in _U.PrimRange(_prim):
-                                _pl = _c.GetPrimStack()
-                                for _sp in _pl:
-                                    _idp = _sp.layer.identifier
-                                    if "objects_taco" in _idp:
-                                        _tok = _idp.split("objects_taco/")[-1].split("/")[0]
-                                        if _tok not in _refs:
-                                            _refs.append(_tok)
-                                if len(_refs) >= 2:
-                                    break
-                        print(
-                            f"[PRIM_DBG] side={self._side} env={_e} path={_pp} kids={_kids} obj_usd={_refs}", flush=True
-                        )
-                except Exception as _pe:  # noqa: BLE001 — debug print only
-                    print(f"[PRIM_DBG] side={self._side} failed: {_pe}", flush=True)
             # env 0..3 + side label + clip assignment, to tell apart the (env, side) pattern of a bimanual multi-clip
             # t=0 contamination. Diagnostic only: no behaviour change.
             _tm = getattr(env, "_trajectory_manager", None) or getattr(env, "trajectory_manager", None)

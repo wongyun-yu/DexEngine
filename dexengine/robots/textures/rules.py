@@ -260,7 +260,6 @@ SRC_RAW = "original_reintake"  # original distribution texture (H2O, ARCTIC = ra
 SRC_VIDEO = "video_projection"  # original multi-view video projected onto our UV (TACO: 12 views, pose, masks)
 SRC_GEN = "generated"  # generative model (name / photo conditioned); may not match the real colour
 SRC_UNIFORM = "uniform"  # uniform colour (value per object: textures.colors.object_color)
-TEX_SOURCES = (SRC_MESH, SRC_RAW, SRC_VIDEO, SRC_GEN, SRC_UNIFORM)
 #: Pack status words (tables, overlay records).
 OK_PACK = {
     SRC_RAW: "applied(raw·rebake)",

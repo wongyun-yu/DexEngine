@@ -50,7 +50,24 @@ from dexengine.core.mounts import MOUNT_REGISTRY
 from dexengine.core.repo import FULL_ROBOT_URDF_DIR, REPO_ROOT
 from dexengine.rl.tasks.scene.split_artic import split_urdf_pair, split_usd_pair
 from dexengine.robots import derived_usd
-from dexengine.robots.bake_meta import bake_meta_file, baked_urdf_path  # noqa: F401 — re-exported
+
+
+def bake_meta_file(usd_path: str) -> pathlib.Path:
+    """The bake metadata Isaac's UrdfConverter leaves next to the USD (``config.yaml``).
+    Readers: ``baked_urdf_path`` (generation check · head camera) and ``dexengine/placement/bundle/run_inputs.py``."""
+    return pathlib.Path(usd_path).parent / "config.yaml"
+
+
+def baked_urdf_path(usd_path) -> pathlib.Path | None:
+    """The URDF the USD was baked from (absolute, as the converter recorded it), read from ``config.yaml``."""
+    cfg = bake_meta_file(usd_path)
+    try:
+        for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("asset_path:"):
+                return pathlib.Path(line.split(":", 1)[1].strip())
+    except OSError:
+        return None
+    return None
 
 #: Robot USD cache root (untracked ``data/usd_cache``) — under the data root (``layout.data_root``: env
 #: DEXENGINE_MAIN_ROOT), so a code-only worktree reads the main checkout's cache; without one, under this checkout.

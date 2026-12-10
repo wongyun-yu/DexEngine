@@ -24,8 +24,6 @@ MAX_DEPENETRATION_VELOCITY = 5.0  # ManipTrans value; robot and objects use the 
 GROUND_FRICTION = 0.1  # ManipTrans value
 
 # ---------------------------------------------------------------- finger joints (common physics)
-FINGER_EFFORT = 1.0  # N*m
-FINGER_VELOCITY = 2.0  # rad/s
 FINGER_ARMATURE = 0.01  # sim rotor inertia
 
 # Mimic joints are a solver constraint (PhysxMimicJointAPI), not PD.

@@ -7,8 +7,8 @@ support stays on, nothing crosses envs).
 
 Why collision groups instead of FilteredPairs: in PhysX 5 GPU simulation, `FilteredPairsAPI` targeting dynamic main
 objects allocates ~365 KiB per pair in GPU narrowphase memory — on heavy multi-slot bundles (e.g. oakink2, 4096 envs,
-K=3), authoring FilteredPairs on extra slots pushed peak VRAM past 31.3 GiB (OOM on 32 GiB GPUs), whereas collision groups
-drop the exact same scene to ~22 GiB with zero FilteredPairs on extra slots.
+K=3), authoring FilteredPairs on extra slots pushed peak VRAM past 31.3 GiB (OOM on 32 GiB GPUs), whereas collision
+groups drop the exact same scene to ~22 GiB with zero FilteredPairs on extra slots.
 
 Timing: planned in `collision_extra_slots` before parsing (`plan`), authored in `PostSpawnHookScene.filter_collisions`
 right after `collision_groups` and `collision_dyn_pairs` (`author_pending`), checked at POSTINIT (`assert_done`).
@@ -28,11 +28,7 @@ BOTH_OFF_GROUP = "both_off"
 MARK = "[OBJ_OFF_GROUPS]"
 
 
-def can_use_groups(scene) -> bool:
-    """True when Isaac Lab builds per-env collision groups (non-replicated PostSpawnHookScene)."""
-    return bool(getattr(type(scene), "AUTHORS_ROBOT_OFF_GROUPS", False)) and not bool(
-        getattr(getattr(scene, "cfg", None), "replicate_physics", True)
-    )
+can_use_groups = CG.can_use_groups
 
 
 def plan(scene, env_root: str, slots: list[str], main_objs: list[str]) -> None:

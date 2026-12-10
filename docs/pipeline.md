@@ -300,14 +300,19 @@ bash scripts/stage2_ground.sh --arm <arm> --hand <hand> --dataset <ds> --emb <em
      the `assets` tool). The canonical look is look D (`dexengine.record.looks.look_d`: room, lights, exposure,
      materials, props). It is part of every scene: the env applies it once the scene is built and before physics
      starts (`dexengine.rl.env_setup.scene_look`), in training and judging too, and it carries no physics. The switch
-     `look_train_lite` lets training and judge processes leave out its visual-only parts (default off); replay,
-     record and render always use the full look. A frame guard (`dexengine.record.looks.look_guard`) kills any frame
+     `look_train_lite` lets training and judge processes leave out its visual-only parts (default on in
+     `configs/rl/recipe.yaml`); replay, record and render always use the full look. A frame guard (`dexengine.record.looks.look_guard`) kills any frame
      writer that runs without the full look. The record render is the only producer of robot videos. The trainer hands its
      built env to the record session's render function through one seam (`dexengine.rl.session_render`, trainer flag
      `--record_session`); it draws nothing itself. The removed RL renderers' inputs (`--render_per_clip_videos`,
      `--video`, the `--videos_*` flags, `DEXENGINE_TRAJ_RENDER`, `DEXENGINE_AUG_*`, …; list in
      `dexengine.rl.render_removed`) die with a pointer here.
   5. Storing a LeRobot v2.1 piece (`dexengine.record.store`).
+- **`decoupled`** and **`preflight`** (`v0.6`). `decoupled` (`dexengine.record.pipeline.decoupled`) runs CPU prep/aug
+  and GPU render workers independently over an atomic `StageQueue` with `ResourceGate`, `ProgressWatchdog`, and v0.6
+  GPU render defaults (`V05_TILED_CAMERA=1`, `V05_BATCH_ENVS=4`, `V05_NVENC=1`, `V05_DEPTH_ZSTD_LEVEL=6`,
+  `V06_BEAUTIFY=1`). `preflight` (`dexengine.record.pipeline.preflight`) verifies `user_holds.tsv`, canonical tree
+  paths, symlinks, `augvis_v2` manifests, and RL owner checkpoints before scaling out.
 - **Render-only object index.** The render also shows the objects of the original capture scene that the tree does
   not hold, listed per dataset in `data/<ds>/render_only/` (index and clip files). This index is not shipped: `drive`
   (before its workers) and `bundle` (before stage 1 of a run that renders) build it for the whole dataset when it is

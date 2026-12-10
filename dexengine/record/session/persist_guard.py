@@ -32,26 +32,34 @@ def _reaper(sh: str) -> None:
 
 
 def arm_kill(after_s: float, why: str) -> None:
-    """KILL this process if it is still alive after after_s (one marker line)."""
+    """KILL this process if it is still alive after after_s (one marker line).
+
+    Ignores SIGPIPE and decouples the log echo from ``kill -9`` so a closed stdout pipe cannot abort the reaper."""
     me = os.getpid()
     _reaper(
-        f"sleep {after_s}; kill -0 {me} 2>/dev/null && "
-        f'echo "{PERSIST_MARK} {why} over {after_s} s: hard exit (KILL)" '
-        f"&& kill -9 {me}"
+        f"trap '' PIPE; sleep {after_s}; "
+        f"if kill -0 {me} 2>/dev/null; then "
+        f'(echo "{PERSIST_MARK} {why} over {after_s} s: hard exit (KILL)" 2>/dev/null || true); '
+        f"kill -9 {me} 2>/dev/null || true; fi"
     )
 
 
 def watch_owner(owner: int) -> None:
-    """KILL this worker when the owner pid dies, also mid-job or hung after a failure (the idle polling of
-    persist_kit._q_jobs sees the owner only between jobs; in that gap a worker whose owner and queue were gone held
-    its GPU until SERVER_TIMEOUT_S; test T1). owner 0 = no owner: no watch."""
+    """KILL this worker when the owner pid dies or becomes a zombie, also mid-job or hung after a failure (the idle
+    polling of persist_kit._q_jobs sees the owner only between jobs; in that gap a worker whose owner and queue were
+    gone held its GPU until SERVER_TIMEOUT_S; test T1). owner 0 = no owner: no watch."""
     if owner <= 0:
         return
     me = os.getpid()
     _reaper(
-        f"while kill -0 {owner} 2>/dev/null && kill -0 {me} 2>/dev/null; do sleep {OWNER_POLL_S}; done; "
-        f'kill -0 {me} 2>/dev/null && echo "{PERSIST_MARK} owner {owner} died: worker {me} hard exit (KILL)" '
-        f"&& kill -9 {me}"
+        "trap '' PIPE; "
+        f"while kill -0 {owner} 2>/dev/null && kill -0 {me} 2>/dev/null; do "
+        f"st=$(awk '{{print $3}}' /proc/{owner}/stat 2>/dev/null || true); "
+        f'[ "$st" = "Z" ] && break; '
+        f"sleep {OWNER_POLL_S}; done; "
+        f"if kill -0 {me} 2>/dev/null; then "
+        f'(echo "{PERSIST_MARK} owner {owner} died: worker {me} hard exit (KILL)" 2>/dev/null || true); '
+        f"kill -9 {me} 2>/dev/null || true; fi"
     )
 
 

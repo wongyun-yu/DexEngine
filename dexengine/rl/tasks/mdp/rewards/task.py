@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from isaaclab.managers import RewardTermCfg
+from isaaclab.managers import ManagerTermBase, RewardTermCfg
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
@@ -121,6 +121,163 @@ def residual_action_rate(env, side: str = "right", dims: tuple = (0, 6)):
     p = am.prev_action[:, off + dims[0] : off + dims[1]]
     d = a - p
     return -(d * d).sum(dim=-1)
+
+
+class ResidualFingerContactSmooth(ManagerTermBase):
+    """v0.6 post-grasp contact-gated sticky smoothness penalty on finger residuals (pure train-only reward).
+
+    Targets rigid-surface contact bouncing on holding fingers without slowing pre-grasp closing or
+    altering the action contract / identified physics:
+      - Sticky per-finger object-contact envelope: c_f(t) = max(1[F_f > f_min], decay * c_f(t-1)),
+        gathered onto joints via HandSpec.finger_joint_group_idx (0..4 SSOT across all 4 hands).
+      - Masked 1st-order Δa (step>=1) + 2nd-order Δ²a (step>=2) penalties weighted by c_j.
+      - Optional late-stage anneal over schedule_progress in [anneal_start, 1.0] so early training
+        matches Baseline identically and preserves fragile grasp discovery.
+      - On idle sides with no task object sensors in scene, cleanly returns zeros.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        from dexengine.rl.tasks.mdp.rewards.contact_base import OBJ_SENSOR_NAMES
+
+        self._side = str(cfg.params.get("side", "right"))
+        self._rate_w = float(cfg.params.get("rate_w", 0.0))
+        self._acc_w = float(cfg.params.get("acc_w", 0.0))
+        self._f_min = float(cfg.params.get("f_min", 0.05))
+        self._sticky_decay = float(cfg.params.get("sticky_decay", 0.85))
+        self._anneal_start_step = int(cfg.params.get("anneal_start_step", 0))
+        self._anneal_end_step = int(cfg.params.get("anneal_end_step", 0))
+        if self._anneal_start_step < 0 or (
+            self._anneal_start_step > 0 and self._anneal_end_step <= self._anneal_start_step
+        ):
+            raise ValueError(
+                f"invalid anneal steps: start={self._anneal_start_step}, end={self._anneal_end_step}"
+            )
+        group_idx = tuple(int(g) for g in cfg.params["group_idx"])
+        self._group_idx_t = torch.tensor(group_idx, dtype=torch.long, device=env.device)
+
+        names = OBJ_SENSOR_NAMES[self._side]
+        scene_keys = set(env.scene.keys())  # noqa: SIM118
+        if all(nm in scene_keys for nm in names):
+            self._obj_sensors = [env.scene[nm] for nm in names]
+        else:
+            self._obj_sensors = None
+            print(
+                f"[FINGER_CONTACT_SMOOTH] side={self._side}: object contact sensors absent (idle side) -> zero",
+                flush=True,
+            )
+
+        self._sticky_c = torch.zeros(env.num_envs, 5, dtype=torch.float32, device=env.device)
+        self._step_count = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        self._prev1: torch.Tensor | None = None
+        self._prev2: torch.Tensor | None = None
+
+    def reset(self, env_ids=None) -> None:
+        if env_ids is None:
+            self._step_count.zero_()
+            self._sticky_c.zero_()
+            if self._prev1 is not None:
+                self._prev1.zero_()
+                self._prev2.zero_()
+        else:
+            self._step_count[env_ids] = 0
+            self._sticky_c[env_ids] = 0.0
+            if self._prev1 is not None:
+                self._prev1[env_ids] = 0.0
+                self._prev2[env_ids] = 0.0
+
+    def _finger_force_mag(self, env: ManagerBasedEnv) -> torch.Tensor:
+        sensors = self._obj_sensors
+        step = int(getattr(env, "common_step_counter", 0))
+        vers = tuple(
+            (id(fm), fm._version) if (fm := s.data.force_matrix_w) is not None else None for s in sensors
+        )
+        cached = getattr(env, f"_obj_force_bundle_{self._side}", None)
+        if cached is not None and cached[0] == (step, vers):
+            return cached[1][1]
+        vecs = []
+        for s in sensors:
+            fm = s.data.force_matrix_w
+            vecs.append(
+                torch.zeros((env.num_envs, 3), device=env.device)
+                if fm is None
+                else fm.sum(dim=(1, 2))
+            )
+        return torch.stack(vecs, dim=1).norm(dim=-1)  # (N, 5)
+
+    def _anneal_scale(self, env: ManagerBasedEnv) -> float:
+        if self._anneal_start_step <= 0:
+            return 1.0
+        step = int(getattr(env, "common_step_counter", 0))
+        if step <= self._anneal_start_step:
+            return 0.0
+        span = max(1, self._anneal_end_step - self._anneal_start_step)
+        return min(1.0, float(step - self._anneal_start_step) / float(span))
+
+    def __call__(
+        self,
+        env: ManagerBasedEnv,
+        side: str = "right",
+        dims: tuple = (6, 26),
+        group_idx: tuple = (),
+        rate_w: float = 0.0,
+        acc_w: float = 0.0,
+        f_min: float = 0.05,
+        sticky_decay: float = 0.85,
+        anneal_start_step: int = 0,
+        anneal_end_step: int = 0,
+    ) -> torch.Tensor:
+        if self._obj_sensors is None:
+            return torch.zeros(env.num_envs, device=env.device)
+
+        am = env.action_manager
+        t_side = am._terms.get(f"{side}_hand_joint_pos")
+        if t_side is not None and hasattr(t_side, "legacy_dims"):
+            dims = t_side.legacy_dims(dims)
+        if t_side is not None and getattr(t_side, "action_abs", False):
+            a = t_side.implied_cur[:, dims[0] : dims[1]]
+        else:
+            offs = getattr(am, "_side_action_offsets", None)
+            if offs is None:
+                offs = am._side_action_offsets = {}
+            off = offs.get(side)
+            if off is None:
+                off = 0
+                for name, term in am._terms.items():
+                    if name == f"{side}_hand_joint_pos":
+                        break
+                    off += term.action_dim
+                offs[side] = off
+            a = am.action[:, off + dims[0] : off + dims[1]]
+
+        if self._prev1 is None:
+            self._prev1 = torch.zeros_like(a)
+            self._prev2 = torch.zeros_like(a)
+
+        f_mag = self._finger_force_mag(env)  # (N, 5)
+        in_c = (f_mag > self._f_min).to(dtype=self._sticky_c.dtype)
+        self._sticky_c = torch.maximum(in_c, self._sticky_decay * self._sticky_c)
+        g_idx = self._group_idx_t[: a.shape[-1]]
+        c_j = self._sticky_c[:, g_idx].to(dtype=a.dtype)  # (N, D)
+
+        s = self._anneal_scale(env)
+        if s > 0.0:
+            total = torch.zeros(env.num_envs, dtype=a.dtype, device=a.device)
+            if self._rate_w > 0.0:
+                d1 = a - self._prev1
+                v1 = (self._step_count >= 1).to(dtype=a.dtype)
+                total = total - (self._rate_w * s) * (c_j * (d1 * d1)).sum(dim=-1) * v1
+            if self._acc_w > 0.0:
+                d2 = a - 2.0 * self._prev1 + self._prev2
+                v2 = (self._step_count >= 2).to(dtype=a.dtype)
+                total = total - (self._acc_w * s) * (c_j * (d2 * d2)).sum(dim=-1) * v2
+        else:
+            total = torch.zeros(env.num_envs, dtype=a.dtype, device=a.device)
+
+        self._prev2.copy_(self._prev1)
+        self._prev1.copy_(a.detach())
+        self._step_count.add_(1)
+        return total
 
 
 class RewardObjPos(_TaskRewardBase):

@@ -13,8 +13,8 @@ When multiple PPO ranks share one physical GPU under CUDA MPS (`LOCAL_RANK=0` on
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import os
+from contextlib import contextmanager
 
 INTRA_GPU_MPS_ENV = "DEXENGINE_INTRA_GPU_MPS"
 MARK = "[INTRA_GPU_MPS]"
@@ -148,7 +148,7 @@ def destroy_if_initialized() -> None:
     import torch.distributed as dist  # noqa: PLC0415
 
     if _IPC_BRIDGES:
-        for bridge in list(_IPC_BRIDGES):
+        for bridge in _IPC_BRIDGES:
             bridge.close()
         _IPC_BRIDGES.clear()
         if dist.is_available() and dist.is_initialized():

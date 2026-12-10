@@ -107,11 +107,38 @@ def _aug_provenance(a, source, aug_items, held):
     return aug_items, held
 
 
+def group_clips_by_app_key(members_map: dict[str, list[dict]], cells: dict) -> list[tuple[str, list[dict]]]:
+    """Order clips so those sharing the same Kit app_key axes (kin, multi-variant shadow root, cell folder/seq_dir/env)
+    run contiguously, minimizing persistent Kit cold-restarts while preserving relative order inside each group."""
+
+    def _group_key(kv: tuple[str, list[dict]]) -> tuple:
+        _clip, members = kv
+        ckpt = (members[0].get("cell") or {}).get("ckpt")
+        cell = cells.get(ckpt) or {}
+        env_sig = tuple(
+            sorted(
+                t
+                for t in (cell.get("env") or ())
+                if isinstance(t, str) and not t.startswith(("DEXENGINE_SEQ_LIST=", "SEQ_DIR="))
+            )
+        )
+        return (
+            bool(cell.get("kin")),
+            len(members) > 1,
+            str(cell.get("folder", "")),
+            str(cell.get("seq_dir", "")),
+            env_sig,
+        )
+
+    return sorted(members_map.items(), key=_group_key)
+
+
 def _render_clips(items, aug_items, held, skip, a, cells, rnd, fov, tsha, eps):
     """Render each clip (held and empty clips skipped with their reason); episodes, skips, off-screen records, tree
     shas."""
-    # [V054_CLIP_SORT] Group 0-variant vs multi-variant clips so persist_kit app_key (--sequence_dir) rotates <=1x
-    _ordered_clips = sorted(members_by_clip(items, aug_items).items(), key=lambda kv: (len(kv[1]) > 1))
+    # Group by full Kit app_key axes (kin, shadow/main root, cell folder/seq_dir/env) so persist_kit never restarts
+    # Kit unnecessarily when a bundle spans multiple cells or mixed 0-variant / multi-variant clips.
+    _ordered_clips = group_clips_by_app_key(members_by_clip(items, aug_items), cells)
     for clip, members in _ordered_clips:
         if hw := held_why(held, clip):  # held clip: no row-0 original fallback either (the reassignment owns it)
             skip[clip] = hw
@@ -194,10 +221,10 @@ def render_all(a, plan: list, items: list, sel: dict, source: dict, want: list[s
         s = e["clip"] if e["clip"] in sel else (e.get("selection") or {}).get("source_clip")
         if e["look"] == EPI.LOOK_D and s in sel:
             first.setdefault(s, e)
-    import os as _os  # [V054_SKIP_PREVIEW]
+    import os as _os
 
     if _os.environ.get("DEXENGINE_SKIP_PREVIEW", "0") == "1":
-        print(f"{C.MARK} preview skipped (DEXENGINE_SKIP_PREVIEW=1 · discarded by STEP_D)", flush=True)
+        print(f"{C.MARK} preview skipped (DEXENGINE_SKIP_PREVIEW=1)", flush=True)
     else:
         PV.preview(ds, rd / "preview", list(first.values()), sel)
     print(

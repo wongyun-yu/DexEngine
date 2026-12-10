@@ -348,7 +348,6 @@ class TrajectoryManager(WristPoseMixin, BodyPositionMixin, BodyLoadMixin, ClipCl
     # observation/termination terms). Caching avoids redundant tensor
     # indexing on large pre-loaded arrays.
     # ------------------------------------------------------------------
-    _cache_step: int = -1
     _cache_body_pos: dict | None = None
     _cache_state: dict | None = None
     _cache_state_key: int = -1
