@@ -76,10 +76,7 @@ from dexengine.record.augment import floating as AF  # noqa: E402
 from dexengine.record.augment import judged as AJ  # noqa: E402
 from dexengine.record.augment import policy as AP  # noqa: E402
 from dexengine.record.augment import speed_gate as SPG  # noqa: E402  (gate speed rule of variants)
-from dexengine.record.augment.scene import (
-    init_shadow,
-    shadow_dir,  # noqa: E402
-)
+from dexengine.record.augment.shadow import init_shadow, link_pose_inputs
 
 
 def _load_mcv():
@@ -186,7 +183,7 @@ def _parser():
         "--bake-from",
         type=Path,
         default=None,
-        help="v4 only: instead of baking, the bake files of this v2 shadow as they are (experiments.real_kit.v4.bake; "
+        help="v4 only: instead of baking, reuse the bake files of this v2 shadow as they are ("
         "required with AUG_V4=1)",
     )
     return ap
@@ -313,6 +310,7 @@ def main() -> int:
         rec = {"clip": a.clip, "kind": getattr(e, "kind", AP.HOLD_INPUT), "why": str(e)}  # kind = aug_policy.HOLD_*
         rp.write_text(json.dumps(rec, ensure_ascii=False))
         raise
+    link_pose_inputs(a.shadow, a.main, [src.pl_rel, *src.wrist_rel.values(), *src.ik_rel.values()], src.tree_name)
     q_xy = src.object_xy_frame0()
     only = {int(x) for x in a.only.split(",") if x.strip()} if a.only else None
     a.out.mkdir(parents=True, exist_ok=True)
@@ -352,10 +350,6 @@ def main() -> int:
         f"{MARK} list source {add_roster_rows(src, a.shadow, made)} · bake input {base_name} · xr={xr}",
         flush=True,
     )
-    for s_ in ("right", "left"):  # cache layer shadows (the bake steps write variant entries)
-        for rel in (src.ik_rel[s_], src.wrist_rel[s_]):
-            if (a.main / rel).is_dir():
-                shadow_dir(a.shadow, a.main, rel)
     bake = bake_step(a, src, recs)
     after_bake(src, a.shadow, recs)
     # collision gate (chain final_guard via augment.coll_gate): variants past bake and speed + the canonical control

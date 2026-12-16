@@ -161,6 +161,8 @@ def _arm(path: Path):
     if PITCH_JOINT in raw:
         _fail(where, f"{PITCH_JOINT} is computed from skeleton.posture ({{generation: {PITCH_FIELD}}}) — not a key")
     raw[PITCH_JOINT] = None
+    for opt in ("side_tokens", "side_joint_prefixes", "arm_sysid_drive"):
+        raw.setdefault(opt, {})
     sk = raw.get("skeleton")
     if isinstance(sk, dict) and isinstance(sk.get("posture"), dict):
         posture = {}

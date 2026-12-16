@@ -22,6 +22,10 @@ export ISAACLAB_DIR
 # stdin with a non-interactive value (without it a non-interactive shell dies with "kit bootstrap EOF").
 # Launch, render, smoke and pool bakes all use the same env.
 source "$ISAACLAB_DIR/env_isaaclab/bin/activate"
+export TERM="${TERM:-xterm}"
+if [ -n "${CONDA_PREFIX:-}" ] && [ -d "${CONDA_PREFIX}/bin" ] && [[ ":${PATH}:" != *":${CONDA_PREFIX}/bin:"* ]]; then
+  export PATH="${CONDA_PREFIX}/bin:${PATH}"
+fi
 export OMNI_KIT_ACCEPT_EULA=YES
 ISAAC_PY="$ISAACLAB_DIR/env_isaaclab/bin/python"; export ISAAC_PY
 [ -x "$ISAAC_PY" ] || { echo "[isaac_env] ISAAC_PY is not executable: $ISAAC_PY" >&2; return 2 2>/dev/null || exit 2; }

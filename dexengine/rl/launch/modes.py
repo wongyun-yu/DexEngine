@@ -5,7 +5,7 @@ starts them (or dumps them in a dry run). Training also has a follow-up process 
 failure) that `run` builds on demand from the same pieces.
 
 The render and replay modes (and the one-hand judge's FROZEN_RENDER_OUT) only write dumps (DUMP_ONLY / DRYRUN): a
-record session (scripts/stage4_record.py; experiments.sim_eval) replays a dump and attaches its render function to
+record session (scripts/stage4_record.py) replays a dump and attaches its render function to
 the trainer's seam (--record_session, dexengine.rl.session_render). The RL launcher starts no drawing process.
 """
 

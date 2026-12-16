@@ -107,6 +107,22 @@ class JointDrive:
 
 
 @dataclass(frozen=True)
+class ArmJointSysid:
+    """Per-joint identified passive and drive parameters (e.g. ``g2_crsB_drive_params.sysid.yaml``)."""
+
+    armature: float
+    """Reflected rotor inertia [kg·m²]."""
+    dof_damping: float
+    """Passive viscous joint damping [N·m·s/rad]."""
+    dof_frictionloss: float
+    """Coulomb joint friction [N·m]."""
+    sim_kp: float
+    """Per-joint PD position gain [N·m/rad]."""
+    sim_kd: float
+    """Per-joint PD derivative gain [N·m·s/rad]."""
+
+
+@dataclass(frozen=True)
 class HeadDrive(JointDrive):
     """The head group's drive, its effort [N·m] / velocity [rad/s] caps and the pitch joint's (the last head joint)
     target [deg] — not driven by the policy, a PD target holds it (the head camera pitches with it)."""
@@ -244,6 +260,18 @@ class ArmSpec:
     """Skeleton joint whose origin pitch is the body generation fingerprint (computed by the loader: the posture joint
     bound to ``{generation: torso3_pitch_rad}``). None = no such joint (no generation axis)."""
 
+    side_tokens: dict[str, str] = field(default_factory=dict)
+    """Optional canonical side -> vendor side token map (e.g. ``{"left": "l", "right": "r"}`` for Agibot G2). Empty =
+    the canonical side names ``"left"`` / ``"right"`` are used verbatim."""
+
+    side_joint_prefixes: dict[str, str] = field(default_factory=dict)
+    """Optional canonical side -> vendor ``{prefix}`` map for ``joint_name_fmt`` (e.g. ``{"left": "2", "right": "6"}``
+    for Agibot G2's ``idx2{i}_arm_l_joint{i}`` / ``idx6{i}_arm_r_joint{i}``). Empty = ``joint_prefix``."""
+
+    arm_sysid_drive: dict[str, ArmJointSysid] = field(default_factory=dict)
+    """Optional per-joint identified passive/drive parameters keyed by full URDF joint name. Empty = use scalar
+    ``arm_drive`` only (no per-joint armature/friction override)."""
+
     def __post_init__(self) -> None:
         for fld, val in (("joint_name_fmt", self.joint_name_fmt), ("body_name_fmt", self.body_name_fmt)):
             if not val.endswith("{index}"):
@@ -275,21 +303,43 @@ class ArmSpec:
             raise ValueError(
                 f"{self.name}: limb_joints {limbs} — keys {LIMB_POINTS}, each a joint {lo}..{self.index_hi}"
             )
+        for fld, tbl in (("side_tokens", self.side_tokens), ("side_joint_prefixes", self.side_joint_prefixes)):
+            if tbl and set(tbl) != set(self.sides):
+                raise ValueError(f"{self.name}: {fld} keys {sorted(tbl)} ≠ sides {list(self.sides)}")
+        if self.arm_sysid_drive:
+            want_j = {n for s in self.sides for n in self.joint_names(s)}
+            if set(self.arm_sysid_drive) != want_j:
+                raise ValueError(
+                    f"{self.name}: arm_sysid_drive keys {sorted(self.arm_sysid_drive)} ≠ arm joints {sorted(want_j)}"
+                )
 
     # --- naming, in ONE place ---------------------------------------------------------
 
+    def _side_token(self, side: str) -> str:
+        return self.side_tokens.get(side, side)
+
+    def _joint_prefix_token(self, side: str) -> str:
+        return self.side_joint_prefixes.get(side, self.joint_prefix)
+
+    def _joint_pattern(self, side: str, index_expr: object) -> str:
+        return self.joint_name_fmt.format(
+            prefix=self._joint_prefix_token(side), side=self._side_token(side), index=index_expr
+        )
+
     def _stem(self, side: str) -> str:
         """Everything before the joint index, e.g. ``left_arm_``."""
-        return self.joint_name_fmt.format(prefix=self.joint_prefix, side=side, index="")
+        return self._joint_pattern(side, "")
 
     @property
     def index_hi(self) -> int:
         """Last joint index (inclusive)."""
         return self.index_base + self.n_joints - 1
 
-    def body_name(self, side: str, index: int) -> str:
+    def body_name(self, side: str, index: int | str) -> str:
         """Full link name for ``index`` on ``side``, in this vendor's spelling."""
-        return self.body_name_fmt.format(prefix=self.joint_prefix, side=side, index=index)
+        return self.body_name_fmt.format(
+            prefix=self._joint_prefix_token(side), side=self._side_token(side), index=index
+        )
 
     def body_side(self, link: str) -> str | None:
         """The side whose arm ``link`` belongs to (its name starts with that side's body stem, e.g.
@@ -323,13 +373,13 @@ class ArmSpec:
     # --- derived views: one source, several shapes ------------------------------------
 
     def joint_expr(self, side: str) -> str:
-        """Regex matching all joints of one arm, e.g. ``left_arm_[0-6]``."""
+        """Regex matching all joints of one arm, e.g. ``left_arm_[0-6]`` or ``idx2[1-7]_arm_l_joint[1-7]``."""
         if self.is_floating:
             raise ValueError(
                 f"{self.name}: a floating hand has no arm joints — a caller asking for joint_expr "
                 "does not know the floating-hand branch yet (use arm_joint_exprs(side) or add it)."
             )
-        return f"{self._stem(side)}[{self.index_base}-{self.index_hi}]"
+        return self._joint_pattern(side, f"[{self.index_base}-{self.index_hi}]")
 
     def arm_joint_exprs(self, side: str) -> list[str]:
         """Arm joint regexes of one side — ``[joint_expr(side)]`` for a normal arm,
@@ -354,10 +404,7 @@ class ArmSpec:
         Some call sites need explicit names rather than a regex (deploy ordering,
         per-joint lookups). Same source as :meth:`joint_expr`.
         """
-        return [
-            self.joint_name_fmt.format(prefix=self.joint_prefix, side=side, index=i)
-            for i in range(self.index_base, self.index_base + self.n_joints)
-        ]
+        return [self._joint_pattern(side, i) for i in range(self.index_base, self.index_base + self.n_joints)]
 
     def any_joint_expr(self, side: str) -> str:
         """``left_arm_.*`` — matches every joint of one arm regardless of count.
@@ -365,7 +412,16 @@ class ArmSpec:
         Used where a config wants "all arm joints" without pinning the DoF, e.g. the
         asset's default ``joint_pos`` map.
         """
-        return f"{self.joint_prefix_for(side)}.*"
+        return self._joint_pattern(side, ".*")
+
+    def joint_index_expr(self, index: int) -> str:
+        """Regex matching joint ``index`` across every side (e.g. ``.*_arm_0`` or ``idx(?:2|6)1_arm_(?:l|r)_joint1``).
+        """
+        if not self.side_tokens and not self.side_joint_prefixes:
+            return self.joint_name_fmt.format(prefix=self.joint_prefix, side=".*", index=index)
+        pfx = "(?:" + "|".join(dict.fromkeys(self._joint_prefix_token(s) for s in self.sides)) + ")"
+        sid = "(?:" + "|".join(dict.fromkeys(self._side_token(s) for s in self.sides)) + ")"
+        return self.joint_name_fmt.format(prefix=pfx, side=sid, index=index)
 
     def limit_map(self, which: str) -> dict[str, float]:
         """Per-class regex -> limit, for ``velocity_limit_sim`` / ``effort_limit_sim``.
@@ -379,8 +435,28 @@ class ArmSpec:
         for c in self.joint_classes:
             val = c.velocity_limit if which == "velocity" else c.effort_limit
             for side in self.sides:
-                out[f"{self._stem(side)}{c.suffix}"] = val
+                out[self._joint_pattern(side, c.suffix)] = val
         return out
+
+    def arm_stiffness_cfg(self) -> float | dict[str, float]:
+        """ImplicitActuator stiffness: per-joint ``sim_kp`` map when ``arm_sysid_drive`` is set, else scalar kp."""
+        if not self.arm_sysid_drive:
+            return self.arm_drive.kp
+        return {j: p.sim_kp for j, p in self.arm_sysid_drive.items()}
+
+    def arm_damping_cfg(self) -> float | dict[str, float]:
+        """ImplicitActuator damping: per-joint ``sim_kd`` map when ``arm_sysid_drive`` is set, else scalar kd."""
+        if not self.arm_sysid_drive:
+            return self.arm_drive.kd
+        return {j: p.sim_kd for j, p in self.arm_sysid_drive.items()}
+
+    def arm_armature_cfg(self) -> dict[str, float] | None:
+        """Per-joint rotor armature map when ``arm_sysid_drive`` is set, else None."""
+        return {j: p.armature for j, p in self.arm_sysid_drive.items()} if self.arm_sysid_drive else None
+
+    def arm_friction_cfg(self) -> dict[str, float] | None:
+        """Per-joint Coulomb friction map when ``arm_sysid_drive`` is set, else None."""
+        return {j: p.dof_frictionloss for j, p in self.arm_sysid_drive.items()} if self.arm_sysid_drive else None
 
     def per_joint_limits(self, which: str) -> list[float]:
         """Flat length-``n_joints`` list ordered by joint index.

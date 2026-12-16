@@ -3,7 +3,7 @@
 The trainer draws nothing itself. With --record_session the built env goes to render() — from the eval task (the
 kinematic replay dump of the record render, the pose of a clip) or from the frozen-render branch of the judge entry
 (DEXENGINE_FROZEN_RENDER, the E5 closed-loop sessions). A record session (dexengine.record.session.entry: stages
-render · render_clip · render_clips · plugin stages; experiments.sim_eval.session) replaces `render` right after this
+render · render_clip · render_clips · external plugin stages) replaces `render` right after this
 module is imported (post-import hook, marker `[COLLECT_SESSION] hook: session_render.render → …`) with its own
 function, which draws the scene's look D (applied by the env's scene build, dexengine.rl.env_setup.scene_look) and
 writes through the frame guard.

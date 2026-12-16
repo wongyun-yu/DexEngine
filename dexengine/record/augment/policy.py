@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import math
 
+BAKE_VARIANT_S = 2400  # Shared by the placement worker and the decoupled CPU queue.
 PER_CLIP = 3  # 4 trajectories per clip = original placement 1 + new placements 3 (x 5 looks = 20 episodes)
 POST_REL_MM = 1.0
 POST_TERMS = ("desk", "support", "torso", "cross")
@@ -53,6 +54,8 @@ def post_terms(arm: str) -> tuple:
     from dexengine.record.augment import floating as AF
 
     return AF.POST_TERMS if AF.on(arm) else POST_TERMS
+
+
 #: region cell sampling: judge cells outside the canonical cell · max sent to physics (front of the sample order) ·
 #: the base seed (basis of clip_seed).
 SAMPLE = {"cells": 32, "phys_max": 16, "seed": 42}

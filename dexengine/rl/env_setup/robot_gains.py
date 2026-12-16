@@ -82,7 +82,7 @@ def _apply_left_arm_gains(cfg, args_cli, ctx, _act):
 
         _arm_pj, _ = _rs_pj.resolve_robot_selection()
         _idx = range(_arm_pj.index_base, _arm_pj.index_base + _arm_pj.n_joints)
-        _keys = [_arm_pj.joint_name_fmt.format(prefix=_arm_pj.joint_prefix, side=".*", index=i) for i in _idx]
+        _keys = [_arm_pj.joint_index_expr(i) for i in _idx]
     if _pj_kp:
         _v = [float(x) for x in str(_pj_kp).split(",")]
         assert len(_v) == len(_keys), f"--arm_kp_per_joint needs {len(_keys)} values (one per arm joint), got {len(_v)}"

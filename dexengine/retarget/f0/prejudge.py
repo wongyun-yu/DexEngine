@@ -190,7 +190,7 @@ def _add_run_args(ap):
     ap.add_argument(
         "--skip-user-holds",
         action="store_true",
-        help="skip clips listed in configs/record/user_holds.tsv (Stage-4 STEP_B mode)",
+        help="skip clips listed in the Stage-4 hold table (Stage-4 STEP_B mode)",
     )
 
 

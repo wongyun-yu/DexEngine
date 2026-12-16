@@ -17,7 +17,8 @@ from dexengine.core import paths as P
 from dexengine.core.errors import InputMissingError
 from dexengine.record.augment import floating as AF
 from dexengine.record.augment import scene as AA
-from dexengine.record.augment.scene import rigid_any, rz, scene_to_tree_vec, shadow_dir, tree_to_scene_pts, variant_tf
+from dexengine.record.augment.scene import rigid_any, rz, scene_to_tree_vec, tree_to_scene_pts, variant_tf
+from dexengine.record.augment.shadow import shadow_dir
 
 MARK = "[AUG_GEN]"
 
@@ -185,7 +186,10 @@ def _variant_dir(shadow, src, name, rec, yaw, discs_new, how: dict) -> tuple[Pat
     ad = dict(src.adopted)
     ad["sequence"] = name
     ad["aug_place"] = ti["aug_place"]
-    (pd / f"{name}{P.PLACEMENT_SFX}").write_text(json.dumps(ad, indent=1))
+    dest = pd / f"{name}{P.PLACEMENT_SFX}"
+    if dest.is_symlink():
+        raise InputMissingError(f"{MARK} variant placement path is a symlink: {dest}")
+    dest.write_text(json.dumps(ad, indent=1))
     return tdir, ti
 
 

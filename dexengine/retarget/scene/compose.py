@@ -6,10 +6,12 @@ import json
 import os
 import re
 import warnings
+from pathlib import Path
 
 import mujoco
 import numpy as np
 
+from dexengine.core.atomic import write_atomic
 from dexengine.retarget import mjutil
 from dexengine.retarget.ik.prior import emb_sides
 from dexengine.retarget.scene import build as B
@@ -36,21 +38,8 @@ def _contact_positions(keypoints_file: str, sides: tuple[str, ...]) -> dict[str,
     return out
 
 
-BASE_SLIDE_SUFFIXES = ("_pos_x", "_pos_y", "_pos_z")
-BASE_SLIDE_RANGE = (-10.0, 10.0)
-
-
-def _unlimit_base_slides(spec: mujoco.MjSpec) -> None:
-    """Free floating-hand root translation slide joints from the ±1 m rig template cap.
-
-    The rig XML defines `*_pos_{x,y,z}` with `range="-1.0 1.0"` and `autolimits="true"`, which clamps world
-    trajectories exceeding 1 m from origin (GRAB up to 1.83 m, HOT3D up to 1.44 m). Root world translation is
-    unbounded; widening/unlimiting here keeps `hand_rig_sha` intact while preventing glass-wall clipping.
-    """
-    for joint in spec.joints:
-        if joint.type == mujoco.mjtJoint.mjJNT_SLIDE and joint.name.endswith(BASE_SLIDE_SUFFIXES):
-            joint.limited = mujoco.mjtLimited.mjLIMITED_FALSE
-            joint.range = list(BASE_SLIDE_RANGE)
+BASE_SLIDE_SUFFIXES = mjutil.BASE_SLIDE_SUFFIXES
+BASE_SLIDE_RANGE = mjutil.BASE_SLIDE_RANGE
 
 
 def _rebase_rig_files(spec: mujoco.MjSpec, rig_dir: str, assets_dir: str) -> None:
@@ -115,13 +104,6 @@ def _check_bodies(model: mujoco.MjModel, task_info: dict, sides: tuple[str, ...]
         raise RuntimeError(f"[SCENE] scene lacks the object bodies task_info declares: {missing}")
 
 
-def _write_atomic(path: str, text: str) -> None:
-    tmp = f"{path}.tmp{os.getpid()}"
-    with open(tmp, "w") as f:
-        f.write(text)
-    os.replace(tmp, path)
-
-
 def build_scene(
     dataset_dir: str,
     dataset_name: str,
@@ -151,7 +133,7 @@ def build_scene(
     contact_pos = _contact_positions(os.path.join(mano_dir, "trajectory_keypoints.npz"), sides)
 
     spec = mujoco.MjSpec.from_file(rig_file)
-    _unlimit_base_slides(spec)
+    mjutil.unlimit_base_slides(spec)
     _rebase_rig_files(spec, rig_dir, assets_dir)
     rel_assets = os.path.relpath(assets_dir, out_dir) + "/"
     spec.meshdir = rel_assets
@@ -184,11 +166,11 @@ def build_scene(
     n_eq = _add_track_equalities(spec, model)
     eq_xml = fix_materials(spec.to_xml(), assets.material_textures)
 
-    _write_atomic(os.path.join(out_dir, "scene.xml"), scene_xml)
-    _write_atomic(os.path.join(out_dir, "scene_eq.xml"), eq_xml)
+    write_atomic(Path(out_dir) / "scene.xml", scene_xml)
+    write_atomic(Path(out_dir) / "scene_eq.xml", eq_xml)
     info = dict(task_info)
     info["robot_type"] = robot_type
-    _write_atomic(os.path.join(out_dir, "task_info.json"), json.dumps(info, indent=2))
+    write_atomic(Path(out_dir) / "task_info.json", json.dumps(info, indent=2))
     print(
         f"[SCENE] {dataset_name}/{task} {robot_type} {embodiment_type}: bodies {model.nbody} geoms {model.ngeom} "
         f"pairs {model.npair} mocap {model.nmocap} track equalities {n_eq} -> {out_dir}"

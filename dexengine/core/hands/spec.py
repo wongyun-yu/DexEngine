@@ -259,7 +259,7 @@ class HandSpec:
 
     finger_kp: dict[str, float] | float | None = None
     finger_kd: dict[str, float] | float | None = None
-    finger_armature: float | None = None
+    finger_armature: dict[str, float] | float | None = None
     """Finger PD gains and rotor inertia.
 
     ``finger_kp`` / ``finger_kd`` are **REQUIRED per hand** (``__post_init__`` refuses ``None``): the

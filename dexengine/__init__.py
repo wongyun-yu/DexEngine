@@ -1,5 +1,7 @@
+"""DexEngine package entry: apply process-level THP compaction-storm guard before NumPy imports."""
 
+from __future__ import annotations
 
-from dexengine.core.thp_guard import disable_thp_compaction as _disable_thp_compaction
+from dexengine.core.thp_guard import disable_thp_compaction
 
-_disable_thp_compaction()
+disable_thp_compaction()

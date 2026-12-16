@@ -4,7 +4,7 @@ Names = meta + the first part of every info path pattern + lock and journal. Sam
 total_*, chunks_size; features including their order) and every collect field (except the summed *_counts) are
 equal. Post-check: episodes and clips = previous ⊔ piece, previous lines unchanged, totals, files, parquet (columns =
 store.lerobot.parquet_columns), episodes_stats lines, shared-file layout (inode partition), video and depth frames
-(driver_check.frame_problems; file paths = store.tasks.episode_file).
+(driver_check.frame_problems; file paths = store.layout.episode_file).
 Supersession (off-screen original rule, episodes.ORIG_FOV_RULE): when an aug piece brings a clip that drew row 0
 (traj_choice.row0), that clip's old orig episodes are recorded as superseded in meta/superseded.jsonl (append only;
 files stay). Card disjointness and the piece-chain check exclude superseded episodes; each superseded line is checked
@@ -25,7 +25,7 @@ from dexengine.record import driver_check as PC
 from dexengine.record.store import form as FM
 from dexengine.record.store import lerobot as CL
 from dexengine.record.store import merge_topup as TU  # TU = top-up keys
-from dexengine.record.store import tasks as CT
+from dexengine.record.store.layout import episode_file
 from dexengine.record.store.merge_rows import (
     AUG_ROW0_RULE,
     card,
@@ -46,7 +46,7 @@ INFO, EPISODES, TASKS, SOURCE, PIECES, SUPERSEDED = (
 STATS = CL.STATS
 PIECE_META, FINAL_META = (INFO, EPISODES, TASKS, SOURCE, STATS), (INFO, EPISODES, TASKS, PIECES, STATS, SUPERSEDED)
 JOURNAL, JFILE = ".merge.journal", "journal.json"
-FRAME_STEP = "dexengine.record.store.merge_check"  # capacity.NEEDS key (ffprobe threads)
+FRAME_STEP = PC.FRAME_STEP
 COUNTS, DATA = "_counts", "data"
 # Append-only metas (only appended to) and the two small metas replaced as a whole (journal keeps hard links).
 APPEND, REPLACE = (EPISODES, PIECES, STATS, SUPERSEDED), (INFO, TASKS)
@@ -95,8 +95,8 @@ def families(info: dict) -> dict[str, tuple[str, dict]]:
 
 
 def ep_path(ds, info, fam, i) -> Path:
-    """Episode i's file of family fam (store.tasks.episode_file on the info path pattern)."""
-    return CT.episode_file(Path(ds), info, fam[0], i, **fam[1])
+    """Episode i's file of family fam (store.layout.episode_file on the info path pattern)."""
+    return episode_file(Path(ds), info, fam[0], i, **fam[1])
 
 
 def allowed_names(info):
@@ -225,16 +225,8 @@ def require_lock(final):
 
 
 def frame_check(final, info, eps, workers=None) -> list[str]:
-    """Video and depth frames (driver_check.frame_problems on info paths), episodes split across a thread pool sized by
-    capacity (`workers` = an explicit option)."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from dexengine.core import capacity
-
-    with capacity.sized(FRAME_STEP, len(eps), workers) as cap, ThreadPoolExecutor(cap.workers) as ex:
-        n = cap.workers
-        groups = [g for g in (eps[k::n] for k in range(n)) if g]
-        return [x for r in ex.map(lambda g: PC.frame_problems(Path(final), g, info), groups) for x in r]
+    """Use the same bounded video and depth check as the recorder."""
+    return PC.frame_problems(Path(final), eps, info, workers=workers)
 
 
 def share_problems(pairs) -> list[str]:

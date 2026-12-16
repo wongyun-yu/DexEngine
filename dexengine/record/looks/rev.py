@@ -277,7 +277,11 @@ def settle_gate(rig, T: dict, extra: dict | None, gate, fps: float, tm: dict) ->
         bool(g.pop("allow_early_abort", False)) and os.environ.get("DEXENGINE_BRIGHTNESS_EARLY_ABORT", "1") != "0"
     )
     ev = float(rq["d_ev"]) if gate is None and rq.get("kind") == "d_ev" else LOOK_REV["d_ev"]
-    set_exposure(ev if gate is None else 0.0)
+    v07_exp = ((g.get("apply") or {}).get("ok") or {}).get("v07_exposure_s") if gate == "random" else None
+    if v07_exp is not None:
+        LOOK._set_many({EXPOSURE_KEY: float(v07_exp)})
+    else:
+        set_exposure(ev if gate is None else 0.0)
 
     def tap(i: int, cap: dict) -> bool:
         if i != fr:

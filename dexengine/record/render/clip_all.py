@@ -13,7 +13,8 @@ from dexengine.record import chain as CANON
 from dexengine.record import episodes as EPI
 from dexengine.record import tree_ref as TR
 from dexengine.record.render import fov as FOW
-from dexengine.record.render.clip import MARK, ROOT_DIR, fov_owner_out, members_key, stage2_clip
+from dexengine.record.render.bundle_lanes import clip_results
+from dexengine.record.render.clip import MARK, ROOT_DIR, clip_roots, fov_owner_out, members_key, stage2_clip
 from dexengine.record.store import lerobot as CL
 from dexengine.record.store import meta as CMT
 
@@ -138,32 +139,47 @@ def _render_clips(items, aug_items, held, skip, a, cells, rnd, fov, tsha, eps):
     shas."""
     # Group by full Kit app_key axes (kin, shadow/main root, cell folder/seq_dir/env) so persist_kit never restarts
     # Kit unnecessarily when a bundle spans multiple cells or mixed 0-variant / multi-variant clips.
-    _ordered_clips = group_clips_by_app_key(members_by_clip(items, aug_items), cells)
-    for clip, members in _ordered_clips:
-        if hw := held_why(held, clip):  # held clip: no row-0 original fallback either (the reassignment owns it)
+    ordered = group_clips_by_app_key(members_by_clip(items, aug_items), cells)
+    ready = []
+    for clip, members in ordered:
+        if hw := held_why(held, clip):
             skip[clip] = hw
             print(f"{MARK} {clip}: skipped {hw}", flush=True)
-            continue
-        got, why = stage2_clip(a, cells[members[0]["cell"]["ckpt"]], clip, members, rnd)
-        # the owner says off screen but aug did not draw row 0 = the two verdicts disagree
-        if why and EPI.aug_on(rnd) and fov_owner_out(a, clip):
-            raise SystemExit(
-                f"{FOW.ORIG_FOV_OWNER_MARK} ✗ {clip}: owner = off screen but the aug round skipped "
-                f"({why}): row 0 (a variant, else the original) must be drawn (no clip loss)"
-            )
-        if why:  # nothing to draw (off-screen orig, visible + 0 variants aug): an exclusion with a reason
-            skip[clip] = why
-            if rnd == "orig" and why.startswith(EPI.ORIG_FOV_WHY):
-                fov[clip] = fov_record(a, clip, members)
-            print(f"{MARK} {clip}: skipped {why}", flush=True)
-            continue
-        print(f"{MARK} {clip}: trajectories {len(members)} · episodes {len(got)}", flush=True)
-        CMT.attach_traj_short(clip, got, a.out)
-        # tree records written and checked by stage2_clip (seq1c/<key>/<tree>), verified only
-        for m in members:
-            tsha[m["clip"]] = TR.sha_of(a.out / "seq1c" / members_key(members) / m["clip"])
-        eps += got
-        CL.prewarm(got)  # probe the videos while rendering
+        else:
+            ready.append((clip, members))
+
+    # Check every distinct output base before the first lane starts Kit. Otherwise a later
+    # clip can discover an unresolvable shadow after another lane has already rendered.
+    if EPI.aug_on(rnd):
+        roots = {clip_roots(a, cells[ms[0]["cell"]["ckpt"]], ms)[1] for _, ms in ready}
+        for root in sorted(roots):
+            TR.rel_of(root)
+
+    def draw(opts, item):
+        clip, members = item
+        return stage2_clip(opts, cells[members[0]["cell"]["ckpt"]], clip, members, rnd)
+
+    with clip_results(a, ready, draw) as results:
+        for (clip, members), (got, why) in zip(ready, results, strict=True):
+            # the owner says off screen but aug did not draw row 0 = the two verdicts disagree
+            if why and EPI.aug_on(rnd) and fov_owner_out(a, clip):
+                raise SystemExit(
+                    f"{FOW.ORIG_FOV_OWNER_MARK} ✗ {clip}: owner = off screen but the aug round skipped "
+                    f"({why}): row 0 (a variant, else the original) must be drawn (no clip loss)"
+                )
+            if why:  # nothing to draw (off-screen orig, visible + 0 variants aug): an exclusion with a reason
+                skip[clip] = why
+                if rnd == "orig" and why.startswith(EPI.ORIG_FOV_WHY):
+                    fov[clip] = fov_record(a, clip, members)
+                print(f"{MARK} {clip}: skipped {why}", flush=True)
+                continue
+            print(f"{MARK} {clip}: trajectories {len(members)} · episodes {len(got)}", flush=True)
+            CMT.attach_traj_short(clip, got, a.out)
+            # tree records written and checked by stage2_clip (seq1c/<key>/<tree>), verified only
+            for m in members:
+                tsha[m["clip"]] = TR.sha_of(a.out / "seq1c" / members_key(members) / m["clip"])
+            eps += got
+            CL.prewarm(got)  # probe the videos while rendering
     return eps
 
 

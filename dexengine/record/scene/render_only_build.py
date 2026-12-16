@@ -45,9 +45,9 @@ Usage: DEXENGINE_MAIN_ROOT=<data root> OMP_NUM_THREADS=1 nice -n 19 <retarget ve
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
+from dexengine.core.atomic import write_atomic
 from dexengine.record.scene import render_only as RL  # home of the anchor rule (anchor_starts)
 from dexengine.record.scene.render_only import (
     INDEX,
@@ -313,9 +313,7 @@ def plan_rows(ds: str, recs: list[dict], root: str | None) -> list[tuple]:
 
 def _write_json(path: Path, obj) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    write_atomic(path, json.dumps(obj, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def write(ds: str, recs: list[dict], root: str | None) -> int:

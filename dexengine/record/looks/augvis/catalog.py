@@ -148,7 +148,7 @@ PRINT_SET_DROP = tuple(f"spam_can__1_pv{k:02d}_pl_rt" for k in (5, 6, 8, 53, 55)
 # clips not painted in flat colour looks either (OBJ_COLORS · v1's r0_s02_green · r0_s03_blue): spam keeps its
 #   original texture in every look; the brushes (071 · 072) are painted in flat colour looks. PRINT_KEEP alone owns
 #   object ids; only clip names here. Used by dense_render DENSE_COLOR_KEEP=1 (default off = v2 byte-identical) and
-#   the set rule check (experiments.real_kit.vis_rules).
+#   the set rule check.
 COLOR_KEEP_CLIPS = ("spam_can__1",)
 
 

@@ -53,7 +53,8 @@ from dexengine.core import paths as P
 from dexengine.core.errors import input_missing
 from dexengine.core.repo import REPO_ROOT
 from dexengine.record.augment import floating as AF
-from dexengine.record.augment.scene import shadow_dir
+from dexengine.record.augment.policy import BAKE_VARIANT_S
+from dexengine.record.augment.shadow import link_aliases
 
 MARK = "[AUG_BAKE]"
 ROOT = REPO_ROOT  # tree root
@@ -64,17 +65,19 @@ BOOT_S = 300
 #: /tmp/bakepool.XXXXXX`). Following TMPDIR, deep job scratch places (nodes, pods) exceed the AF_UNIX path limit
 #: (108 B) and the server dies in bind.
 SOCK_BASE = "/tmp"
-VARIANT_S = 900
+VARIANT_S = BAKE_VARIANT_S
 ENV_VARIANT_S = "DEXENGINE_BAKE_VARIANT_S"
 
 
 def variant_timeout_s(env: dict[str, str] | None = None) -> int:
-    """Single-variant bake timeout in seconds (env `DEXENGINE_BAKE_VARIANT_S`, default `VARIANT_S=900`, min 300)."""
+    """Single-variant bake timeout in seconds (env `DEXENGINE_BAKE_VARIANT_S`, default `VARIANT_S=2400`, min 300)."""
     src = os.environ if env is None else env
     raw = str(src.get(ENV_VARIANT_S, "")).strip()
     if raw.isdigit():
         return max(300, int(raw))
     return VARIANT_S
+
+
 #: env of the chain's final_guard ledger and the cross repair ledger: the augment does not write canonical ledgers
 #: (removed from the server and client env).
 NO_LEDGER_ENV = ("DEXENGINE_FINAL_GUARD_LEDGER", "DEXENGINE_XR_LEDGER")
@@ -288,8 +291,8 @@ def alias_base(src, shadow: Path, name: str) -> list[str]:
     """The base of variant V = the base of the original clip (a rigid move does not change the base): the base layer
     entries the bake steps find by tree name (paths.clip_name) (the retiming support stamp coords.stamp_scene -> the
     contact sidecar contact_base/<clip>_<side>.npz · the base tree of that fingerprint paths.ref_base_dir/<clip>) get
-    a **relative** symlink with V's name in the shadow (to the original sibling in the same folder; siblings are
-    managed by the layer rules augment.scene shadow_dir · relink_shadow); not a copy. Only the bake steps read them
+    a relative symlink with V's name in the shadow. This layer links the source clip and the
+    requested variants in the same directory. Only the bake steps read them
     (env and record read the stamped task_info) · the augment pack does not send symlinks outside variant folders."""
     clip = src.tree_name.removesuffix(P.TREE_SFX)
     vclip = P.clip_name(name)
@@ -311,32 +314,11 @@ def alias_base(src, shadow: Path, name: str) -> list[str]:
                     )
                 )
             continue
-        d = shadow_dir(shadow, m, str(sd.relative_to(m)))
-        for f in have:
-            if not (d / f.name).exists():
-                die(
-                    input_missing(
-                        f"shadow {d} lacks the original sibling {f.name}: "
-                        "the layer disagrees with the base (relink_shadow)"
-                    )
-                )
-            t = d / f.name.replace(clip, vclip, 1)
-            if not t.is_symlink():
-                t.symlink_to(f.name)
-            made.append(str(t.relative_to(shadow)))
+        aliases = {f.name.replace(clip, vclip, 1): f.name for f in have}
+        made.extend(link_aliases(shadow, m, sd, aliases))
     rb = P.ref_base_dir(str(src.ti.get("dataset_name")), str(src.ti.get("hand")), str(src.ti.get("embodiment_type")))
     if (rb / clip).is_dir():
-        d = shadow_dir(shadow, m, str(rb.relative_to(m)))
-        if not (d / clip).exists():
-            die(
-                input_missing(
-                    f"shadow {d} lacks the original sibling {clip}: the layer disagrees with the base (relink_shadow)"
-                )
-            )
-        t = d / vclip
-        if not t.is_symlink():
-            t.symlink_to(clip)
-        made.append(str(t.relative_to(shadow)))
+        made.extend(link_aliases(shadow, m, rb, {vclip: clip}))
     return made
 
 

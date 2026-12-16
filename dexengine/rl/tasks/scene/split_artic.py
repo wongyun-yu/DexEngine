@@ -135,6 +135,10 @@ def side_of(name: str) -> str | None:
         return "right"
     if name.replace("left_", "right_", 1) != name:
         return "left"
+    if "arm_r_" in name:
+        return "right"
+    if "arm_l_" in name:
+        return "left"
     return None
 
 

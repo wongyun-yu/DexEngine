@@ -255,10 +255,13 @@ def depth_to_png16(depth_m):
     """Metres -> uint16 mm raw. inf, NaN and <= 0 = 0 (invalid). Above 65.535 m saturates at 65535."""
     import numpy as np
 
-    d = np.asarray(depth_m, dtype=np.float64).squeeze()
-    bad = ~np.isfinite(d) | (d <= 0)
-    mm = np.clip(np.round(d * 1000.0), 0, 65535)
-    mm[bad] = 0
+    d = np.asarray(depth_m).squeeze()
+    # Preserve float64 rounding (including half-millimetre ties) without mutating the visibility input.
+    mm = np.empty(d.shape, dtype=np.float64)
+    np.multiply(d, 1000.0, out=mm, dtype=np.float64)
+    np.rint(mm, out=mm)
+    np.clip(mm, 0, 65535, out=mm)
+    mm[~np.isfinite(d)] = 0
     return mm.astype(np.uint16)
 
 

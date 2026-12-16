@@ -66,36 +66,52 @@ def _cached_overlap_poses(binds, max_t: int, robot, movers):
     return poses, r_info, m_info
 
 
-def _step_robot_overlap(r_pos, r_quat, r_rad, r_pts, trees, best, t: int, rmats: dict) -> None:
+def _step_robot_overlap(r_pos, r_quat, r_rad, r_pts, trees, best, t: int, far_pts) -> None:
+    """Use the same expanded boxes and global far-sample stride as overlap.nearest_update."""
     import numpy as np
 
-    for nm, (tree, lo, hi, margin) in trees.items():
-        cur_best = best[nm][0]
-        eff_margin = min(margin, cur_best) if np.isfinite(cur_best) else margin
-        blo, bhi = lo - eff_margin, hi + eff_margin
-        d_box = np.linalg.norm(r_pos - np.clip(r_pos, blo, bhi), axis=1)
-        hit = np.nonzero(d_box <= r_rad)[0]
-        if not len(hit):
-            continue
-        wchunks = []
-        for idx in hit:
-            R = rmats.get(idx)
-            if R is None:
-                R = rmats[idx] = _qmat_wxyz(r_quat[idx])
-            wchunks.append(r_pts[idx] @ R.T + r_pos[idx])
-        W = np.concatenate(wchunks, axis=0) if len(wchunks) > 1 else wchunks[0]
-        if eff_margin == margin and cur_best >= margin:
-            near = W[np.all((blo <= W) & (bhi >= W), axis=1)]
-            if not len(near):
-                d = float(tree.query(W[::ROLL_FAR_STRIDE], workers=1)[0].min())
-                if d < best[nm][0]:
-                    best[nm] = (d, int(t))
-                continue
-            W = near
-        ub = float(cur_best) if np.isfinite(cur_best) else np.inf
-        d = float(tree.query(W, distance_upper_bound=ub, workers=1)[0].min())
+    if not far_pts:
+        return
+    rotations, world = {}, {}
+
+    def transform(i, pts):
+        if i not in rotations:
+            rotations[i] = _qmat_wxyz(r_quat[i])
+        return pts @ rotations[i].T + r_pos[i]
+
+    far = None
+    for nm, (tree, lo, hi) in trees.items():
+        # trees_of has already applied ROLL_MEASURE_M. Only transform links reaching its box.
+        hit = np.flatnonzero(np.linalg.norm(r_pos - np.clip(r_pos, lo, hi), axis=1) <= r_rad)
+        near = []
+        for i in hit:
+            if i not in world:
+                world[i] = transform(i, r_pts[i])
+            points = world[i]
+            inside = points[np.all((lo <= points) & (points <= hi), axis=1)]
+            if len(inside):
+                near.append(inside)
+        if near:
+            query = np.concatenate(near) if len(near) > 1 else near[0]
+        elif best[nm][0] <= ROLL_MEASURE_M:
+            continue  # Every point is outside the expanded box, so none can improve this minimum.
+        else:
+            if far is None:
+                far = np.concatenate([transform(i, pts) for i, pts in far_pts])
+            query = far
+        d = float(tree.query(query, distance_upper_bound=best[nm][0], workers=1)[0].min())
         if d < best[nm][0]:
             best[nm] = (d, int(t))
+
+
+def _far_samples(points, stride):
+    """Link-local slices equivalent to concatenating all world points and taking [::stride]."""
+    offset = 0
+    for i, link in enumerate(points):
+        samples = link[(-offset) % stride :: stride]
+        if len(samples):
+            yield i, samples
+        offset += len(link)
 
 
 def _step_mover_pen(m_pos, m_quat, m_rad, m_pts, solids, solid_wbox, best_o, t: int, OV) -> None:
@@ -127,9 +143,12 @@ def _fast_rollout_loop(binds, write, usteps, robot, movers, arts, trees, solids,
     m_pts = [np.ascontiguousarray(P, dtype=np.float64) for _, _, P in movers]
     m_rad = np.array([float(np.linalg.norm(P, axis=1).max()) if len(P) else 0.0 for P in m_pts], dtype=np.float64)
     solid_wbox = {}
-    for nm, (parts, _R, _pos) in solids.items():
-        pts_w = np.concatenate([v @ _R.T + _pos for v, _n in parts], axis=0)
-        solid_wbox[nm] = (pts_w.min(0) - 0.01, pts_w.max(0) + 0.01)
+    for nm, (shape, rotation, center) in solids.items():
+        # solids_of returns convex_depth.shape, with (vertices, normals, constants) per hull.
+        vertices = np.concatenate([v for v, _, _ in shape["hulls"]])
+        world = vertices @ rotation.T + center
+        solid_wbox[nm] = (world.min(0) - 0.01, world.max(0) + 0.01)
+    far_pts = list(_far_samples(r_pts, ROLL_FAR_STRIDE))
     poses, r_info, m_info = _cached_overlap_poses(binds, max(usteps) if usteps else -1, robot, movers)
     for t in usteps:
         if poses is None:
@@ -145,7 +164,7 @@ def _fast_rollout_loop(binds, write, usteps, robot, movers, arts, trees, solids,
         else:
             r_pos = np.array([poses[nm]["body_pos"][t, bi] for nm, _, bi in r_info])
             r_quat = np.array([poses[nm]["body_quat"][t, bi] for nm, _, bi in r_info])
-        _step_robot_overlap(r_pos, r_quat, r_rad, r_pts, trees, best, t, {})
+        _step_robot_overlap(r_pos, r_quat, r_rad, r_pts, trees, best, t, far_pts)
         if movers:
             if poses is None:
                 m_pos = np.array(

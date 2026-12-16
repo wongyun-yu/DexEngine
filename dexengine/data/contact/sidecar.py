@@ -40,7 +40,6 @@ from multiprocessing import Pool
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation as Rot
 
 from dexengine.core import capacity  # noqa: E402
 from dexengine.core import paths as P  # noqa: E402
@@ -65,12 +64,6 @@ def _surf_key(o: dict) -> str:
     """Surface dictionary key: obj_id plus whether articulated. Rigid uses surface_points.npz · articulated uses
     surface_parts.npz."""
     return f"{o['obj_id']}#artic" if o.get("articulation") else str(o["obj_id"])
-
-
-def _axis_rot(axis, theta):
-    a = np.asarray(axis, float)
-    a = a / (np.linalg.norm(a) + 1e-12)
-    return Rot.from_rotvec(a[None, :] * np.asarray(theta, float)[:, None]).as_matrix()  # (T,3,3)
 
 
 def _same_npz(out: Path, payload: dict, ignore: tuple = ()) -> bool:

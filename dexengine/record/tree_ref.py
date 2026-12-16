@@ -52,6 +52,7 @@ import time
 from pathlib import Path
 
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import input_missing
 
 DL = P.data_layout
@@ -156,9 +157,7 @@ def record_root(doc: dict, rec: Path) -> Path:
 def _put(d: Path, doc: dict) -> None:
     body = json.dumps(doc, ensure_ascii=False, indent=1) + "\n"
     for name, text in ((NAME, body), (LIST, _base(doc["clip"]) + "\n")):
-        tmp = d / f".{name}.tmp"
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, d / name)
+        write_atomic(d / name, text, encoding="utf-8")
 
 
 def write(d: Path, root: Path, clip: str) -> Path:

@@ -1,137 +1,38 @@
-"""Placement augment: the shadow data root and the rigid transform on the desk plane (including the tree array
-transform rigid_any; written by augment.place_gen and exported again)."""
+"""Rigid placement transforms and articulated-object verification in scene and tree coordinates."""
 
 from __future__ import annotations
-
-import contextlib
-import os
-from pathlib import Path
 
 import numpy as np
 
 from dexengine.core.errors import InputMissingError, input_missing
+from dexengine.record.augment.shadow import MARK, SHADOW_LOCK, init_shadow, relink_shadow, shadow_dir
 
-MARK = "[AUG_GEN]"
-
-
-# ── shadow root ─────────────────────────────────────────────
-#: shadow layer build lock, beside the shadow root (.<root name>.shadow_dir.lock; inside the root it would mix into
-#: the augment pack's move list)
-SHADOW_LOCK = ".{}.shadow_dir.lock"
-
-
-@contextlib.contextmanager
-def _locked(shadow: Path):
-    """Shadow root lock (SHADOW_LOCK · flock): all three writers of the root (shadow_dir · init_shadow · relink_shadow)
-    hold this one. Without it, several clip gens of one spec building the same root at once move each other's identity
-    record tmp and two of them create the same sibling symlink."""
-    import fcntl
-
-    shadow.parent.mkdir(parents=True, exist_ok=True)
-    with open(shadow.parent / SHADOW_LOCK.format(shadow.name), "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        yield
-
-
-def _link(t: Path, ch: Path) -> bool:
-    """Sibling symlink t -> ch; True when created. False when a link to the same target already exists (another writer
-    made it first). Anything else dies (never silently overwritten or skipped)."""
-    try:
-        t.symlink_to(ch)
-        return True
-    except FileExistsError:
-        if t.is_symlink() and os.readlink(t) == str(ch):
-            return False
-        raise SystemExit(
-            f"{MARK} ✗ shadow {t} already exists and does not point to {ch} "
-            f"({os.readlink(t) if t.is_symlink() else 'a real entry'})"
-        ) from None
-
-
-def shadow_dir(shadow: Path, main: Path, rel: str) -> Path:
-    """Makes shadow/rel a real directory (ancestors real directories too; the other siblings are symlinks to main), the
-    original entries of rel symlinks. Turning a symlink into a real directory happens inside the shadow root lock
-    (_locked), so unlink, mkdir and sibling symlinks of two processes building the same layer first do not cross."""
-    with _locked(shadow):
-        return _shadow_dir(shadow, main, rel)
-
-
-def _shadow_dir(shadow: Path, main: Path, rel: str) -> Path:
-    parts = Path(rel).parts
-    cur_s, cur_m = shadow, main
-    for p in parts:
-        # cur_s must be a real directory: fill the sibling symlinks
-        if not cur_s.is_dir() or cur_s.is_symlink():
-            raise SystemExit(f"{MARK} shadow {cur_s} is not a real directory")
-        nxt_s, nxt_m = cur_s / p, cur_m / p
-        if nxt_s.is_symlink():
-            nxt_s.unlink()
-        if not nxt_s.exists():
-            nxt_s.mkdir()
-            if nxt_m.is_dir():
-                for ch in nxt_m.iterdir():
-                    t = nxt_s / ch.name
-                    if not t.exists() and not t.is_symlink():
-                        _link(t, ch)
-        cur_s, cur_m = nxt_s, nxt_m
-    return cur_s
-
-
-def relink_shadow(shadow: Path, main: Path) -> tuple[int, int]:  # noqa: V103 — used by experiments/policies/dense_render.py
-    """Realigns the shadow layers to the data root main: fills missing siblings of every real directory with symlinks
-    to main (a shadow received from another machine; the same layer rule as shadow_dir · init_shadow) and removes
-    sibling symlinks pointing to entries deleted from main (layer = main + overwritten entries; tidying main's top
-    entries leaves broken sibling links). Other entries are not touched. The identity record's base is rewritten to
-    this machine's main too (data_layout.write_shadow_record).
-    Returns (symlinks created, broken sibling symlinks removed)."""
-    with _locked(shadow):
-        return _relink_shadow(shadow, main)
-
-
-def _relink_shadow(shadow: Path, main: Path) -> tuple[int, int]:
-    from dexengine.core import paths as P
-
-    P.data_layout.write_shadow_record(str(shadow), str(main), "aug_place")
-    n = gone = 0
-    for root, dirs, files in os.walk(shadow):
-        rp = Path(root)
-        rel = rp.relative_to(shadow)
-        if rel.parts and rel.parts[0] == "_ik_tmp":
-            dirs[:] = []
-            continue
-        m = main / rel
-        for nm in dirs + files:  # sibling symlink = main / rel / name; removed when its target is gone
-            t = rp / nm
-            if t.is_symlink() and os.readlink(t) == str(m / nm) and not (m / nm).exists() and not (m / nm).is_symlink():
-                t.unlink()
-                gone += 1
-        dirs[:] = [d for d in dirs if not (rp / d).is_symlink()]
-        if not m.is_dir():
-            continue
-        for ch in m.iterdir():
-            if rel == Path(".") and ch.name == ".git":
-                continue
-            t = rp / ch.name
-            if not t.exists() and not t.is_symlink():
-                n += _link(t, ch)
-    return n, gone
-
-
-def init_shadow(shadow: Path, main: Path) -> None:
-    """Shadow root: links main's top entries as symlinks and writes the identity (data_layout.write_shadow_record, use
-    aug_place). The data root guard accepts registered shadows only (links only to the base main; writing to base data
-    dies)."""
-    from dexengine.core import paths as P
-
-    with _locked(shadow):
-        shadow.mkdir(parents=True, exist_ok=True)
-        P.data_layout.write_shadow_record(str(shadow), str(main), "aug_place")
-        for ch in main.iterdir():
-            if ch.name == ".git":
-                continue
-            t = shadow / ch.name
-            if not t.exists() and not t.is_symlink():
-                _link(t, ch)
+# Plugins may still import the shadow operations from scene.
+__all__ = [
+    "MARK",
+    "SHADOW_LOCK",
+    "init_shadow",
+    "relink_shadow",
+    "shadow_dir",
+    "rz",
+    "scene_to_tree_vec",
+    "tree_to_scene_pts",
+    "quat_left",
+    "qz_of",
+    "Tf",
+    "variant_tf",
+    "record_tf",
+    "rigid_any",
+    "ARTIC_MARK",
+    "RIGID_TOL",
+    "JOINT_TYPES",
+    "die",
+    "tree_combo",
+    "check_tree_combo",
+    "artic_spec",
+    "part_poses",
+    "oracle",
+]
 
 
 # ── transform ────────────────────────────────────────────────
@@ -376,11 +277,6 @@ def _qmat(w: np.ndarray) -> np.ndarray:
     )
 
 
-def _rz(deg: float) -> np.ndarray:
-    a = np.deg2rad(deg)
-    return np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
-
-
 def _joint(axis, pos, typ, th):
     """Joint angle/displacement th (T,) -> pose of the child (moving part) relative to the parent (root) (R (T,3,3),
     p (T,3))."""
@@ -407,7 +303,7 @@ def oracle(spec: list, src_kin: dict, var_kin: dict, src_ikr: dict, var_ikr: dic
     ap = var_ti["aug_place"]
     yaw, d = float(ap["yaw_deg"]), np.array([ap["dx_scene"], ap["dy_scene"], 0.0])
     piv = tree_to_scene_pts(np.array([ap["pivot_tree"][0], ap["pivot_tree"][1], 0.0]))
-    R = _rz(yaw)
+    R = rz(yaw)
     tf_s = lambda x: (np.asarray(x, float) - piv) @ R.T + piv + d  # noqa: E731  (scene coordinate rigid transform, one record)
     o = {
         "hinge_bytes": True,

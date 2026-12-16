@@ -8,6 +8,7 @@ import json
 import types
 from pathlib import Path
 
+from dexengine.core.atomic import write_atomic
 from dexengine.record.text import api as CTA
 from dexengine.record.text.api import MARK, die
 
@@ -60,9 +61,7 @@ def load(root: Path) -> tuple[dict, dict]:
 
 
 def save(root: Path, st: dict) -> None:
-    tmp = root / "track_state.json.tmp"
-    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1))
-    tmp.replace(root / "track_state.json")
+    write_atomic(root / "track_state.json", json.dumps(st, ensure_ascii=False, indent=1))
 
 
 def now_utc() -> dt.datetime:

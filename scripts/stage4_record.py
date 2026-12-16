@@ -8,11 +8,14 @@ Usage: python scripts/stage4_record.py <command> [args...]      (retarget venv p
   bundle         record one bundle: stage 1 rollouts, render, store (dexengine.record.bundle)
   decoupled      run CPU/GPU decoupled Stage-4 queue & workers (dexengine.record.pipeline.decoupled)
   preflight      validate dataset trees, symlinks, holds, and augvis assets (dexengine.record.pipeline.preflight)
+  warm-pose      populate the CPU collision cache before running the pose judge (Isaac interpreter)
   merge          merge pieces into the final LeRobot dataset (dexengine.record.store.merge)
   scene-layout   write / check the scene layout sidecar of final datasets (dexengine.record.store.scene_layout)
   scene-manifest write / check the scene manifest sidecar of a final dataset (dexengine.record.store.scene_manifest)
   look-mirror    build / verify the local look-D asset mirror (dexengine.record.looks.look_d)
   assets         build the visual-augmentation asset root (dexengine.record.looks.augvis.assets)
+  aug-rooms      list / inspect / sample the v0.7 40-scene real-world deployment rooms
+  aug-photometric inspect / sample / benchmark v0.7 lighting & photometric jitter controls
   text           language annotations of final datasets (dexengine.record.text.pipeline)
 
   --data-root DIR (any command): the data root (dexengine.core.config), exported to the processes the command starts.
@@ -37,11 +40,14 @@ COMMANDS = {
     "bundle": "dexengine.record.bundle",
     "decoupled": "dexengine.record.pipeline.decoupled",
     "preflight": "dexengine.record.pipeline.preflight",
+    "warm-pose": "dexengine.record.augment.warm_pose",
     "merge": "dexengine.record.store.merge",
     "scene-layout": "dexengine.record.store.scene_layout",
     "scene-manifest": "dexengine.record.store.scene_manifest",
     "look-mirror": "dexengine.record.looks.look_d",
     "assets": "dexengine.record.looks.augvis.assets",
+    "aug-rooms": "dexengine.record.looks.augvis.rooms",
+    "aug-photometric": "dexengine.record.looks.augvis.photometric",
     "text": "dexengine.record.text.pipeline",
 }
 NEEDS_ENV = {"drive": ("DEXENGINE_MAIN_ROOT", "DEXENGINE_RL_QUEUE_ROOT")}

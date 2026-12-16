@@ -18,6 +18,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation as _Rot
 
 
+def hinge_rotations(axis, theta) -> np.ndarray:
+    """Per-frame rotation matrices for a hinge axis and a sequence of angles in radians."""
+    a = np.asarray(axis, float)
+    a = a / (np.linalg.norm(a) + 1e-12)
+    return _Rot.from_rotvec(a[None, :] * np.asarray(theta, float)[:, None]).as_matrix()
+
+
 def pose_points(V: np.ndarray, pose: dict | None) -> np.ndarray:
     """Move points by a link-frame pose ``{pos, quat_wxyz}`` (``None`` keeps them): ``V' = R V + p``.
 

@@ -50,7 +50,13 @@ class _Run:
 
     def capture_at(self, fr: int, n: int = WARM) -> dict:
         self.write(self.steps[fr])
-        return self.rig.capture(n)
+        cap = self.rig.capture(n)
+        params = getattr(self, "active_photometric", None)
+        if params is not None:
+            from dexengine.record.looks.augvis import photometric as PH
+
+            return PH.apply_photometric_cap(cap, params)
+        return cap
 
     @staticmethod
     def save(img, p: Path) -> None:
@@ -321,16 +327,31 @@ class _Run:
             raise SystemExit(f"[PRINT_KEEP] {spec.get('name')} kept objects {keep} != scene roots {ids}")
         return [r for r in roots if r not in kept], kept
 
+    def _apply_v07_photometric(self, spec: dict, ok: dict) -> None:
+        """Sample deterministic per-episode v0.7 photometric params when enabled (no-op when disabled)."""
+        from dexengine.record.looks.augvis import photometric as PH
+
+        cfg = PH.from_env()
+        if not cfg.photometric.enabled:
+            self.active_photometric = None
+            return
+        seed = PH.card_seed(str(getattr(self, "clip", "") or ""), spec)
+        params = PH.sample_photometric(seed, cfg.photometric)
+        self.active_photometric = params
+        ok["photometric"] = params.to_dict()
+        print(f"{MARK} v07 photometric {spec.get('name')} {params.describe()}", flush=True)
+
     def apply_spec(self, spec):
         """Applies a variation (materials, light, distractors; no convergence). render.clip_session uses this path too
         (convergence is its render's)."""
         d = self.desk
         desk_pt = (0.5 * (d["near_x"] + d["far_x"]), d["cy"], d["top_z"] + float(d.get("aerial_desk_dz") or 0.0))
         ok = SC.apply_materials_lights(self.stage, spec, self.man, self.root, self.aerial, desk_pt)
+        self._apply_v07_photometric(spec, ok)
         placed, dropped = (
             SW.place_distractors(self.stage, spec, self.ctx, self.man, self.root) if not self.aerial else ([], [])
         )
-        from dexengine.record.render import batched as BR
+        from dexengine.record.render import batch_scene as BR
 
         if not self.aerial and BR.batched_env_count(self.stage) > 1:
             BR.mirror_distractors(self.stage)

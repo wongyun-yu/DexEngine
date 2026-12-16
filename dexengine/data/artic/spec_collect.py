@@ -13,6 +13,7 @@ import numpy as np
 
 from dexengine.core import capacity
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic
 from dexengine.data.artic import limits as AL
 from dexengine.data.artic import (
     range_src as RS,  # owner of the source records (hand-independent, measured once and fixed)
@@ -272,9 +273,7 @@ def update(write: bool = True, out: Path | None = None, remeasure: bool = False)
             FM.SECTION: fixed,
             RS.SRC: src_doc,
         }
-        tmp = out.with_suffix(".tmp")
-        tmp.write_text(json.dumps(res, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        tmp.replace(out)
+        write_atomic(out, json.dumps(res, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         wrote = True
     sha = hashlib.sha256(out.read_bytes()).hexdigest()[:12] if out.is_file() else "-"
     return {

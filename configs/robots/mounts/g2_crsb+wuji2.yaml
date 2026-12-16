@@ -1,0 +1,55 @@
+# g2_crsb + wuji2 — mount spec (dexengine.core.embodiment). Wuji Hand 2 beta2 on AGIBOT G2 CRS-B.
+# Derived from official Agibot g2_crsB_wuji.urdf.xacro (arm_{l,r}_end_link -> hand_{l,r}_base_link: z=+0.0341 m,
+# yaw=+-pi/2 -> arm_{l,r}_link7 x = 0.0900 + 0.0341 = 0.1241 m) combined with the measured 1.880 deg mounting-face
+# tilt and center offset of Wuji2 beta2's integrated mount_flange.STL (assets/robots/vendor/wuji2/wrist_frames.urdf):
+#   right: R = Ry(-pi/2) @ Ry(-0.0328148835) @ Rx(+0.0005002676), xyz = [0.1241, +0.00022364, +0.00302921]
+#   left:  R = Ry(-pi/2) @ Ry(-0.0328148835) @ Rx(-0.0005002676), xyz = [0.1241, -0.00022364, +0.00302921]
+# Verified on both {r,l}_mount_flange.STL meshes: the flat arm-side face of mount_flange sits parallel to G2's flange
+# to < 0.001 deg, centered on (y=0, z=0) within 0.2 mm, at x=95.600 mm (exact 5.600 mm gap from G2's flange face at
+# x=90.000 mm). At G2 T-pose (q=0), fingers point straight out (+-Y), thumbs point forward (+X), palms face down (-Z),
+# matching official Agibot g2_crsB_wuji 1:1.
+# Uses translation.measured because wuji2's root frame points fingers along -z (not +z).
+arm: g2_crsb
+hand: wuji2
+translation:
+  measured:
+    right: [0.1241, 0.00022364, 0.00302921]
+    left: [0.1241, -0.00022364, 0.00302921]
+rotation:
+  right: [0.695410291, 0.000173946, -0.718612876, 0.000179749]
+  left: [0.695410291, -0.000173946, -0.718612876, -0.000179749]
+provisional: false
+provenance: 'Agibot g2_crsB_wuji.urdf.xacro (0.0341 m offset + official triad) + wuji2 wrist_frames.urdf 1.88 deg flange-flat compensation'
+assumptions: []
+# Render-only 5.6 mm wrist adapter collar (dexengine/robots/mount_parts.py) filling the exact 5.600 mm gap between
+# G2's arm_{l,r}_link7 flange face (x=90.000 mm, OD 63 mm) and Wuji2's integrated mount_flange.STL face (x=95.600 mm,
+# 60 x 60 mm) so the render has zero floating wrist gap.
+render_visual_parts:
+- name: adapter_body
+  mesh: assets/robots/mounts/g2_crsb+wuji2/adapter_body.stl
+  mesh_sha256: 925f422d095e00291cd4c29ec6f2fdbbf32bba033c58c482f7edc0623471edae
+  ee_to_part_pos: [0.09, 0.0, 0.0]
+  ee_to_part_quat: [0.7071067811865476, 0.0, -0.7071067811865476, 0.0]
+  part_to_mesh_pos: [0.0, 0.0, 0.0]
+  part_to_mesh_quat: [1.0, 0.0, 0.0, 0.0]
+  color: [0.115, 0.125, 0.14]
+  metallic: 0.6
+  roughness: 0.45
+  sources:
+  - [mesh, 'dexengine/robots/mount_parts.py PARTS[(g2_crsb, wuji2)][adapter_body]: z -0.0056..0 = 5.6 mm gap from G2 flange face (x=90.0 mm, OD 63/61 mm) to Wuji2 mount_flange face (x=95.6 mm, 60x60 mm), bore OD 34 mm']
+  - [ee_to_part, 'G2 CRS-B arm_{l,r}_link7 flange face xyz=[0.09,0,0] + Ry(-pi/2) aligning part -z along flange approach +x']
+  - [material, 'dark anodised grey']
+- name: adapter_band
+  mesh: assets/robots/mounts/g2_crsb+wuji2/adapter_band.stl
+  mesh_sha256: 0ebd08768d69c791cea26ca7b291cf5bc2de238ee841f87e4f5d5719dfdc8224
+  ee_to_part_pos: [0.09, 0.0, 0.0]
+  ee_to_part_quat: [0.7071067811865476, 0.0, -0.7071067811865476, 0.0]
+  part_to_mesh_pos: [0.0, 0.0, 0.0]
+  part_to_mesh_quat: [1.0, 0.0, 0.0, 0.0]
+  color: [0.05, 0.47, 0.52]
+  metallic: 0.3
+  roughness: 0.4
+  sources:
+  - [mesh, 'dexengine/robots/mount_parts.py PARTS[(g2_crsb, wuji2)][adapter_band]: 1.2 mm signature teal accent band seated in collar waist']
+  - [ee_to_part, 'as adapter_body']
+  - [material, 'signature teal/cyan accent']

@@ -25,12 +25,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
 from dexengine.core import config
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic
 from dexengine.record.scene import manifest as MF
 from dexengine.record.store import merge_check as MC
 from dexengine.record.store import merge_rows as MR
@@ -160,9 +160,7 @@ def write_sidecar(final: Path, hand: str, ds: str, new: list) -> int:
         have = {_key(r["card"]): r for r in MC.jsonl(_sidecar(final))} | {_key(r["card"]): r for r in new}
         body = "".join(row_line(have[k]) for k in order if k in have)
         p = _sidecar(final)
-        tmp = p.with_name(p.name + f".part.{os.getpid()}")
-        tmp.write_text(body, encoding="utf-8")
-        os.replace(tmp, p)
+        write_atomic(p, body, encoding="utf-8")
     return sum(k in have for k in order)
 
 

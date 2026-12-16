@@ -1,0 +1,49 @@
+# g2_crsb + sharpa_wave — mount spec (dexengine.core.embodiment).
+# offset = the ROKAE CRS-B flange (arm_{l,r}_link7 xyz [0.09, 0, 0], approach [+1, 0, 0]) + a provisional 16 mm
+# wrist adapter clearance to Sharpa Wave's flange root ({side}_hand_flange, mount_face_to_root 0) -> [0.106, 0, 0].
+# rotation = exact Agibot G2 official hand triad (matching g2_crsB_wuji.urdf.xacro):
+#   right: hand +z (fingers) -> arm_r_link7 +x, hand +y (thumb) -> +z, hand +x (palm) -> +y  -> q=(0.5, 0.5, 0.5, 0.5)
+#   left:  hand +z (fingers) -> arm_l_link7 +x, hand -y (thumb) -> +z, hand +x (palm) -> -y  -> q=(0.5, -0.5, 0.5, -0.5)
+# At G2 T-pose (q=0), fingers point straight out (+-Y), thumbs point forward (+X), palms face down (-Z).
+arm: g2_crsb
+hand: sharpa_wave
+translation:
+  stack: {adapter_thickness: 0.016}
+rotation:
+  right: [0.5, 0.5, 0.5, 0.5]
+  left: [0.5, -0.5, 0.5, -0.5]
+provisional: true
+provenance: 'Agibot G2 CRS-B arm_{l,r}_end_joint (xyz=[0.09,0,0], approach=+x) + official G2 hand triad + 16 mm provisional spacer'
+assumptions:
+- '16 mm provisional adapter thickness between G2 ROKAE CRS-B flange (OD 63 mm) and Sharpa Wave flange (OD 56.4 mm)'
+# Render-only 16 mm wrist adapter (dexengine/robots/mount_parts.py): solid of revolution about part z (z=0 at arm
+# flange face, hand toward -z), oriented onto arm_{l,r}_link7 +x via Ry(-pi/2) = [0.7071067811865476, 0, -0.7071067811865476, 0].
+render_visual_parts:
+- name: spacer_body
+  mesh: assets/robots/mounts/g2_crsb+sharpa_wave/spacer_body.stl
+  mesh_sha256: 73d2a3c69cb1682d11ee4dc80c027bdc98d80292e4888151e0c2e9aa15043cc6
+  ee_to_part_pos: [0.09, 0.0, 0.0]
+  ee_to_part_quat: [0.7071067811865476, 0.0, -0.7071067811865476, 0.0]
+  part_to_mesh_pos: [0.0, 0.0, 0.0]
+  part_to_mesh_quat: [1.0, 0.0, 0.0, 0.0]
+  color: [0.115, 0.125, 0.14]
+  metallic: 0.6
+  roughness: 0.45
+  sources:
+  - [mesh, 'dexengine/robots/mount_parts.py PARTS[(g2_crsb, sharpa_wave)][spacer_body]: z -0.016..0 = 16 mm adapter_thickness, OD 63 mm (61 mm chamfer) matching ROKAE arm_link7 flange tapering to Sharpa OD 56.4 mm collar, bore OD 34 mm']
+  - [ee_to_part, 'G2 CRS-B arm_{l,r}_link7 flange face xyz=[0.09,0,0] + Ry(-pi/2) aligning part -z along flange approach +x']
+  - [material, 'dark anodised grey (matching rby1+sharpa_wave spacer aesthetic)']
+- name: spacer_band
+  mesh: assets/robots/mounts/g2_crsb+sharpa_wave/spacer_band.stl
+  mesh_sha256: 490fe9327ebf8db4f12120570472607e3dec8e78e269cc6af03964de24954e94
+  ee_to_part_pos: [0.09, 0.0, 0.0]
+  ee_to_part_quat: [0.7071067811865476, 0.0, -0.7071067811865476, 0.0]
+  part_to_mesh_pos: [0.0, 0.0, 0.0]
+  part_to_mesh_quat: [1.0, 0.0, 0.0, 0.0]
+  color: [0.05, 0.47, 0.52]
+  metallic: 0.3
+  roughness: 0.4
+  sources:
+  - [mesh, 'dexengine/robots/mount_parts.py PARTS[(g2_crsb, sharpa_wave)][spacer_band]: 2.1 mm signature teal accent band seated in waist']
+  - [ee_to_part, 'as spacer_body']
+  - [material, 'signature teal/cyan accent']

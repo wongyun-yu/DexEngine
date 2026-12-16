@@ -208,11 +208,44 @@ def _lights(stage, spec: dict, man: dict, root: Path, desk_pt) -> dict:
     return {"panels": len(on), "gains": [round(g, 3) for g in gains], "dome": dome}
 
 
+def _apply_v07_room(stage, spec: dict, root: Path, aerial: bool) -> dict | None:
+    """Apply a v0.7 40-scene real-world deployment room + lighting jitter when `V07_AUG_ROOMS=1` (else None)."""
+    from dexengine.record.looks.augvis import photometric as PH
+    from dexengine.record.looks.augvis import rooms as RM
+
+    cfg = PH.from_env()
+    pinned = spec.get("v07_room") or cfg.room_id
+    if not cfg.aug_rooms and not spec.get("v07_room"):
+        return None
+    # Brightness retries share depth with the original draw. Keep the room geometry fixed.
+    if spec.get("v07_seed") is not None:
+        room_seed = light_seed = int(spec["v07_seed"])
+    else:
+        clip = str(spec.get("clip") or "")
+        room_seed = PH.episode_seed(clip, str(spec.get("place_seed", 0)), str(spec.get("name") or ""))
+        light_seed = PH.card_seed(clip, spec) if spec.get("spare") is not None else room_seed
+    room = RM.sample_room(room_seed, domains=cfg.domains, room_id=pinned)
+    light_sample = RM.sample_room_lighting(room, light_seed, cfg.lighting)
+    room_res = RM.apply_room_to_stage(stage, room, light_sample, augvis_root=root, aerial=aerial)
+    print(f"{MARK} v07 room={room.id} ({room.domain}) | {light_sample.describe()}", flush=True)
+    return {
+        "desk": True,
+        "floor": True,
+        "wall": True,
+        "lights": room_res["lighting"],
+        "room_aug": room_res,
+        "v07_exposure_s": light_sample.exposure_s,
+    }
+
+
 def apply_materials_lights(stage, spec: dict, man: dict, root: Path, aerial: bool, desk_pt) -> dict:
     """Material names are new per variation (redefining a shader at the same path keeps the previous variation's
     inputs)."""
     import re
 
+    v07_res = _apply_v07_room(stage, spec, root, aerial)
+    if v07_res is not None:
+        return v07_res
     tabs = AC.materials(man)
     ok = {}
     z = (0, 0.0)
@@ -243,7 +276,7 @@ def apply_materials_lights(stage, spec: dict, man: dict, root: Path, aerial: boo
     ok["lights"] = _lights(stage, spec, man, root, desk_pt)
     if not all(ok.values()):
         raise SystemExit(f"{MARK} {spec['name']} apply failed {ok}")
-    from dexengine.record.render import batched as BR
+    from dexengine.record.render import batch_scene as BR
 
     if BR.batched_env_count(stage) > 1:
         BR.mirror_augvis_room(stage, tag, spec, ok["lights"]["gains"], ok["lights"]["dome"] != "none")

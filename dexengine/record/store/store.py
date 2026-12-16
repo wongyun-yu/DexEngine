@@ -5,13 +5,13 @@ Layout (LeRobot v2.1; differences are described by the `collect` field of meta/i
   meta/episodes.jsonl (per episode: selection table, camera_pose = extrinsics of both ego eyes, exo and head joints) ·
   meta/tasks.jsonl · meta/collect.json (provenance: cell, clip completion rates, switches, controller). Camera values
   come from render_meta.json `camera`, copied by store.meta.camera_intrinsics / camera_pose (never recomputed).
-  data/chunk-000/episode_<i>.parquet    one row per policy step (50 Hz): joint state, policy output, absolute joint
+  data/chunk-<c>/episode_<i>.parquet    one row per policy step (50 Hz): joint state, policy output, absolute joint
                                         targets, objects, reference, tracking error, video_frame_index (nearest frame)
-  videos/chunk-000/observation.images.{ego_left,ego_right,exo}/episode_<i>.mp4   H.264 30 fps
-  depth/chunk-000/observation.depth.ego_left/episode_<i>.npy.zst  uint16 mm, 0 = invalid, 30 fps (render.writer)
-  forces/chunk-000/episode_<i>.npz      t, force_total, force_object, quality.*, *.force_n_clean, partner split
+  videos/chunk-<c>/observation.images.{ego_left,ego_right,exo}/episode_<i>.mp4   H.264 30 fps
+  depth/chunk-<c>/observation.depth.ego_left/episode_<i>.npy.zst  uint16 mm, 0 = invalid, 30 fps (render.writer)
+  forces/chunk-<c>/episode_<i>.npz      t, force_total, force_object, quality.*, *.force_n_clean, partner split
                                         (keys and rules: store.force)
-  head_view/chunk-000/episode_<i>.npz   hand-in-head-view marks (render.visibility)
+  head_view/chunk-<c>/episode_<i>.npz   hand-in-head-view marks (render.visibility)
 Differences from LeRobot: low-dimensional data at 50 Hz vs video at 30 fps (videos align to the nearest step via
 video_frame_index); depth and forces are extra folders outside the LeRobot standard.
 Tracking error = rl.eval.traj_select.errors (the same function as the selection score). Success = the judge's
@@ -22,26 +22,37 @@ definition (stage-1 recorder). Head joint columns = render measurement, episode 
 from __future__ import annotations
 
 import json
-import os
 import shutil
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 import numpy as np
 
+from dexengine.core.atomic import link_or_copy, write_atomic
 from dexengine.core.errors import InputMissingError
 from dexengine.record.looks import look_settle as LS
 from dexengine.record.render import cameras as CAMS
+from dexengine.record.render import depth as CD
 from dexengine.record.render import visibility as HV
-from dexengine.record.render import writer as CD
 from dexengine.record.rollout import recorder as REC
+from dexengine.record.store import depth_links
 from dexengine.record.store import embodiment as SE
 from dexengine.record.store import force as CF
 from dexengine.record.store import form as FM
 from dexengine.record.store import lerobot as CL
 from dexengine.record.store import meta as CM
 from dexengine.record.store import slots as CK
+from dexengine.record.store.layout import (
+    CHUNKS_SIZE,
+    DATA_PATH,
+    DEPTH_KEY,
+    DEPTH_PATH,
+    FORCE_PATH,
+    VIDEO_PATH,
+    episode_path,
+)
 from dexengine.record.store.lerobot import write_parquet
-from dexengine.record.store.tasks import episode_file, episode_subtasks, episode_task, write_task_meta
+from dexengine.record.store.tasks import episode_subtasks, episode_task, write_task_meta
 
 CODEBASE = "v2.1"
 VIDEO_KEYS = {
@@ -53,10 +64,6 @@ VIDEO_KEYS = {
     }.items()
     if k in CAMS.videos()
 }  # with the exo camera off: both head eyes only
-DEPTH_KEY = "observation.depth.ego_left"
-DATA_PATH = "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet"  # info.json path patterns
-VIDEO_PATH = "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
-CHUNKS_SIZE = 1000
 PREVIEW_MP4_MAX_MB = 8.0
 PREVIEW_IMG_W = 960  # preview still width (JPEG); the dataset mp4 keeps full size
 LOOK_KEYS = ("tonemap", "whitepoint", "rtx", "panels", "materials", "props", "light_variation", "supports")
@@ -193,32 +200,22 @@ def rendered_episode(tf, TS, it: dict) -> tuple[dict, dict, dict]:
     return ep, rmeta, CM.render_fix(ep["cols"], tf.entities, ep["channels"], rmeta)
 
 
-def _link_or_copy(src: Path, dst: Path) -> None:
-    """Hardlink when on the same filesystem, else shutil.copy2."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        dst.unlink()
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
-
-
-_STORE_TRAJ_CACHE: dict = {}
-
-
 def _write_episode_files(out, i, fm, extra, it, rmeta, ep, traj_cache=None):
     """Parquet, videos, depth, head video and forces of episode i."""
-    feats = write_parquet(out / f"data/chunk-000/episode_{i:06d}.parquet", fm["cols"], extra, fm["names"])
+    feats = write_parquet(out / episode_path(DATA_PATH, i), fm["cols"], extra, fm["names"])
     for v, key in VIDEO_KEYS.items():
-        dst = out / f"videos/chunk-000/{key}/episode_{i:06d}.mp4"
-        _link_or_copy(Path(it["render_dir"]) / f"{v}.mp4", dst)
-    CD.place(Path(it["render_dir"]) / CD.DEPTH_FILE, out / f"depth/chunk-000/{DEPTH_KEY}/episode_{i:06d}{CD.EXT}")
+        dst = out / episode_path(VIDEO_PATH, i, video_key=key)
+        link_or_copy(Path(it["render_dir"]) / f"{v}.mp4", dst)
+    depth_path = out / episode_path(DEPTH_PATH, i)
+    depth_links.place(Path(it["render_dir"]) / CD.DEPTH_FILE, depth_path)
+    rows, expected = CD.frames(depth_path), len(rmeta["frame_step"])
+    if rows != expected or expected < 1:
+        raise SystemExit(f"[COLLECT_STORE] episode {i}: depth rows {rows} != video frames {expected} at {depth_path}")
     HV.store(Path(it["render_dir"]), rmeta, out, i, it["clip"])
-    force_dst = out / f"forces/chunk-000/episode_{i:06d}.npz"
+    force_dst = out / episode_path(FORCE_PATH, i)
     if traj_cache is not None and "force_pack" in traj_cache:
         fo, frate, pin, fq, first_force_path = traj_cache["force_pack"]
-        _link_or_copy(first_force_path, force_dst)
+        link_or_copy(first_force_path, force_dst)
         return feats, fo, frate, pin, fq
     fo, ft = CF.force_timeline(ep["forces"], ep["step_dt"], ep["physics_dt"], ep["L"])
     frate = None
@@ -249,7 +246,7 @@ def _add_optional_fields(rmeta, line, it, tx, tt, out, i, vfi, tinfo, tf):
         line.update(text={k: v for k, v in tx.items() if k != "subtasks"}, source_label=tt["source_label"])
         if tx.get("subtasks"):  # stage texts: intervals measured on this episode
             line["subtasks"] = episode_subtasks(
-                out / f"data/chunk-000/episode_{i:06d}.parquet", out / f"forces/chunk-000/episode_{i:06d}.npz", vfi, tx
+                out / episode_path(DATA_PATH, i), out / episode_path(FORCE_PATH, i), vfi, tx
             )
     seg = tinfo.get("segment") or {}
     if int(seg.get("n") or 1) > 1:  # piece clip: original take, index, source range
@@ -269,20 +266,16 @@ def _add_optional_fields(rmeta, line, it, tx, tt, out, i, vfi, tinfo, tf):
         line[CM.RANGE_CLAMP_KEY] = rc
 
 
-def _cached_traj_bundle(out: Path, it: dict, TF, TS, K: int, J: int) -> dict:
-    # Deduplicate TF.load / episode / OWN_SLOTS / f0_hold / task / forces across 5 visual looks
+def _load_trajectory(it: dict, TF, TS) -> dict:
+    """Decode motion, task and contact metadata once for the visual variants of a trajectory."""
     src_clip = (it.get("selection") or {}).get("source_clip")
-    _tkey = (str(out), str(it["traj"]), it["clip"], K, J, str(it["task_info"]), src_clip)
-    tc = _STORE_TRAJ_CACHE.get(_tkey)
-    if tc is not None:
-        return tc
     tf = TF.load(it["traj"])
     ep_base = episode(tf, TS, it["clip"])
     ref_obj_cols = [v for k, v in sorted(ep_base["cols"].items()) if k.startswith("reference.object_pose.")]
     hold = CM.f0_hold(Path(it["task_info"]), ep_base["step_dt"], np.concatenate(ref_obj_cols, axis=1))
     task, tx, tt = episode_task(it["clip"], src_clip)
     tinfo = json.loads(Path(it["task_info"]).read_text())
-    tc = {
+    return {
         "tf": tf,
         "ep_base": ep_base,
         "hold": hold,
@@ -290,15 +283,34 @@ def _cached_traj_bundle(out: Path, it: dict, TF, TS, K: int, J: int) -> dict:
         "tinfo": tinfo,
         "case_base": clip_case(tinfo),
     }
-    if len(_STORE_TRAJ_CACHE) > 64:
-        _STORE_TRAJ_CACHE.clear()
-    _STORE_TRAJ_CACHE[_tkey] = tc
-    return tc
 
 
-def write_episode(out: Path, i: int, it: dict, index0: int, tasks: dict, TF, TS, K: int, J: int = 0) -> dict:
-    """Write episode i of a store (parquet = form columns, store.form with the dataset K)."""
-    tc = _cached_traj_bundle(out, it, TF, TS, K, J)
+def _episode_inputs(items, TF, TS, *, limit=64):
+    """Keep only trajectories needed by a later look in this store. Bound interleaved plans by LRU."""
+
+    def key(it):
+        return str(it["traj"]), it["clip"], str(it["task_info"]), (it.get("selection") or {}).get("source_clip")
+
+    remaining = Counter(map(key, items))
+    active = OrderedDict()
+    for it in items:
+        k = key(it)
+        bundle = active.pop(k, None)
+        if bundle is None:
+            bundle = _load_trajectory(it, TF, TS)
+        remaining[k] -= 1
+        if remaining[k] and limit:
+            if len(active) >= limit:
+                active.popitem(last=False)
+            active[k] = bundle
+        yield it, bundle
+
+
+def write_episode(
+    out: Path, i: int, it: dict, index0: int, tasks: dict, TF, TS, K: int, J: int = 0, *, trajectory=None
+) -> dict:
+    """Write one episode of a store, optionally sharing decoded motion with adjacent visual variants."""
+    tc = _load_trajectory(it, TF, TS) if trajectory is None else trajectory
     tf = tc["tf"]
     ep = dict(tc["ep_base"], cols={k: np.array(v, copy=True) for k, v in tc["ep_base"]["cols"].items()})
     rmeta = json.loads((Path(it["render_dir"]) / "render_meta.json").read_text())
@@ -395,7 +407,7 @@ def cameras_info(cams: list[dict]) -> dict:
 
 def fresh_out(out: Path) -> int:
     """Empty and recreate the store folder; returns the number of old episodes removed (a re-run rewrites it)."""
-    old = len(list((out / "data/chunk-000").glob("episode_*.parquet"))) if out.is_dir() else 0
+    old = sum(1 for _ in out.glob("data/chunk-*/episode_*.parquet")) if out.is_dir() else 0
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -404,42 +416,46 @@ def fresh_out(out: Path) -> int:
 
 def _write_meta(out, info, source, eps, pq_path, features, absent, vids):
     """info.json, collect.json and the per-episode stats (single capacity-bounded pool)."""
-    (out / "meta/info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False, default=float))
-    (out / "meta/collect.json").write_text(json.dumps(source, indent=1, ensure_ascii=False, default=float))
+    write_atomic(out / "meta/info.json", json.dumps(info, indent=1, ensure_ascii=False, default=float))
+    write_atomic(out / "meta/collect.json", json.dumps(source, indent=1, ensure_ascii=False, default=float))
     _rows = CL.episodes_stats(pq_path, features, absent, vids, _ffprobe, CL.ffmpeg_bin())
     CL.write_stats(out, _rows)
 
 
 def _count_check(out, info, items, total):
     """Count the written episodes and depth files; the DONE line; a count mismatch dies."""
-    got = len(list((out / "data/chunk-000").glob("episode_*.parquet")))
+    got = sum(1 for _ in out.glob("data/chunk-*/episode_*.parquet"))
     holes = {k: v for k, v in info["collect"]["loophole_counts"].items() if v}
-    dfiles = list((out / f"depth/chunk-000/{DEPTH_KEY}").glob(f"*{CD.EXT}"))
+    dfiles = list(out.glob(f"depth/chunk-*/{DEPTH_KEY}/episode_*{CD.EXT}"))
+    if got != len(items) or len(dfiles) != got:
+        raise SystemExit(
+            f"[COLLECT_STORE] episode count mismatch: {got} parquet, {len(dfiles)} depth, {len(items)} plans"
+        )
     print(
         f"[COLLECT_STORE] DONE episodes {got}/{len(items)} · frames {total} · loophole {holes or 0} · unique depth "
         f"{len({f.stat().st_ino for f in dfiles})}/{len(dfiles)} (same content = hard link) · {out}",
         flush=True,
     )
-    if got != len(items):
-        raise SystemExit("[COLLECT_STORE] episode count mismatch")
     return {"episodes": got, "frames": total}
 
 
 def store(out: Path, items: list[dict], source: dict) -> dict:
     """items = [{traj, clip, render_dir, ...}] -> dataset at out. Returns a summary (counts)."""
+    if not items:
+        raise InputMissingError("[COLLECT_STORE] an empty plan cannot replace an existing dataset")
     TF, TS = eval_modules()
-    _STORE_TRAJ_CACHE.clear()
     if n_old := fresh_out(out):
         print(f"[COLLECT_STORE] removed old store — {n_old} episodes · {out}", flush=True)
     tasks, eps, total, frates, pins, cams, feats, chans, fo = {}, [], 0, set(), set(), [], [], [], {}
-    env0 = data_env(TF.load(items[0]["traj"]).meta)
-    K, ksrc = CK.dataset_k(*env0)  # form K and articulated width J from the statement
-    J = CK.dataset_j(*env0)
-    ep0 = None
-    for i, it in enumerate(items):
-        ep = write_episode(out, i, it, total, tasks, TF, TS, K, J)
-        ep0 = ep0 or ep
-        if ep["env"] != env0 or ep["form"] != ep0["form"]:
+    for i, (it, trajectory) in enumerate(_episode_inputs(items, TF, TS)):
+        if i == 0:
+            env0 = data_env(trajectory["tf"].meta)
+            K, ksrc = CK.dataset_k(*env0)
+            J = CK.dataset_j(*env0)
+        ep = write_episode(out, i, it, total, tasks, TF, TS, K, J, trajectory=trajectory)
+        if i == 0:
+            form = ep["form"]
+        if ep["env"] != env0 or ep["form"] != form:
             raise SystemExit(
                 f"[COLLECT_STORE] {it['clip']}: hand x dataset {ep['env']} or form differs from the "
                 f"first episode {env0} — one store = one form"
@@ -452,8 +468,8 @@ def store(out: Path, items: list[dict], source: dict) -> dict:
         rmeta, total = ep["rmeta"], total + ep["L"]
         chans.append(ep["channels"])
         fo |= ep["fo"]  # force keys = union over episodes (they differ by side)
-    lay = {"chunks_size": CHUNKS_SIZE}  # episode_file paths use the info path patterns below
-    pq_path = [episode_file(out, lay, DATA_PATH, i) for i in range(len(eps))]
+    del trajectory
+    pq_path = [out / episode_path(DATA_PATH, i) for i in range(len(eps))]
     features, extra = CL.unify(feats)  # one form: every episode must have the same features
     if any(extra):
         raise SystemExit(
@@ -461,10 +477,10 @@ def store(out: Path, items: list[dict], source: dict) -> dict:
             f"{[(i, a[:2]) for i, a in enumerate(extra) if a][:3]}"
         )
     absent = [FM.stats_skip(e) for e in eps]  # features left out of the stats
-    vids = {
-        k: [episode_file(out, lay, VIDEO_PATH, i, video_key=k) for i in range(len(eps))] for k in VIDEO_KEYS.values()
-    }
-    features |= CL.video_features(CL.measure_video, vids, rmeta["fps"])
+    vids = {k: [out / episode_path(VIDEO_PATH, i, video_key=k) for i in range(len(eps))] for k in VIDEO_KEYS.values()}
+    features |= CL.video_features(
+        CL.measure_video, vids, rmeta["fps"], expected_frames=[e["video_frames"] for e in eps]
+    )
     write_task_meta(out, eps, tasks)
     info = dict(
         codebase_version=CODEBASE,
@@ -478,16 +494,16 @@ def store(out: Path, items: list[dict], source: dict) -> dict:
         collect=dict(
             video_fps=rmeta["fps"],
             video_keys=list(VIDEO_KEYS.values()),
-            depth_path=("depth/chunk-{episode_chunk:03d}/" + DEPTH_KEY + "/episode_{episode_index:06d}" + CD.EXT),
+            depth_path=DEPTH_PATH,
             depth_codec=CD.CODEC,
-            force_path="forces/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.npz",
+            force_path=FORCE_PATH,
             **HV.info_fields(eps),
             **CF.info_fields(fo, pins, frates),
             physics_hz=round(1.0 / ep["physics_dt"], 3),
             channels=FM.union_field("channels", chans),
             cameras=cameras_info(cams),
             loophole_counts={k: sum(e["loophole"] == k for e in eps) for k in LOOPHOLES},
-            **{FM.FORM_KEY: FM.spec(K, ksrc, *ep0["form"], J=J)},
+            **{FM.FORM_KEY: FM.spec(K, ksrc, *form, J=J)},
             **SE.fields(env0[1]),
             # note text is stored in info.json (the old Korean value is in phase5 legacy_values.tsv)
             note="low-dim = policy steps · video aligned by video_frame_index · depth and force are outside the "

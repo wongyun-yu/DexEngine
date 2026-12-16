@@ -127,9 +127,11 @@ def subtree(children: dict, root: str) -> list[str]:
 
 
 def pick_branch(s: dict, token: str) -> dict:
-    """The one branch from the base link whose joint name contains ``token``."""
+    """The one branch from the base link whose joint name contains ``token`` (or ``arm_<l|r>_`` for short-side arms)."""
     branches = s["children"].get(s["base_link"], [])
     hit = [j for j in branches if token in j["name"].lower()]
+    if not hit and token in ("left", "right"):
+        hit = [j for j in branches if f"arm_{token[0]}_" in j["name"].lower()]
     if len(hit) != 1:
         names = [j["name"] for j in branches]
         raise SystemExit(

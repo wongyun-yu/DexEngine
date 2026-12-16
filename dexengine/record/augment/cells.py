@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import input_missing
 from dexengine.placement.judge import aug_cells as JAC
 from dexengine.placement.judge import input_record as JFP
@@ -279,9 +280,7 @@ def _run_stages(bundle, d_todo, a, dataset, clips, held, groups, live, rows, d_d
         remote_cmd=remote_cmd(a),
         conditions={c: conds[c] for c in clips},
     )
-    tmp = bundle / ".RUN_DONE.json.tmp"
-    tmp.write_text(json.dumps(rec, indent=1, ensure_ascii=False))
-    tmp.replace(bundle / "RUN_DONE.json")
+    write_atomic(bundle / "RUN_DONE.json", json.dumps(rec, indent=1, ensure_ascii=False))
     say(
         f"DONE clips {cnt['clips']} · region {cnt['region']} · list {cnt['cells_files']} · judged {cnt['judged']} · "
         f"cells {cnt['cells']} · passed {cnt['passed']} · ikc {cnt['ikc']} · chunks {len(cnt['chunks'])} · "

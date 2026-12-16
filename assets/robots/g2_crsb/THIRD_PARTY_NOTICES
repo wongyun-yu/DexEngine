@@ -1,0 +1,22 @@
+THIRD-PARTY NOTICES FOR BUNDLED AGIBOT GENIE G2 CRS-B ASSETS
+==============================================================
+
+This directory (`assets/robots/g2_crsb/`) contains only the AgiBot Genie G2
+CRS-B robot body and ROKAE CRS-B dual-arm URDF and mesh assets extracted from
+the upstream package `AgibotTech/genie_sim_robot_model`
+(`https://github.com/AgibotTech/genie_sim_robot_model`, `robots/genie/g2/`,
+excluding `robots/genie/g2/meshes/gripper/wuji/` and all other third-party
+robot directories).
+
+License:    Apache License 2.0 (see `LICENSE` in this directory)
+Copyright:  Copyright (c) 2023-2026 AgiBot Inc.
+
+Notice:
+  The URDF description (`urdf/g2_crsB_no_gripper.urdf`, expanded from
+  `g2_crsB_no_gripper.urdf.xacro`), visual meshes (`.dae`), and collision
+  geometry (`.STL`) for the AgiBot Genie G2 body and CRS-B dual arms are
+  authored by AgiBot Inc. and redistributed under the Apache License 2.0.
+  The corresponding passive joint drive parameters (`armature`,
+  `dof_damping`, `dof_frictionloss`) in `configs/rl/arm_plant_g2_crsb.yaml`
+  are taken from `robots/genie/g2/g2_crsB_drive_params.sysid.yaml` in the
+  same upstream repository under the Apache License 2.0.

@@ -156,6 +156,16 @@ def apply(argv: list[str]) -> list[str]:
     if not exts:
         raise SystemExit(f"{MARK} ✗ extension folder {f} is empty: a Kit with the registry off reads only this folder")
     flags = kit_flags()
+    portable = os.environ.get("DEXENGINE_KIT_PORTABLE_ROOT")
+    if portable:
+        # Kit's cooked meshes and driver shader cache live below its portable root, outside XDG_CACHE_HOME.
+        path = Path(portable)
+        if not path.is_absolute() or any(ch.isspace() for ch in portable):
+            raise ValueError("DEXENGINE_KIT_PORTABLE_ROOT requires an absolute path without whitespace")
+        path.mkdir(parents=True, exist_ok=True)
+        # Changing the portable root also changes Kit's default data directory. Explicitly
+        # register the same offline extension mirror, including the pinned URDF importer.
+        flags += f" --portable-root {path} --ext-folder {f}"
     out = _add_kit_args(argv, flags)
     sha = hashlib.sha256("\n".join(exts).encode()).hexdigest()[:12]
     print(

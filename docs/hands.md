@@ -150,9 +150,8 @@ a source has changed. The render-body generator itself writes no record.
 5. **Register the rig hash** in `RETARGET_HAND_ASSETS`. Measure it with
    `dexengine.core.layout.asset_hash(<rig dir>)`, and record status `canon` and the hand id.
 6. **Build the reach map and the one-hand templates** (table above).
-7. **Add the hand to the registry tests** (`CANON_HANDS` in `tests/core/test_registries.py`) and run
-   `python -m pytest tests/core/test_registries.py`. The tests check that the rig hash matches, that the combo names
-   resolve and that the mounts point at registered arms and hands.
+7. **Verify the hand registry**: run `python -m dexengine.core.paths --what combo-ids` and confirm the rig hash,
+   combo names, and mount declarations resolve cleanly.
 8. **Run stage 1 for each dataset** with the new hand (`python -m dexengine.retarget.reretarget <ds> --hand <hand>`).
    Then run the base-layer steps (`stages.py --status`), stage 2 and stage 3. The base-layer status also lists which
    data-rule thresholds depend on hand geometry.

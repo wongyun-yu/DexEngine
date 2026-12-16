@@ -16,14 +16,15 @@ import subprocess
 from pathlib import Path
 
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic as write_atomic
 
 # base exclusion reason rule (base_exclusions) · augment failure marker (AUG_FAIL)
 from dexengine.record import chain as CANON
 from dexengine.record.augment import stage as AUGC  # owner of the augment marker (MARK)
 from dexengine.record.looks import look_d as LOOK  # record render look (D): episode meta check
-from dexengine.record.render import writer as CD  # depth file format (frame count, header only)
+from dexengine.record.render import depth as CD  # depth file format (frame count, header only)
 from dexengine.record.store import store as ST  # video frame count (_ffprobe) · key names
-from dexengine.record.store.tasks import episode_file  # episode file place (info.json form, chunk); owner store.tasks
+from dexengine.record.store.layout import episode_file
 
 MARK = "[COLLECT_PILOT]"
 
@@ -45,12 +46,6 @@ def die(msg: str) -> None:
 
 def say(msg: str) -> None:
     print(f"{MARK} {now()} {msg}", flush=True)
-
-
-def write_atomic(p: Path, text: str) -> None:
-    tmp = p.with_name(p.name + f".tmp{os.getpid()}")
-    tmp.write_text(text)
-    os.replace(tmp, p)
 
 
 def tree_state(tree: Path) -> str:
@@ -189,13 +184,21 @@ def bdir_name(b: dict) -> str:
     return f"{b['campaign']}__{b['bundle']}"
 
 
-def frame_problems(ds: Path, eps: list[dict], info: dict) -> list[str]:
-    """Per episode 3 videos and depth frames = video_frames ≈ step time (shared by the base and augment datasets and the
-    merged final; paths from the info.json form, episode_file)."""
+FRAME_STEP = "dexengine.record.store.merge_check"
+
+
+def frame_problems(ds: Path, eps: list[dict], info: dict, *, workers: int | None = None) -> list[str]:
+    """Check all camera and depth counts in episode order, also for a merged final."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dexengine.core import capacity
+
+    if not eps:
+        return []
     step_dt = 1.0 / info["fps"]
     vfps = info["collect"]["video_fps"]
-    frames_bad = []
-    for e in eps:
+
+    def check(e):
         i, n, L = e["episode_index"], e["video_frames"], e["length"]
         got = {
             k: ST._ffprobe(episode_file(ds, info, info["video_path"], i, video_key=k))["frames"]
@@ -204,8 +207,21 @@ def frame_problems(ds: Path, eps: list[dict], info: dict) -> list[str]:
         got[ST.DEPTH_KEY] = CD.frames(episode_file(ds, info, info["collect"]["depth_path"], i))
         t_frames = (L - 1) * step_dt * vfps + 1
         if any(v != n for v in got.values()) or abs(n - t_frames) >= 1.0:
-            frames_bad.append(f"ep{i} {e['clip']}: video_frames {n} · measured {got} · step time {t_frames:.2f}")
-    return [f"frame mismatch {len(frames_bad)}: {frames_bad[:2]}"] if frames_bad else []
+            return f"ep{i} {e['clip']}: video_frames {n} · measured {got} · step time {t_frames:.2f}"
+        return None
+
+    bad = 0
+    examples = []
+    with capacity.sized(FRAME_STEP, len(eps), workers) as cap, ThreadPoolExecutor(cap.workers) as pool:
+        # map preserves the first two mismatches in source order. Bound pending futures for large finals.
+        batch = 32 * cap.workers
+        for start in range(0, len(eps), batch):
+            for issue in pool.map(check, eps[start : start + batch]):
+                if issue is not None:
+                    bad += 1
+                    if len(examples) < 2:
+                        examples.append(issue)
+    return [f"frame mismatch {bad}: {examples}"] if bad else []
 
 
 def aug_fail_line(log: str) -> str:
@@ -381,6 +397,24 @@ def clip_problems(out: Path, eps: list[dict], saved: set[str], excl: dict, run_l
     return bad
 
 
+def meta_integrity_problems(ds: Path, eps: list[dict], info: dict) -> list[str]:
+    """Ensure info.json video dims are positive ints and episodes_stats.jsonl matches episodes.jsonl count."""
+    bad = []
+    for k, feat in (info.get("features") or {}).items():
+        if (feat or {}).get("dtype") == "video":
+            sh = feat.get("shape") or []
+            if len(sh) < 2 or not all(isinstance(x, int) and x > 0 for x in sh[:2]):
+                bad.append(f"info.json video feature {k} has invalid shape {sh!r}")
+    sp = ds / "meta/episodes_stats.jsonl"
+    if not sp.is_file():
+        bad.append(f"missing {sp.name}")
+    else:
+        ns = sum(1 for ln in sp.read_text().splitlines() if ln.strip())
+        if ns != len(eps):
+            bad.append(f"episodes_stats.jsonl rows {ns} != episodes {len(eps)}")
+    return bad
+
+
 def verify(out: Path, clips: list[str], ds: Path, run_log: str | None = None) -> dict:
     """Bundle output check: targets = stored ⊔ reasoned exclusions (sets; reason rule chain.base_exclusions) · per
     episode 3 videos and depth frames = video_frames ≈ step time. run_log = that bundle's record run log (driver, new
@@ -408,6 +442,7 @@ def verify(out: Path, clips: list[str], ds: Path, run_log: str | None = None) ->
             f"(stored ∪ excluded) - targets {sorted((set(saved) | set(excl)) - want)[:3]}"
         )
     bad += frame_problems(ds, eps, info)
+    bad += meta_integrity_problems(ds, eps, info)
     look_bad = [f"ep{e['episode_index']}:{e.get('render_preset')}" for e in eps if e.get("render_preset") != LOOK.LOOK]
     if look_bad:
         bad.append(f"render look != {LOOK.LOOK} {len(look_bad)}: {look_bad[:3]}")

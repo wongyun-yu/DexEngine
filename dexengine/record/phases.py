@@ -257,10 +257,12 @@ def text_picks(ph: list[dict], dt: float, view: str, dur: float) -> list[dict]:
 def from_episode(ds: Path, i: int) -> tuple[list[dict], float]:
     """Stored dataset episode i (policy steps) -> (phases, dt); places from the path templates of meta/info.json."""
     info = json.loads((Path(ds) / "meta/info.json").read_text())
-    ch = i // int(info.get("chunks_size", 1000))
+    from dexengine.record.store.layout import CHUNKS_SIZE, episode_file
+
+    info.setdefault("chunks_size", CHUNKS_SIZE)
     return from_files(
-        Path(ds) / info["data_path"].format(episode_chunk=ch, episode_index=i),
-        Path(ds) / info["collect"]["force_path"].format(episode_chunk=ch, episode_index=i),
+        episode_file(Path(ds), info, info["data_path"], i),
+        episode_file(Path(ds), info, info["collect"]["force_path"], i),
     )
 
 

@@ -277,7 +277,7 @@ def _clear(raw_env, extras: dict, supports: dict) -> list[str]:
         rm(f"/World/AugMaterials/look_support_pillar_{k}")
     gone += PM.clear(stage)
     if int(getattr(raw_env, "num_envs", 1)) > 1:
-        from dexengine.record.render import batched as BR
+        from dexengine.record.render import batch_scene as BR
 
         gone += BR.clear_batched_overlays(raw_env, supports)
     for root in (EXV.ROOT, SUP.ROOT):

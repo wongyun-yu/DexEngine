@@ -15,11 +15,13 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from dexengine.retarget import mjutil
 from dexengine.retarget.ik import prior as P
 from dexengine.retarget.ik.inputs import FINGERS, object_col, tip_col, wrist_col
 
-BASE_SLIDE_SUFFIXES = ("_pos_x", "_pos_y", "_pos_z")
-BASE_SLIDE_RANGE = (-10.0, 10.0)
+BASE_SLIDE_SUFFIXES = mjutil.BASE_SLIDE_SUFFIXES
+BASE_SLIDE_RANGE = mjutil.BASE_SLIDE_RANGE
+unlimit_base_slides = mjutil.unlimit_base_slides
 _OBJ_ROOT_NAMES = ("right_object", "left_object")
 
 #: Equality parameters per entity class: (type, solref, solimp, torque scale).
@@ -73,14 +75,6 @@ def tracked_entities(scene: mujoco.MjModel, sides: tuple[str, ...], n_extra: int
             raise AssertionError(f"[IK] tracked site {c.site!r} missing from the scene (rig / scene contract)")
         out.append(c)
     return out
-
-
-def unlimit_base_slides(spec: mujoco.MjSpec) -> None:
-    """Unlimit floating-hand translation slide joints (`*_pos_{x,y,z}`) so world coords > 1 m are never clamped."""
-    for joint in spec.joints:
-        if joint.type == mujoco.mjtJoint.mjJNT_SLIDE and joint.name.endswith(BASE_SLIDE_SUFFIXES):
-            joint.limited = mujoco.mjtLimited.mjLIMITED_FALSE
-            joint.range = list(BASE_SLIDE_RANGE)
 
 
 def _is_object_root(name: str) -> bool:

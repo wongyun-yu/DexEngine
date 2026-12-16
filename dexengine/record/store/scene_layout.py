@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from functools import lru_cache
 from pathlib import Path
 
 from dexengine.core import config
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import input_missing
 from dexengine.record.store.scene_episode import MARK, _tree_at, _variant_candidates, aug_variant, die, episode_line
 
@@ -167,9 +167,7 @@ def write_sidecar(f: Path, new: list[dict], prov: dict | None) -> dict:
             if text is None:
                 p.unlink(missing_ok=True)
                 continue
-            tmp = p.with_name(p.name + f".part.{os.getpid()}")
-            tmp.write_text(text)
-            os.replace(tmp, p)
+            write_atomic(p, text)
     if _mark_file(f) != prov:
         die(f"{f}: provisional statement file differs from the statement after writing")
     return {"episodes": len(E), "lines": len(ok), "dropped": len(S) - len(ok)}

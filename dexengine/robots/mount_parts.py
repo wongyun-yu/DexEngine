@@ -56,6 +56,52 @@ PARTS: dict[tuple[str, str], dict[str, list[tuple[float, float]]]] = {
             (0.0302, -0.0072),
         ],
     },
+    # g2_crsb + sharpa_wave: 16 mm solid-of-revolution wrist adapter from the measured ROKAE CRS-B arm_{l,r}_link7
+    # flange face (OD 63.0 mm, chamfered edge OD 61.0 mm at z=0) tapering smoothly to Sharpa Wave's OD 56.4 mm lobed
+    # collar at z=-16.0 mm, bore OD 34.0 mm clearing Sharpa's OD 31.5 mm pilot boss.
+    ("g2_crsb", "sharpa_wave"): {
+        "spacer_body": [
+            (0.0170, 0.0000),
+            (0.0170, -0.0160),
+            (0.0282, -0.0160),
+            (0.0300, -0.0150),
+            (0.0300, -0.0115),
+            (0.0292, -0.0100),
+            (0.0292, -0.0065),
+            (0.0315, -0.0045),
+            (0.0315, -0.0010),
+            (0.0305, 0.0000),
+        ],
+        "spacer_band": [
+            (0.0288, -0.0072),
+            (0.0288, -0.0093),
+            (0.0302, -0.0093),
+            (0.0302, -0.0072),
+        ],
+    },
+    # g2_crsb + wuji2: 5.6 mm solid-of-revolution adapter collar filling the exact gap between G2's ROKAE CRS-B flange
+    # face (x=90.000 mm, OD 63.0 mm / chamfer OD 61.0 mm) and Wuji2's integrated mount_flange.STL flat face
+    # (x=95.600 mm, 60.0 x 60.0 mm -> inscribed OD 60.0 mm) under Agibot's official 34.1 mm flange-to-palm offset.
+    ("g2_crsb", "wuji2"): {
+        "adapter_body": [
+            (0.0170, 0.0000),
+            (0.0170, -0.0056),
+            (0.0298, -0.0056),
+            (0.0300, -0.0048),
+            (0.0300, -0.0038),
+            (0.0294, -0.0036),
+            (0.0294, -0.0020),
+            (0.0315, -0.0014),
+            (0.0315, -0.0006),
+            (0.0305, 0.0000),
+        ],
+        "adapter_band": [
+            (0.0292, -0.0022),
+            (0.0292, -0.0034),
+            (0.0304, -0.0034),
+            (0.0304, -0.0022),
+        ],
+    },
 }
 
 

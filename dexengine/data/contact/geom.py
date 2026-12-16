@@ -23,6 +23,7 @@ from scipy.spatial.transform import Rotation as Rot
 
 from dexengine.core import paths as P  # noqa: E402
 from dexengine.data import object_surface as OS  # noqa: E402  the only producer of surfaces and keypoints
+from dexengine.data.artic.fk import hinge_rotations
 from dexengine.data.contact import common as CC  # noqa: E402
 from dexengine.data.contact import (
     fingerprint as SF,  # noqa: E402  owner of the surface file path rule (the sidecar fingerprint hashes the same file)
@@ -63,12 +64,6 @@ def _load_surf(surf: Path):
     return _TREES[k]
 
 
-def _axis_rot(axis, theta):
-    a = np.asarray(axis, float)
-    a = a / (np.linalg.norm(a) + 1e-12)
-    return Rot.from_rotvec(a[None, :] * np.asarray(theta, float)[:, None]).as_matrix()
-
-
 def _query(pts_w: np.ndarray, obj7: np.ndarray, surf: Path, art: dict | None, hinge: np.ndarray | None):
     """pts_w (T,K,3) world → (dist (T,K), witness_world (T,K,3), n_pts)."""
     T, K = pts_w.shape[:2]
@@ -83,7 +78,7 @@ def _query(pts_w: np.ndarray, obj7: np.ndarray, surf: Path, art: dict | None, hi
         n += len(pts)
         q = loc
         if name == "moving":
-            Rh = _axis_rot(art["axis"], hinge)
+            Rh = hinge_rotations(art["axis"], hinge)
             pos = np.asarray(art["pos"], float)
             q = (
                 np.einsum("tji,tkj->tki", Rh, loc - pos) + pos
@@ -154,7 +149,7 @@ def fit_articulation(A7: np.ndarray, B7: np.ndarray) -> dict:
     axis /= np.linalg.norm(axis)
     consist = float(np.abs(n @ axis).mean())
     theta = rv @ axis  # signed angle
-    Rn = _axis_rot(axis, theta)  # (T,3,3)
+    Rn = hinge_rotations(axis, theta)  # (T,3,3)
     # (I − R(θ)) p + θ·d·axis = dt   → unknowns p(3), d(1)
     M = np.concatenate([np.eye(3)[None] - Rn, (theta[:, None] * axis[None, :])[:, :, None]], axis=2).reshape(-1, 4)
     sol, *_ = np.linalg.lstsq(M, dt.reshape(-1), rcond=None)

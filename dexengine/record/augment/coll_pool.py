@@ -2,6 +2,7 @@
 
 Eliminates N x ProcessPoolExecutor respawn + Pinocchio/URDF/Torso SDF cold rebuilds across clips in a bundle.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -80,12 +81,16 @@ class ResidentCollPool:
     def map_tasks(self, kind: str, items: list) -> list:
         if not items:
             return []
-        chunk = self._recycle_every if self._recycle_every > 0 else len(items)
         out = []
         with self._lock:
-            for i in range(0, len(items), chunk):
-                batch = items[i : i + chunk]
+            cursor = 0
+            while cursor < len(items):
+                remaining = len(items) - cursor
+                if self._recycle_every > 0:
+                    remaining = min(remaining, self._recycle_every - self._tasks_done)
+                batch = items[cursor : cursor + remaining]
                 out.extend(self._ex.map(_run_task, [(kind, it) for it in batch]))
+                cursor += len(batch)
                 self._tasks_done += len(batch)
                 if self._recycle_every > 0 and self._tasks_done >= self._recycle_every:
                     self._recycle_locked()

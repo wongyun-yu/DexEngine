@@ -21,13 +21,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from dexengine.core.atomic import link_or_copy
 from dexengine.core.errors import InputMissingError
+from dexengine.record.store.layout import HEAD_VIEW_PATH, episode_path
 
 MARK = "[HEAD_VIEW]"
 CAMERA = "collect_ego_left"
 IN_VIEW_MIN_FRAC = 0.5
 FILE = "head_view.npz"
-PATH = "head_view/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.npz"  # path inside the dataset (info.json)
+PATH = HEAD_VIEW_PATH
 # RULE lands in render meta and info.json
 RULE = (
     f"hand link origins projected into {CAMERA} · in image = z > 0 ∧ inside the cropped image "
@@ -47,7 +49,7 @@ def aborted(n_done: int, n_total: int) -> None:
 
 
 def dataset_path(i: int) -> str:
-    return PATH.format(episode_chunk=0, episode_index=i)
+    return episode_path(PATH, i)
 
 
 def project(P, pos, q, k: dict):
@@ -136,21 +138,9 @@ class Recorder:
 # ---- store (store.store, CPU) ----------------------------------------------------------------------------
 def store(render_dir: Path, rmeta: dict, out: Path, i: int, clip: str) -> None:
     """Head-view file of the render folder -> dataset dataset_path(i); dies when the render meta lacks head_view."""
-    import shutil
-
     if "head_view" not in rmeta:
         raise InputMissingError(f"{MARK} {clip}: no head_view in the render meta")
-    import os as _os
-
-    dst = out / dataset_path(i)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        dst.unlink()
-    _src = Path(render_dir) / rmeta["head_view"]["file"]
-    try:
-        _os.link(_src, dst)
-    except OSError:
-        shutil.copy2(_src, dst)
+    link_or_copy(Path(render_dir) / rmeta["head_view"]["file"], out / dataset_path(i))
 
 
 def info_fields(eps: list[dict]) -> dict:

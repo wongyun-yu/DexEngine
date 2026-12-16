@@ -5,7 +5,6 @@ Owns the gate marker MARK. Part of the augment cache fingerprint (AUG_CODE_FILES
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from pathlib import Path
@@ -15,6 +14,7 @@ import numpy as np
 from dexengine.core import paths as P
 from dexengine.core import stdio
 from dexengine.core.errors import InputMissingError
+from dexengine.record.augment import rollout_archive as archive_io
 
 MARK = "[AUG_COLL]"
 #: hand-hand is outside the gate: the minimum hand-hand distance of the executed poses is only recorded. The post gate
@@ -26,27 +26,7 @@ HH_DISTMAX = 0.03
 
 
 _HH: dict = {}
-_NPZ_CACHE: dict = {}
-
-
-def _load_rollouts_cached(run_dir: str):
-    # Key by (st_dev, st_ino) with LRU-1 and native dtype (fixes 15-30 GB leak).
-    p = Path(run_dir) / "rollouts.npz"
-    st = os.stat(p)
-    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    if key not in _NPZ_CACHE:
-        _NPZ_CACHE.clear()
-        with np.load(p, allow_pickle=False) as z:
-            _NPZ_CACHE[key] = {
-                "entities": json.loads(str(z["entities"])),
-                "clip_names": [str(x) for x in z["clip_names"]],
-                "kept_clip": np.asarray(z["kept_clip"], np.int64),
-                "kept_offset": np.asarray(z["kept_offset"], np.int64),
-                "kept_length": np.asarray(z["kept_length"], np.int64),
-                "kept_rank": np.asarray(z["kept_rank"], np.int64),
-                "states": np.asarray(z["states"]),
-            }
-    return _NPZ_CACHE[key]
+_post_cache = archive_io.LastRollout(archive_io.for_post)
 
 
 def _hh_model(tree: Path, ds: str, main: Path):
@@ -174,7 +154,7 @@ def post_one(arg) -> dict:
             "wrist_pose) + fingers need the floating term values (dexengine.placement) — no silent pass"
         )
 
-    z = _load_rollouts_cached(str(run))
+    z = _post_cache(Path(run) / "rollouts.npz")
     col = _exec_cols(z["entities"])
     ci = int(z["kept_clip"][j])
     name = str(z["clip_names"][ci])

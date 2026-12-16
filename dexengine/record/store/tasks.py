@@ -13,16 +13,11 @@ from pathlib import Path
 
 import numpy as np
 
+from dexengine.core.atomic import write_atomic as write_atomic
 from dexengine.record.store import lerobot as CL
+from dexengine.record.store.layout import episode_file as episode_file
 from dexengine.record.store.parquet import read_table
 from dexengine.record.text import text_table as TT
-
-
-def episode_file(ds: Path, info: dict, tmpl: str, i: int, **kw) -> Path:
-    """Episode i's file of dataset `ds` from an info.json path pattern (data_path, video_path, collect.depth_path,
-    collect.force_path, ...). LeRobot v2.1: episode_chunk = i // chunks_size (chunks_size is required). The same rule
-    serves a piece (one chunk) and the merged final (several chunks)."""
-    return ds / tmpl.format(episode_chunk=int(i) // int(info["chunks_size"]), episode_index=int(i), **kw)
 
 
 def task_text(clip: str) -> dict:
@@ -78,13 +73,6 @@ def episode_subtasks(parquet: Path, forces: Path, vfi, tx: dict) -> list[dict]:
         }
         for p in ph
     ]
-
-
-def write_atomic(p: Path, text: str) -> None:
-    """Write a temp file in the same folder and os.replace it, so readers never see a half-written file."""
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, p)
 
 
 def write_task_meta(out: Path, eps: list[dict], tasks: dict) -> None:

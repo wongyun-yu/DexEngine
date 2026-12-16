@@ -31,10 +31,12 @@ from dexengine.core.errors import InputMissingError
 TAG = HL.TAG
 TOL = 1e-4
 _SIDE = re.compile(r"(^|_)(right|left)(_|$)")
+_SHORT_ARM_SIDE = re.compile(r"^arm_(r|l)_")
 
 
 def side_free(link: str) -> str:
-    return _SIDE.sub(r"\1{side}\3", link)
+    out = _SIDE.sub(r"\1{side}\3", link)
+    return _SHORT_ARM_SIDE.sub("arm_{side}_", out)
 
 
 def ee_link(arm: str) -> str:

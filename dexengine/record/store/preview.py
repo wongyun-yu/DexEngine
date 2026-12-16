@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dexengine.record.render import writer as CD
+from dexengine.record.render import depth as CD
 from dexengine.record.rollout import recorder as REC
 from dexengine.record.store import force as CF
 from dexengine.record.store import store as ST

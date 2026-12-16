@@ -9,16 +9,25 @@ import os
 from dexengine.record.render import writer as CW
 
 
-def capture_frames(steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, hv, hv_sides, first_cap):
+def capture_frames(
+    steps, clk, write, rig, heads, tm, tap, W, tally, per, cal, hv, hv_sides, first_cap, *, photometric=None
+):
     """Frame loop of one episode: per step write the state, capture (first FIRST_WARMUP renders, later FRAME_RENDERS),
     feed the background writer and the visibility / head-view tallies. Returns (first_cap, aborted)."""
     from dexengine.record.render.episode import FRAME_RENDERS, first_warmup_renders  # this module's caller (loaded)
 
+    grade = None
+    if photometric is not None:
+        from dexengine.record.looks.augvis import photometric as PH
+
+        grade = PH.apply_photometric_cap
     first_w = first_warmup_renders()
     for i, st in enumerate(steps):
         c = clk()
         write(st)
         cap = rig.capture(first_w if i == 0 else FRAME_RENDERS)
+        if grade is not None:
+            cap = grade(cap, photometric)
         heads.append(rig.head_readback())
         if i == 0:
             first_cap = clk() - c

@@ -407,6 +407,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--hand", required=True, help="hand id (e.g. dg5f_s, wuji2)")
     ap.add_argument(
+        "--arm", default="", help="arm id (optional when only one arm mounts this hand, e.g. rby1, g2_crsb)"
+    )
+    ap.add_argument(
         "--hand-urdf",
         default=None,
         help="hand URDF (the merge source); with `{side}`, one per side. "
@@ -416,7 +419,7 @@ def main() -> int:
     hs = hand_specs.HAND_REGISTRY.get(a.hand)
     if hs is None:
         die(f"unregistered hand {a.hand!r}")
-    cdir = P.combo_dirname(P.combo_for(a.hand))
+    cdir = P.combo_dirname(P.combo_for(a.hand, a.arm))
     canon = FULL_ROBOT_URDF_DIR / cdir / f"{cdir}.urdf"
     out = FULL_ROBOT_URDF_DIR / f"{cdir}{SUFFIX}" / f"{cdir}{SUFFIX}.urdf"
     tree = _git_state()

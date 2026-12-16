@@ -6,6 +6,7 @@ from __future__ import annotations
 import pathlib
 import re
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import InputMissingError
 from dexengine.core.rules.identity import active_hand
 from dexengine.core.rules.profiles import ALL, COMBO_VARIANTS, DATASET_PROFILE
@@ -303,9 +304,7 @@ def retarget_excluded_record(
     wrote = text != ("".join(x + "\n" for x in old))
     if wrote:
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(p)
+        write_atomic(p, text, encoding="utf-8")
     return {"path": p, "written": wrote, "n_source": len(add), "n_kept_other": len(verdicts) - len(add)}
 
 

@@ -42,8 +42,7 @@ export ISAACLAB_DIR=<path to IsaacLab>
   an install input).
 - The retargeting extra also pins `warp-lang` (the f0 GPU engine imports warp), `mujoco-warp`, `usd-core` (step 4
   reads object USDs), `threadpoolctl` (CoACD decomposition) and `opencv-python` (the stage-4 `assets` tool); the
-  reasons are stated next to each pin in `pyproject.toml`. `tests/retarget/test_retarget_extra.py` keeps every package that code run by the retargeting
-  interpreter imports in that extra.
+  reasons are stated next to each pin in `pyproject.toml`.
 - The retargeting interpreter is `RETARGET_PY` when set, else the code checkout's `.venv/bin/python` (the venv
   belongs to the code, not to the data root, which is never searched). A set `RETARGET_PY` that does not exist is an
   error, not a reason to use `.venv`. `python -m dexengine.core.paths --what retarget-py` prints the resolved path.
@@ -103,12 +102,3 @@ The sources, pinned commits and licences are listed in [`configs/robots/vendor/s
 every file with its sha256 in [`files.tsv`](../configs/robots/vendor/files.tsv) beside it; [`THIRD_PARTY.md`](../THIRD_PARTY.md)
 gives the terms. Files under `data/` go to the data root, the others into the checkout (ignored by git).
 
-## Tests
-
-Run the tests after the asset steps above (`vendor fetch` and `vendor build`); without the fetched robot and hand files the test session stops at start-up.
-
-```bash
-.venv/bin/python -m pytest            # from the checkout; every test gets an empty temporary data root
-```
-
-Tests that need `torch`, `mujoco` or a real data root (`DEXENGINE_MAIN_ROOT=<root>`) skip themselves otherwise.

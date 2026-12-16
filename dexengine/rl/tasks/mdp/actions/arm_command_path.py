@@ -33,16 +33,16 @@ PER_JOINT = ("kp", "d_scale", "armature", "coulomb", "static_ratio", "viscous", 
 
 
 def plant_dir(profile: str | None = None, *, base_dir: Path | None = None) -> Path:
-    """Resolve plant YAML directory for ``profile`` (``''``/``'default'`` -> ``configs/rl/``; ``'public'`` ->
-    ``configs/rl/public_plants/``)."""
+    """Resolve plant YAML directory for ``profile`` (``''``/``'default'``/``'public'`` -> ``configs/rl/``;
+    ``'vendor'`` -> ``configs/rl/vendor_plants/``)."""
     raw = (env_flags.get(PROFILE_SWITCH) if profile is None else profile) or ""
     p = raw.strip().lower()
     root = (CONFIGS_DIR if base_dir is None else Path(base_dir)) / "rl"
-    if p in ("", "default"):
+    if p in ("", "default", "public"):
         return root
-    if p == "public":
-        return root / "public_plants"
-    raise ValueError(f"{MARK} {PROFILE_SWITCH}={raw!r}: '' (default) | 'public'")
+    if p == "vendor":
+        return root / "vendor_plants"
+    raise ValueError(f"{MARK} {PROFILE_SWITCH}={raw!r}: '' (default) | 'public' | 'vendor'")
 
 
 def config_path(arm: str, profile: str | None = None) -> Path:

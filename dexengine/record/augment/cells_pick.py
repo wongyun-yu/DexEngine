@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic
 from dexengine.record.augment import judged as AJ
 from dexengine.record.augment import judged_region as JR
 from dexengine.record.augment import policy as AP
@@ -204,9 +205,7 @@ def write_cells(root: Path, picks: list[dict]) -> tuple[int, int]:
     cdir.mkdir(parents=True, exist_ok=True)
     for c in sorted(set(body) - set(have)):
         out = cdir / f"cells_{c}.json"
-        tmp = out.with_suffix(".json.tmp")
-        tmp.write_text(body[c])
-        tmp.replace(out)
+        write_atomic(out, body[c])
     return len(body) - len(have), len(have)
 
 

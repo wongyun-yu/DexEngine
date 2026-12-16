@@ -38,6 +38,7 @@ import sys
 from pathlib import Path
 
 from dexengine.core import config
+from dexengine.core.atomic import write_atomic
 from dexengine.core.repo import REPO_ROOT
 from dexengine.record.text import api as CTA
 from dexengine.record.text import generate as CTX
@@ -255,9 +256,7 @@ def split_final(final: Path | None) -> dict[str, int]:
                 ),
             ),
         ):
-            tmp = f.with_name(f.name + ".tmp")
-            tmp.write_text(text)
-            tmp.replace(f)
+            write_atomic(f, text)
     n = {ds: len(v) for ds, v in sorted(by.items())}
     print(f"{MARK} split datasets {len(n)} · rows {sum(n.values())} = table {len(rows)} {n}", flush=True)
     if sum(n.values()) != len(rows):

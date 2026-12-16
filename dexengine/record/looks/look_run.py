@@ -7,11 +7,15 @@ round."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import time
 from pathlib import Path
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import InputMissingError
+from dexengine.core.hashing import sha256_file
 
 #: file that hands the allow measured by the head session (record.clip per_look: choose · measure) to the drawing
 #: sessions (under <out>/_look/): drawing sessions do not run the measure renders (original f0 · middle · end
@@ -22,13 +26,11 @@ ALLOW_MARK = "[LOOK_ALLOW]"
 
 
 def _allow_cache_dirs(plan: dict) -> list[Path]:
-    import os as _os
-
     out: list[Path] = []
     if len(Path(plan["out"]).parents) >= 3:
         out.append(Path(plan["out"]).parents[2] / "_allow_cache")
     for k in ("V05_ALLOW_CACHE_PVC", "V05_ALLOW_CACHE_SHARED"):
-        v = _os.environ.get(k, "").strip()
+        v = os.environ.get(k, "").strip()
         if v:
             p = Path(v)
             if p not in out:
@@ -36,48 +38,50 @@ def _allow_cache_dirs(plan: dict) -> list[Path]:
     return out
 
 
+def _allow_filename(clip: str, osha: str) -> str:
+    # One rollout NPZ can contain many clips, each with its own scene measurement.
+    clip_key = hashlib.sha256(clip.encode()).hexdigest()[:16]
+    return f"{osha}.{clip_key}.json"
+
+
 def _read_allow_cache(cdirs: list[Path], clip: str, osha: str) -> tuple[dict, dict, Path] | None:
-    for cd in cdirs:
-        cf = cd / f"{osha}.json"
-        if not cf.is_file():
-            continue
-        try:
-            cr = json.loads(cf.read_text())
-            if cr.get("traj") == clip and cr.get("orig_sha16") == osha and "allow" in cr and "scene_info" in cr:
-                return cr["allow"], cr["scene_info"], cf
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
+    # Read older single-clip entries only if their full identity matches. Never overwrite them.
+    for name in (_allow_filename(clip, osha), f"{osha}.json"):
+        for cd in cdirs:
+            path = cd / name
+            try:
+                item = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(item, dict) or item.get("traj") != clip or item.get("orig_sha16") != osha:
+                continue
+            allow, scene = item.get("allow"), item.get("scene_info")
+            if isinstance(allow, dict) and isinstance(allow.get("allowed"), dict) and isinstance(scene, dict):
+                return allow, scene, path
     return None
 
 
 def _write_allow_cache(cdirs: list[Path], clip: str, osha: str, allow: dict, scene_info: dict) -> None:
-    import os as _os
-
     payload = json.dumps(
         {"traj": clip, "orig_sha16": osha, "allow": allow, "scene_info": scene_info}, ensure_ascii=False, default=float
     )
+    name = _allow_filename(clip, osha)
     for cd in cdirs:
         try:
             cd.mkdir(parents=True, exist_ok=True)
-            cf = cd / f"{osha}.json"
-            tmp = cf.with_name(cf.name + f".tmp.{_os.getpid()}")
-            tmp.write_text(payload)
-            tmp.replace(cf)
-        except (OSError, ValueError, TypeError):
-            pass
+            write_atomic(cd / name, payload)
+        except OSError as exc:
+            print(f"{ALLOW_MARK} cannot cache {clip} under {cd}: {exc}", flush=True)
 
 
 def allow_cache_hit(plan: dict) -> bool:
-    """True iff plan's original trajectory has a valid _allow_cache entry on disk (0 measure renders guaranteed)."""
-    import hashlib as _hl
-    import os as _os
-
-    if _os.environ.get("V05_REUSE_ALLOW", "1") != "1":
+    """A fused capture needs a prior measurement of the exact clip and rollout."""
+    if os.environ.get("V05_REUSE_ALLOW", "1") != "1":
         return False
     orig_t = (plan.get("trajs") or [None])[0]
     if not orig_t or not Path(orig_t["traj"]).is_file():
         return False
-    osha = _hl.sha256(Path(orig_t["traj"]).read_bytes()).hexdigest()[:16]
+    osha = sha256_file(orig_t["traj"])[:16]
     return _read_allow_cache(_allow_cache_dirs(plan), orig_t["name"], osha) is not None
 
 
@@ -129,17 +133,14 @@ class _LookRunSteps:
                 f"{MARK} allow measurement exposure {LREV.exposure_now()} != canonical "
                 f"{LREV.exposure_s(0.0)}: the cards would split"
             )
-        import hashlib as _hl
-        import os as _os
-
         t0 = time.perf_counter()
         self.bind(T)
         _orig_p = Path(plan["trajs"][0]["traj"])
-        _osha = _hl.sha256(_orig_p.read_bytes()).hexdigest()[:16] if _orig_p.is_file() else ""
+        _osha = sha256_file(_orig_p)[:16] if _orig_p.is_file() else ""
         _cdirs = _allow_cache_dirs(plan)
         _hit = (
             _read_allow_cache(_cdirs, T["clip"], _osha)
-            if (_osha and _os.environ.get("V05_REUSE_ALLOW", "1") == "1")
+            if (_osha and os.environ.get("V05_REUSE_ALLOW", "1") == "1")
             else None
         )
         self._loaded_allow_cache = _hit is not None

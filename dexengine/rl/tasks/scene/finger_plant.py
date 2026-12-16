@@ -64,9 +64,12 @@ def _number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+_ALLOWED_JOINT_KEYS = frozenset({"kp", "friction_nm", "kd", "armature"})
+
+
 def load_config(path) -> dict:
-    """The plant's config file, checked: a physics step, one damping ratio, one armature, and per joint the stiffness
-    the values were fitted at and a friction, all positive (friction may be zero)."""
+    """The plant's config file, checked: a physics step, one damping ratio, one default armature, and per joint the
+    stiffness and friction (plus optional per-joint ``kd`` and ``armature`` overrides and top-level ``override_kp``)."""
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(
@@ -79,15 +82,20 @@ def load_config(path) -> dict:
     for key in ("physics_dt", "kd_over_kp_s", "armature"):
         if not (_number(cfg[key]) and cfg[key] > 0):
             raise ValueError(f"{MARK} {path}: {key} must be a positive number, is {cfg[key]!r}")
+    if "override_kp" in cfg and not isinstance(cfg["override_kp"], bool):
+        raise ValueError(f"{MARK} {path}: override_kp must be a boolean, is {cfg['override_kp']!r}")
     if not (isinstance(cfg["joints"], dict) and cfg["joints"]):
         raise ValueError(f"{MARK} {path}: joints must map each right finger joint name to its values")
     for name, j in cfg["joints"].items():
-        if not (isinstance(j, dict) and set(j) == {"kp", "friction_nm"}):
-            raise ValueError(f"{MARK} {path}: joints.{name} needs exactly kp and friction_nm")
+        if not (isinstance(j, dict) and {"kp", "friction_nm"} <= set(j) <= _ALLOWED_JOINT_KEYS):
+            raise ValueError(f"{MARK} {path}: joints.{name} needs exactly kp and friction_nm (optional: kd, armature)")
         if not (_number(j["kp"]) and j["kp"] > 0):
             raise ValueError(f"{MARK} {path}: joints.{name}.kp must be positive, is {j['kp']!r}")
         if not (_number(j["friction_nm"]) and j["friction_nm"] >= 0):
             raise ValueError(f"{MARK} {path}: joints.{name}.friction_nm must not be negative, is {j['friction_nm']!r}")
+        for opt in ("kd", "armature"):
+            if opt in j and not (_number(j[opt]) and j[opt] > 0):
+                raise ValueError(f"{MARK} {path}: joints.{name}.{opt} must be positive, is {j[opt]!r}")
     return cfg
 
 
@@ -103,8 +111,8 @@ def _value_for(table, joint: str, what: str) -> float:
 
 def identified(hand, path=None):
     """The hand spec the finger actuator group is built from: ``hand`` itself with the nominal drive (the config is
-    not read then), a copy with the identified damping, armature and joint friction otherwise. ``path``: the config
-    file, by default the hand's."""
+    not read then), a copy with the identified damping, armature, joint friction (and stiffness when ``override_kp``
+    is set) otherwise. ``path``: the config file, by default the hand's."""
     if not enabled():
         return hand
     path = config_path(hand.name) if path is None else Path(path)
@@ -114,26 +122,50 @@ def identified(hand, path=None):
         odd = sorted(set(cfg["joints"]) ^ set(joints))
         raise ValueError(f"{MARK} {path}: joints differ from the hand's right finger joints: {odd}")
     ratio = float(cfg["kd_over_kp_s"])
-    kd, friction = {}, {}
+    override_kp = bool(cfg.get("override_kp", False))
+    has_per_joint_armature = any("armature" in cfg["joints"][name] for name in joints)
+    kp_out, kd, friction = {}, {}, {}
+    armature_map: dict[str, float] = {}
     for name in joints:
-        kp = _value_for(hand.finger_kp, name, f"finger_kp of hand {hand.name!r}")
-        fitted_at = float(cfg["joints"][name]["kp"])
-        if abs(kp - fitted_at) > _KP_REL_TOL * max(abs(fitted_at), 1.0):
-            raise ValueError(
-                f"{MARK} {path}: joint {name} has stiffness {kp} in the hand file, but the plant's armature and "
-                f"friction were fitted at {fitted_at}. Only ratios to the stiffness were identified, so the values "
-                "do not carry over to another stiffness as they are"
-            )
-        kd[name] = ratio * kp
-        friction[name] = float(cfg["joints"][name]["friction_nm"])
-    armature = float(cfg["armature"])
+        j = cfg["joints"][name]
+        fitted_at = float(j["kp"])
+        if override_kp:
+            kp = fitted_at
+            kp_out[name] = kp
+        else:
+            kp = _value_for(hand.finger_kp, name, f"finger_kp of hand {hand.name!r}")
+            if abs(kp - fitted_at) > _KP_REL_TOL * max(abs(fitted_at), 1.0):
+                raise ValueError(
+                    f"{MARK} {path}: joint {name} has stiffness {kp} in the hand file, but the plant's armature and "
+                    f"friction were fitted at {fitted_at}. Only ratios to the stiffness were identified, so the values "
+                    "do not carry over to another stiffness as they are"
+                )
+        kd[name] = float(j["kd"]) if "kd" in j else ratio * kp
+        friction[name] = float(j["friction_nm"])
+        if has_per_joint_armature:
+            armature_map[name] = float(j.get("armature", cfg["armature"]))
+    armature: float | dict[str, float] = armature_map if has_per_joint_armature else float(cfg["armature"])
+    arm_str = (
+        f"{min(armature_map.values()):g}~{max(armature_map.values()):g}"
+        if has_per_joint_armature
+        else f"{armature:g}"
+    )
+    kd_str = (
+        f"Kd {min(kd.values()):g}~{max(kd.values()):g}"
+        if any("kd" in cfg["joints"][n] for n in joints)
+        else f"Kd = {ratio:g} s x Kp"
+    )
+    kp_str = f"Kp {min(kp_out.values()):g}~{max(kp_out.values()):g} (override), " if override_kp else ""
     print(
-        f"{MARK} hand={hand.name} identified finger drive: Kd = {ratio:g} s x Kp, armature {armature:g}, joint "
+        f"{MARK} hand={hand.name} identified finger drive: {kp_str}{kd_str}, armature {arm_str}, joint "
         f"friction {min(friction.values()):g}~{max(friction.values()):g} N·m on {len(joints)} joints per hand "
         f"({path.name})",
         flush=True,
     )
-    return dataclasses.replace(hand, finger_kd=kd, finger_armature=armature, finger_friction=friction)
+    updates: dict[str, object] = {"finger_kd": kd, "finger_armature": armature, "finger_friction": friction}
+    if override_kp:
+        updates["finger_kp"] = kp_out
+    return dataclasses.replace(hand, **updates)
 
 
 def check_physics_dt(physics_dt: float, hand) -> None:

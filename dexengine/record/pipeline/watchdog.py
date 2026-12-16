@@ -26,6 +26,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from dexengine.record.pipeline.claims import heartbeat_time, write_json_atomic
+
+DEFAULT_KILL_GRACE_S = 10.0
 ARTIFACT_NAMES = frozenset({"render_clip.json", "rollouts.npz", "RUN_DONE.json", "F0_PREJUDGE.json", "DONE"})
 ARTIFACT_SUFFIXES = frozenset({".parquet", ".mp4"})
 
@@ -40,7 +43,7 @@ class WatchdogConfig:
     max_gpu_idle_s: float = 900.0  # 15 min continuous GPU < 5% with 0 new artifacts
     max_no_progress_s: float = 1800.0  # 30 min with 0 new artifacts
     poll_s: float = 30.0
-    kill_grace_s: float = 10.0
+    kill_grace_s: float = DEFAULT_KILL_GRACE_S
     alert_dir: Path | None = None
 
 
@@ -102,13 +105,11 @@ def write_alert(alert_dir: Path | None, alert: StallAlert) -> Path | None:
     alert_dir.mkdir(parents=True, exist_ok=True)
     safe_bid = alert.bundle_id.replace("/", "__")
     dst = alert_dir / f"{alert.kind}_{safe_bid}_{int(alert.timestamp)}.json"
-    tmp = dst.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(dataclasses.asdict(alert), indent=1, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, dst)
+    write_json_atomic(dst, dataclasses.asdict(alert))
     return dst
 
 
-def terminate_process_group(proc: subprocess.Popen, grace_s: float = 10.0) -> None:
+def terminate_process_group(proc: subprocess.Popen, grace_s: float = DEFAULT_KILL_GRACE_S) -> None:
     """Terminate a child started with `start_new_session=True` cleanly, escalating to SIGKILL."""
     if proc.poll() is not None:
         return
@@ -244,10 +245,7 @@ def check_queue_health(
                 doc = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            hb = float(
-                doc.get("heartbeat_at", doc.get("heartbeat", doc.get("acquired_at", doc.get("claimed_at", 0.0))))
-            )
-            age = t - hb
+            age = t - heartbeat_time(doc)
             if age > max_stale_s:
                 rec = {
                     "stage": stage,

@@ -279,6 +279,9 @@ def spawn_distractor(stage, path: str, usd: str, yaw: float) -> tuple:
     """Reference at the origin · yaw · up axis · units -> (translate op, extent lo, hi)."""
     from pxr import Gf, Usd, UsdGeom
 
+    from dexengine.record.looks.augvis.model_paths import model_path
+
+    usd = model_path(Path(usd))
     ref = Usd.Stage.Open(usd, Usd.Stage.LoadNone)
     mpu, up = UsdGeom.GetStageMetersPerUnit(ref), UsdGeom.GetStageUpAxis(ref)
     xf = UsdGeom.Xform.Define(stage, path)

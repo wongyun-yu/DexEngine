@@ -376,7 +376,19 @@ def probe_view(S: Session, k: int, clip: str, path: str) -> dict:
     return dict(ev, probe_s=round(time.perf_counter() - t, 2))
 
 
-def _capture_episode_frames(S, T, clk, heads, tm, tap, W, tally, hv):
+def _episode_photometric(extra: dict | None):
+    """Resolve active v0.7 PhotometricParams from episode `extra` metadata (None for Look-D / legacy v0.6)."""
+    pdoc = (((extra or {}).get("look") or {}).get("apply") or {}).get("ok") or {}
+    raw = pdoc.get("photometric") if isinstance(pdoc, dict) else None
+    if not isinstance(raw, dict) or raw.get("identity"):
+        return None
+    from dexengine.record.looks.augvis import photometric as PH
+
+    params = PH.PhotometricParams.from_dict(raw)
+    return None if params.is_identity() else params
+
+
+def _capture_episode_frames(S, T, clk, heads, tm, tap, W, tally, hv, *, photometric=None):
     """Dispatch single-env or K-batched frame capture for one episode."""
     if getattr(S, "k_envs", 1) > 1:
         from dexengine.record.render import batched as BR
@@ -397,9 +409,24 @@ def _capture_episode_frames(S, T, clk, heads, tm, tap, W, tally, hv):
             hv,
             T["hv_sides"],
             0.0,
+            photometric=photometric,
         )
     return EFR.capture_frames(
-        T["steps"], clk, T["write"], S.rig, heads, tm, tap, W, tally, T["per"], S.cal, hv, T["hv_sides"], 0.0
+        T["steps"],
+        clk,
+        T["write"],
+        S.rig,
+        heads,
+        tm,
+        tap,
+        W,
+        tally,
+        T["per"],
+        S.cal,
+        hv,
+        T["hv_sides"],
+        0.0,
+        photometric=photometric,
     )
 
 
@@ -428,34 +455,40 @@ def render_episode(
     out.mkdir(parents=True, exist_ok=True)
     CW.check_device(S.dev)
     W = CW.EpisodeWriter(out, len(steps), VIDEOS, FPS, DEPTH_FILE)
-    heads, tally = [], VIS.Tally(VIS.object_margins(T["binds"]))
-    hv = HV.Recorder({s: v["links"] for s, v in hv_sides.items()}) if hv_sides is not None else None
-    first_cap, aborted = _capture_episode_frames(S, T, clk, heads, tm, tap, W, tally, hv)
-    c = clk()
-    vis_meta = tally.meta(len(steps))
-    tm["visible"] += clk() - c
-    meta = EFR.episode_meta(T, look_settle, steps, cal, rig, heads, vis_meta, S, extra)
-    if aborted:
-        meta["probe_aborted"] = True
-        if hv is not None:
-            n_done = len(next(iter(hv.ins.values()), ()))
-            HV.aborted(n_done, len(steps))
-    elif hv is not None:
+    try:
+        heads, tally = [], VIS.Tally(VIS.object_margins(T["binds"]))
+        hv = HV.Recorder({s: v["links"] for s, v in hv_sides.items()}) if hv_sides is not None else None
+        photo = _episode_photometric(extra)
+        first_cap, aborted = _capture_episode_frames(S, T, clk, heads, tm, tap, W, tally, hv, photometric=photo)
         c = clk()
-        hv.oracle([s["side"] for s in T["tf"].meta["sides"]], meta["visibility"]["hand"]["in_frame"])
-        meta["head_view"] = hv.write(out, steps)
-        tm["headview"] += clk() - c
-    # freeze the current values: dicts changed by the scene or the look before the finish (after the next episode)
-    # must not leak into the meta (same serialisation; the bytes equal an immediate write)
-    meta = json.loads(json.dumps(meta, ensure_ascii=False, default=float))
-    if prev is not None:
-        # the previous episode's write overlapped this render: join now (<= 1 pending)
-        prev.finalize("overlap depth 1")
-    # close the mp4s; depth compression continues in the background (overlaps the next)
-    if aborted:
-        W.abort()
-    else:
-        W.seal()
+        vis_meta = tally.meta(len(steps))
+        tm["visible"] += clk() - c
+        meta = EFR.episode_meta(T, look_settle, steps, cal, rig, heads, vis_meta, S, extra)
+        if aborted:
+            meta["probe_aborted"] = True
+            if hv is not None:
+                n_done = len(next(iter(hv.ins.values()), ()))
+                HV.aborted(n_done, len(steps))
+        elif hv is not None:
+            c = clk()
+            hv.oracle([s["side"] for s in T["tf"].meta["sides"]], meta["visibility"]["hand"]["in_frame"])
+            meta["head_view"] = hv.write(out, steps)
+            tm["headview"] += clk() - c
+        # freeze the current values: dicts changed by the scene or the look before the finish (after the next episode)
+        # must not leak into the meta (same serialisation; the bytes equal an immediate write)
+        meta = json.loads(json.dumps(meta, ensure_ascii=False, default=float))
+        if prev is not None:
+            # the previous episode's write overlapped this render: join now (<= 1 pending)
+            prev.finalize("overlap depth 1")
+        # close the mp4s; depth compression continues in the background (overlaps the next)
+        if aborted:
+            W.abort()
+        else:
+            W.seal()
+    except BaseException:
+        # The producer also owns the writer until the metadata and the handoff to Pending succeed.
+        W.cancel()
+        raise
     return Pending(
         W,
         meta,
@@ -537,7 +570,10 @@ def _finalize(p: Pending, mode: str) -> dict:
         "times": {k: round(v, 2) for k, v in tm.items()},
         "step_ms": round(rest, 1),
         "first_s": round(x["first_cap"], 2),
-        "write": {k: wres[k] for k in ("busy_s", "wait_frames_s", "wait_end_s", "overlap_s", "qmax")},
+        "write": {
+            k: wres[k]
+            for k in ("busy_s", "wait_frames_s", "wait_end_s", "overlap_s", "qmax", "video_codec", "zstd_level")
+        },
     }
 
 

@@ -43,7 +43,37 @@ AUG_FAIL = f"{AUGC.MARK} FAIL"  # augment failure line (the driver looks for it)
 #: The hold count line has another head (HOLD_SUM): two forms under one head would make held_of read the count line as
 #: a clip.
 CANON_HOLD, HOLD_ALL, HOLD_SUM = "[AUG_CANON_HOLD]", "[AUG_CANON_HOLD_ALL]", "[AUG_CANON_HOLD_SUM]"
+HOLD_EXCESS = "[AUG_CANON_HOLD_EXCESS]"
+ENV_MAX_REGION_MISSING = "DEXENGINE_MAX_REGION_MISSING"
+ENV_MAX_AUG_HOLD_FRAC = "DEXENGINE_MAX_AUG_HOLD_FRAC"
+MAX_REGION_MISSING_DEFAULT = 2
+MAX_HOLD_FRAC_DEFAULT = 0.25
+HOLD_FRAC_MIN_CLIPS = 8
 ROUND_MARK = "[COLLECT_ROUND]"
+
+
+def _check_hold_limits(held: dict[str, tuple[str, str]], n_saved: int) -> None:
+    """Fail loudly when holds indicate a bundle/infrastructure defect rather than isolated clip defects."""
+    raw_rm = os.environ.get(ENV_MAX_REGION_MISSING, "").strip()
+    max_rm = int(raw_rm) if raw_rm.lstrip("-").isdigit() else MAX_REGION_MISSING_DEFAULT
+    if max_rm >= 0:
+        n_rm = sum("region dump missing" in why for _k, why in held.values())
+        if n_rm > max_rm:
+            msg = f"{HOLD_EXCESS} region dump missing {n_rm}/{n_saved} > cap {max_rm}: incomplete aug_cells bundle"
+            print(msg, flush=True)
+            raise SystemExit(msg)
+    raw_fr = os.environ.get(ENV_MAX_AUG_HOLD_FRAC, "").strip()
+    try:
+        max_fr = float(raw_fr) if raw_fr else MAX_HOLD_FRAC_DEFAULT
+    except ValueError:
+        max_fr = MAX_HOLD_FRAC_DEFAULT
+    if n_saved >= HOLD_FRAC_MIN_CLIPS and 0.0 <= max_fr < 1.0 and (len(held) / n_saved) > max_fr:
+        msg = (
+            f"{HOLD_EXCESS} held {len(held)}/{n_saved} ({len(held) / n_saved:.0%}) > cap {max_fr:.0%}: "
+            "bundle-wide input defect (not isolated clip holds)"
+        )
+        print(msg, flush=True)
+        raise SystemExit(msg)
 
 
 def hold_line(clip: str, kind: str, why: str) -> str:
@@ -320,6 +350,7 @@ def after_store(a, plan: list, items: list, source: dict) -> bool:
                     msg = f"{HOLD_ALL} held {len(held)}/{len(saved)}: every clip = a job defect (not one clip's defect)"
                     print(msg, flush=True)
                     raise SystemExit(msg) from None
+                _check_hold_limits(held, len(saved))
         print(f"{HOLD_SUM} held {len(held)} clips", flush=True)
     # any augment failure becomes the bundle failure marker (never swallowed)
     except (SystemExit, Exception) as e:  # noqa: BLE001

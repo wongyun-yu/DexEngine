@@ -31,6 +31,7 @@ import sys
 from pathlib import Path
 
 from dexengine.core import paths as P
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import InputMissingError
 from dexengine.record import phases as PH
 from dexengine.record.text import motion as MOT
@@ -432,9 +433,7 @@ def main(argv=None) -> int:
         pairs, root, missing, a, ridx, no_frames, size, fdir, leps, fin, recs, scene_bad, unmeasured, waiting
     )
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp")
-    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), encoding="utf-8")
-    tmp.replace(out)
+    write_atomic(out, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs), encoding="utf-8")
     (out.parent / "missing.tsv").write_text("".join(f"{d}\t{c}\n" for d, c in missing))
     kinds = {}
     for r in recs:

@@ -1,58 +1,49 @@
-"""Stage-4 production pipeline orchestration, resource gates, ClaimLease, watchdog, and preflight (v0.6)."""
+"""Stage 4 queues, leases and preflight checks. Load the CLI modules only when their public API is used."""
 
-from dexengine.record.pipeline.decoupled import (
-    CPU_ONLY_STAGES,
-    LeaseHeartbeat,
-    StageQueue,
-    bundle_group_key,
-    cpu_env_defaults,
-    gpu_env_defaults,
-    run_cpu_worker,
-    run_gpu_worker,
-)
-from dexengine.record.pipeline.gate import (
-    HEAVY_RAM_STAGES,
-    ClaimLease,
-    GateConfig,
-    GpuSnapshot,
-    MemSnapshot,
-    ResourceGate,
-    active_lease_bundles,
-    prune_orphan_scratch,
-    reconcile_stale_claims,
-)
-from dexengine.record.pipeline.preflight import (
-    CheckResult,
-    run_preflight,
-    stage4_eligible_clips,
-    write_f0_clip_list,
-)
-from dexengine.record.pipeline.watchdog import ProgressWatchdog, StallAlert, WatchdogConfig, check_queue_health
+from importlib import import_module
 
-__all__ = [
-    "CPU_ONLY_STAGES",
-    "HEAVY_RAM_STAGES",
-    "CheckResult",
-    "ClaimLease",
-    "GateConfig",
-    "GpuSnapshot",
-    "LeaseHeartbeat",
-    "MemSnapshot",
-    "ProgressWatchdog",
-    "ResourceGate",
-    "StageQueue",
-    "StallAlert",
-    "WatchdogConfig",
-    "active_lease_bundles",
-    "bundle_group_key",
-    "check_queue_health",
-    "cpu_env_defaults",
-    "gpu_env_defaults",
-    "prune_orphan_scratch",
-    "reconcile_stale_claims",
-    "run_cpu_worker",
-    "run_gpu_worker",
-    "run_preflight",
-    "stage4_eligible_clips",
-    "write_f0_clip_list",
-]
+_EXPORTS = {
+    "decoupled": (
+        "CPU_ONLY_STAGES",
+        "cpu_env_defaults",
+        "gpu_env_defaults",
+        "run_cpu_worker",
+        "run_gpu_worker",
+    ),
+    "stage_queue": ("LeaseHeartbeat", "StageQueue", "bundle_group_key"),
+    "gate": (
+        "HEAVY_RAM_STAGES",
+        "GateConfig",
+        "GpuSnapshot",
+        "MemSnapshot",
+        "ResourceGate",
+    ),
+    "claims": (
+        "ClaimLease",
+        "active_lease_bundles",
+        "prune_orphan_scratch",
+        "reconcile_stale_claims",
+    ),
+    "preflight": (
+        "CheckResult",
+        "run_preflight",
+        "stage4_eligible_clips",
+        "write_f0_clip_list",
+    ),
+    "watchdog": (
+        "ProgressWatchdog",
+        "StallAlert",
+        "WatchdogConfig",
+        "check_queue_health",
+    ),
+}
+_MODULE = {symbol: module for module, names in _EXPORTS.items() for symbol in names}
+__all__ = sorted(_MODULE)
+
+
+def __getattr__(name):
+    if name not in _MODULE:
+        raise AttributeError(name)
+    value = getattr(import_module(f".{_MODULE[name]}", __name__), name)
+    globals()[name] = value
+    return value

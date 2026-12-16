@@ -23,14 +23,14 @@
   <img alt="Human demonstration clips in, physics-verified robot episodes out" src="docs/assets/teaser.jpg" width="92%">
 </p>
 
-DexEngine turns public human hand–object captures into train-ready LeRobot datasets for a bimanual robot with
+DexEngine turns public human hand–object captures into train-ready LeRobot datasets for bimanual robots with
 dexterous hands (or built-in floating hands via `DEXENGINE_ARM=floating`). The input is a capture with the MANO pose
 of each human hand, object meshes, and the 6-DoF pose of each object; the output is one LeRobot dataset per robot hand
 and source dataset. Every episode is recorded from a physics rollout on the robot. The method is described in Sec. 3
 of the paper.
 
-- **Whole robot or floating hands.** Human hands are retargeted to robot hands; Stage 2 grounds them onto both arms
-  (`rby1`) or a floating-hand anchor (`DEXENGINE_ARM=floating`).
+- **Multi-robot or floating hands.** Human hands are retargeted to robot hands; Stage 2 grounds them onto RB-Y1
+  (`rby1`), AGIBOT Genie G2 CRS-B (`g2_crsb`), or a floating-hand anchor (`DEXENGINE_ARM=floating`).
 - **Physically executable.** A residual RL policy in Isaac Lab corrects each bundle of clips under realistic arm/hand
   plants, and a judge in a fresh process decides which clips are accepted.
 - **Ready to train on.** Each episode holds joint states, policy actions, object poses, contact forces, ego stereo,
@@ -51,7 +51,7 @@ A full pass for one hand and one dataset: [docs/pipeline.md](docs/pipeline.md#a-
 
 | | |
 |---|---|
-| Embodiments | Rainbow Robotics RB-Y1 (`rby1`) · Floating hands (`floating`) |
+| Embodiments | Rainbow Robotics RB-Y1 (`rby1`) · AGIBOT Genie G2 CRS-B (`g2_crsb`) · Floating hands (`floating`) |
 | Hands | Sharpa Wave (`sharpa_wave`) · Wuji Hand 2 (`wuji2`) · ROBOTERA XHand Pro (`xhand_pro`) · Tesollo DG-5F-S (`dg5f_s`) |
 | Datasets | ARCTIC · DexCanvas · GRAB · H2O · HOCAP · HOT3D · HRDexDB · OakInk2 · TACO |
 
@@ -80,37 +80,28 @@ Stages 2–4 also need Isaac Lab; the MANO models and four shipped inputs are do
 | [Pipeline](docs/pipeline.md) | a full pass, stage contracts, clip acceptance |
 | [Datasets](docs/datasets.md) | readers, per-dataset notes, shipped inputs |
 | [Hands](docs/hands.md) | hand assets, adding a hand |
-| [Robot & hand plants](docs/sysid.md) | RB-Y1 impedance arm plant, 4-hand finger drives, switches |
+| [Robot & hand plants](docs/sysid.md) | RB-Y1, AGIBOT G2 CRS-B & 4-hand realistic/vendor drives, switches |
 | [Configuration](docs/configuration.md) | configuration files, data root, data layout, environment variables |
 | [Cluster](docs/cluster.md) | local GPUs, Slurm, Kubernetes |
-| [Acceleration](docs/acceleration.md) | Stage 1–4 acceleration engineering and per-VRAM-tier fastest recipes |
+| [Acceleration](docs/acceleration.md) | Stage 1–4 acceleration engineering, CPU preflight, and two-lane rendering |
 | [Changelog](CHANGELOG.md) | every behaviour change, per version |
 
-## What changed in v0.5.5
+## What changed in v0.8
 
-`v0.5.5` updates DexEngine from `v0.4` across Stage 2–4 acceleration, mass-scale recording efficiency, and built-in
-floating-hand embodiment support ([full changelog](CHANGELOG.md)):
+`v0.8` updates DexEngine from `v0.6` across Stage-4 throughput and reliability, multi-robot embodiment support, and
+real-world deployment scene augmentation ([full changelog](CHANGELOG.md)):
 
-- **Built-in floating hand embodiment (`DEXENGINE_ARM=floating`):** merges the floating hand directly into the arm
-  framework (`dexengine/rl/tasks/floating_hand/`, `dexengine/rl/assets/`, `dexengine/placement/floating_anchor.py`,
-  `dexengine/record/render/virtual_body.py`) with its own Stage 2 anchor/ledger, gravity + realistic finger plant
-  parity across all four hands, virtual RB-Y1 stereo/exo camera rig, and LeRobot store schema — with zero arm output
-  changes.
-- **Stage-4 inference, VRAM & rendering turbo:** zero-compile eager BF16 + packed-`bmm` + Flash/CuDNN SDPA frozen
-  policy inference (**2.26×–4.26×**, `0.0 s` compile), bucketed active-env policy masking, **400×** less CUDA pinned
-  RAM (`20.56 GiB → ~50 MiB` double-buffered DMA staging) and **800×** smaller warmup buffers, lossless
-  `TiledCameraCfg` (**1.10×–1.48×**, `41.0–41.4 dB` RGB PSNR / `≤1 mm` depth), cached `OCC.gate` sightlines
-  (`~25–50 s → 0.02 s`), and batched spare-card `LOOK_REDRAW`.
-- **Mass-scale batched rendering & CPU/GPU decoupling:** multi-env `TiledCamera` renderer
-  (`dexengine/record/render/batched.py`, `V05_BATCH_ENVS=4` = **3.10×** env-FPS at `15.4 GiB` VRAM) and atomic
-  filesystem `StageQueue` (`dexengine/record/pipeline/decoupled.py`) decoupling CPU augmentation from GPU rendering.
-- **Stage 3–4 throughput foundations:** warm-start v3 + online Auto-MI early-stop, resident
-  pose-augmentation collision pool (`coll_pool.py`), grouped Look-D rendering, per-trajectory random look-D caching,
-  clip-level resume safety, and in-worker calibration/scene caches.
-- **Physics / trajectory note (from `v0.4` onward):** `v0.5.5` carries forward the stiffer real-world robot arm and
-  hand actuator gains introduced in `v0.4` across all four hands; while this improves sim-to-real physical fidelity,
-  trajectories exhibit noticeably higher high-frequency finger tremor during grasp-hold phases compared to `v0.2.1`
-  (post-grasp tremor suppression is planned for `v0.6`).
+- **Stage-4 two-lane `K=4` rendering & CPU preflight:** opt-in two-lane rendering (`--render-lanes 2` +
+  `--kit-cache-seed`, lifting paired HOT3D `K=4` throughput `10.20 → 13.26` video timesteps/s on a dedicated 48 GiB GPU),
+  pipelined RGB grading, `slots check` 4-worker CPU preflight (`6,434.5 → 846.9 s`, cached `8.8 s`), `warm-pose`
+  geometry-grid prebuild (`632.5 → 6.7 s` reuse), bounded parallel ordered frame checks (`105.7 → 28.6 s`), and
+  zero-silent-drop production safeguards (`24 GiB` persist RSS cap, strict `ffprobe`/stats/hold checks).
+- **AGIBOT Genie G2 CRS-B (`g2_crsb`) & vendor drive plants:** full ROKAE 7-DoF dual-arm embodiment for `sharpa_wave`
+  and `wuji2` with deterministic wrist adapters (`16.0 mm` / `5.6 mm`), AgiBot passive arm sysid, official Sharpa
+  MIT-mode finger calibration, and opt-in `--set plant_profile=vendor` Wuji Hand 2 Isaac Lab drive calibration.
+- **40 real-world deployment scenes & photometric jitter:** 40 architectural environments across 6 domains with
+  deterministic procedural textures (zero external downloads), configurable RTX lighting, and fast post-render
+  photometric color jitter.
 
 ## Citation
 

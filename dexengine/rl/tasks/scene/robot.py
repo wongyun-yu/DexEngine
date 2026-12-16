@@ -236,13 +236,20 @@ def _combo_actuators_and_articulation(
     if arm.is_floating:
         actuators, usd_path = _floating_hand_joints(ImplicitActuatorCfg, hand, usd_path)
     else:
+        arm_extra: dict[str, object] = {}
+        if (arm_armature := arm.arm_armature_cfg()) is not None:
+            arm_extra["armature"] = arm_armature
+        if (arm_friction := arm.arm_friction_cfg()) is not None:
+            arm_extra["friction"] = arm_friction
+            arm_extra["dynamic_friction"] = arm_friction
         actuators = {
             f"{arm.name}_arm": ImplicitActuatorCfg(
                 joint_names_expr=arm.joint_names_expr(),
                 velocity_limit_sim=arm.limit_map("velocity"),
                 effort_limit_sim=arm.limit_map("effort"),
-                stiffness=arm.arm_drive.kp,
-                damping=arm.arm_drive.kd,
+                stiffness=arm.arm_stiffness_cfg(),
+                damping=arm.arm_damping_cfg(),
+                **arm_extra,
             ),
         }
     if arm.head_joint_names:
@@ -271,7 +278,8 @@ def _combo_actuators_and_articulation(
 def _floating_hand_joints(ImplicitActuatorCfg, hand, usd_path):
     """Floating hand: no arm joints, no arm actuators. The wrist is moved by external wrenches from the action term
     (dexengine/rl/tasks/floating_hand/action.py). Gravity acts on the hand as on the arm body (physics parity since
-    v0.5.5); the wrench's load observer carries the weight. Home of the values and rules = dexengine/rl/tasks/floating_hand/body.py.
+    v0.5.5); the wrench's load observer carries the weight.
+    Home of the values and rules = dexengine/rl/tasks/floating_hand/body.py.
     """
     from dexengine.rl.tasks import hooks
 
@@ -382,7 +390,7 @@ def _finger_effort_cap(
         # Finger gains are the HAND's (HandSpec requires them — no shared finger gain to fall back to).
         stiffness=_mirror_keys(hand.finger_kp),
         damping=_mirror_keys(hand.finger_kd),
-        armature=(finger_armature if hand.finger_armature is None else hand.finger_armature),
+        armature=(finger_armature if hand.finger_armature is None else _mirror_keys(hand.finger_armature)),
         effort_limit_sim=_eff,
         velocity_limit_sim=_vel,
         **_friction_args,

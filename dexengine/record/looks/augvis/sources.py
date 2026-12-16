@@ -338,11 +338,24 @@ def asset_gen_line(root) -> str:
         return _hit
     raw = sf.read_bytes()
     rows = [ln.split("  ", 1)[1] for ln in raw.decode("utf-8").splitlines() if ln.strip()]
-    missing = [f for f in rows if not (r / f).is_file()]
+    # A single stat per asset, retaining the full missing-file and total-byte checks.
+    import stat
+
+    missing, total = [], 0
+    for name in rows:
+        try:
+            info = (r / name).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            missing.append(name)
+            continue
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_size
+        else:
+            missing.append(name)
     got = {
         "sums_sha256": hashlib.sha256(raw).hexdigest(),
         "files": len(rows),
-        "bytes": sum((r / f).stat().st_size for f in rows if f not in set(missing)),
+        "bytes": total,
     }
     want = {k: ASSET_GEN[k] for k in got}
     if got == want and not missing:

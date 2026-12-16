@@ -27,12 +27,12 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import os
 import re
 import sys
 from pathlib import Path
 
 from dexengine.core import datasets as RR
+from dexengine.core.atomic import write_atomic
 
 # ── record ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 FILE = "retry.json"
@@ -108,9 +108,7 @@ def ensure(f, factor=None, rnd=None, clip_budget_s=None, write: bool = True) -> 
         return old
     if write:
         f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(rec, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(tmp, f)
+        write_atomic(f, json.dumps(rec, sort_keys=True) + "\n", encoding="utf-8")
     return rec
 
 
@@ -154,9 +152,7 @@ def write_resume(p, rows) -> int:
         seen.add(clip)
         lines.append(f"{clip}\t{start}\t{cands}")
     p = Path(p)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n")
-    tmp.replace(p)
+    write_atomic(p, "\n".join(lines) + "\n")
     return len(seen)
 
 

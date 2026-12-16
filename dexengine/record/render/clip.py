@@ -140,7 +140,7 @@ def _render_sessions(prev, eps_plan, stamp, rfp, gone, clip, done, out, plan, ke
             and len(plan["episodes"] or []) <= 1
             and all(e["look"] == "D" for e in plan["episodes"] or [])
         ):  # look D only = one session (no head)
-            CLA.session(
+            getattr(a, "render_session", CLA.session)(
                 a.tree, a.gpu, args + ["--plan", str(out / "plan.json")], out / "session.log", "[RENDER_CLIP] DONE"
             )
             g = RD.redraw_after(
@@ -166,7 +166,7 @@ def _check_rendered(done, plan, out, clip):
     if not got.get("ok") or want != have:  # as sets, not counts
         raise SystemExit(f"{MARK} {clip}: missing {sorted(want - have)[:4]} · extra {sorted(have - want)[:4]}: {out}")
     PM.check_episodes(out / e["traj"] / e["look"] for e in eps_plan)  # drawn markers == requested (worker env mix-up)
-    if (probs := RD.redraw_problems(out, got)):  # episodes left on the brightness-gate list = a silent pass
+    if probs := RD.redraw_problems(out, got):  # episodes left on the brightness-gate list = a silent pass
         raise SystemExit(f"{MARK} {clip}: {probs[:3]} — {out}")
     return eps_plan, choice
 
@@ -179,6 +179,13 @@ def _seq_root_for(cell: dict, a, main_r: Path) -> Path:
     except ValueError:
         _rel = _sd.resolve().relative_to(a.main)
     return main_r / _rel
+
+
+def clip_roots(a, cell: dict, members: list[dict]) -> tuple[Path, Path]:
+    """Kinematic and original-only clips have no generated shadow trees."""
+    shadow = len(members) > 1 and not cell.get("kin")
+    main = a.out / SHADOW_REL if shadow else a.main
+    return main, _seq_root_for(cell, a, main)
 
 
 def stage2_clip(a, cell: dict, clip: str, members: list[dict], rnd: str) -> tuple[list[dict], str | None]:
@@ -194,9 +201,7 @@ def stage2_clip(a, cell: dict, clip: str, members: list[dict], rnd: str) -> tupl
         )
     if not aug and len(members) != 1:
         raise SystemExit(f"{MARK} {clip}: round {rnd} with {len(members)} trajectories; orig has the original only")
-    main_r = (a.out / SHADOW_REL) if len(members) > 1 and not cell.get("kin") else a.main  # aug with 0 candidates =
-    #                                                        original place · kinematic = variant trees under a.main too
-    seq_root = _seq_root_for(cell, a, main_r)
+    main_r, seq_root = clip_roots(a, cell, members)
     key = members_key(members)
     out = a.out / ROOT_DIR / key / clip
     trajs, lsts, names = _member_trees(members, a, key, seq_root)
@@ -432,7 +437,7 @@ def _part(a, args: list, out: Path, tag: str, pp: dict) -> dict:
     """One session: plan copy plan.<tag>.json · log session.<tag>.log · summary render_clip.<tag>.json (returned)."""
     pp = dict(pp, part_json=f"render_clip.{tag}.json")
     (out / f"plan.{tag}.json").write_text(json.dumps(pp, indent=1, ensure_ascii=False))
-    CLA.session(
+    getattr(a, "render_session", CLA.session)(
         a.tree,
         a.gpu,
         args + ["--plan", str(out / f"plan.{tag}.json")],

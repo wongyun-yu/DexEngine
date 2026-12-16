@@ -284,10 +284,10 @@ def build_steps(hands: set[str] | None = None) -> list[list[str]]:
 
     pairs = [(a, h) for a, h in _body_mounts() if hands is None or h in hands]
     hands = sorted({h for _, h in pairs})
-    limited = sorted({h for a, h in pairs if AS.sim_hand_limits(a, h)})
+    limited = sorted({(a, h) for a, h in pairs if AS.sim_hand_limits(a, h)})
     steps = [["dexengine/robots/hand_rig.py", h] for h in hands]
     steps += [["dexengine/robots/urdf/merge.py", f"{a}+{h}"] for a, h in pairs]
-    steps += [["dexengine/robots/urdf/truncate.py", "--hand", h] for h in limited]
+    steps += [["dexengine/robots/urdf/truncate.py", "--arm", a, "--hand", h] for a, h in limited]
     return steps
 
 
@@ -305,7 +305,9 @@ def built_outputs(hands: set[str] | None = None) -> list[Path]:
             d = P.combo_dirname(step[1].replace("+", "_"))
             out.append(FULL_ROBOT_URDF_DIR / d / f"{d}.urdf")
         else:  # the limit copy (dexengine/robots/urdf/truncate.py: <canonical dir><TRUNCATED_HAND_LIMITS>)
-            d = P.combo_dirname(P.combo_for(step[2])) + arms.TRUNCATED_HAND_LIMITS
+            a_name = step[step.index("--arm") + 1] if "--arm" in step else ""
+            h_name = step[step.index("--hand") + 1]
+            d = P.combo_dirname(P.combo_for(h_name, a_name)) + arms.TRUNCATED_HAND_LIMITS
             out.append(FULL_ROBOT_URDF_DIR / d / f"{d}.urdf")
     return out
 

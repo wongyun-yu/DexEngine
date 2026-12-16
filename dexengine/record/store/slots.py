@@ -37,6 +37,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import InputMissingError, input_missing
 
 MARK = "[COLLECT_K]"
@@ -92,9 +93,14 @@ def tree_roots(hand: str, arm: str, ds: str) -> tuple[list[tuple[str, Path]], li
 # Scan cache: the statement check and the store do not recount the full trees in every job. Key = tree fingerprint
 # (per file: relative path, size, mtime_ns, ctime_ns, inode; a copy that keeps mtime cannot restore ctime/inode)
 # + sha of the counting code (SCAN_CODE module sources) + (hand, arm, dataset). Only the scan result is cached; the
-# comparison with the statement runs every time. The cache file sits next to the statement file.
+# comparison with the statement runs every time. A shared writable cache can be outside a read-only data root.
 STMT_CACHE_MARK = "[STMT_CACHE]"
-SCAN_CODE = ("dexengine.record.store.slots", "dexengine.data.objects.extra_slots", "dexengine.record.augment.scene")
+SCAN_CODE = (
+    "dexengine.record.store.slots",
+    "dexengine.record.store.slot_scan",
+    "dexengine.data.objects.extra_slots",
+    "dexengine.record.augment.scene",
+)
 _SCANNED: dict[str, tuple] = {}
 
 
@@ -146,7 +152,8 @@ def _fast_tree_sig(found: list[tuple[str, Path]], hand: str, arm: str, ds: str, 
 def cache_path(hand: str, arm: str, ds: str) -> Path:
     # Include code_sha()[:8] so different code versions never thrash each other!
     p = path(hand, arm, ds)
-    return p.with_name(f"stmt_scan_cache__{arm}_{hand}__{ds}__{code_sha()[:8]}.json")
+    root = Path(os.environ.get("DEXENGINE_STMT_CACHE_DIR") or p.parent)
+    return root / f"stmt_scan_cache__{arm}_{hand}__{ds}__{code_sha()[:8]}.json"
 
 
 def scan(hand: str, arm: str, ds: str) -> tuple[dict[str, int], list[str], dict[str, int]]:
@@ -206,14 +213,13 @@ def scan(hand: str, arm: str, ds: str) -> tuple[dict[str, int], list[str], dict[
         counts, roots = count(hand, arm, ds, arts)
         out = (counts, roots, arts)
         try:
-            tmp = cp.with_name(f".{cp.name}.{os.getpid()}.tmp")
-            tmp.write_text(
+            write_atomic(
+                cp,
                 json.dumps(
                     {"key": key, "fast_sig": fsig, "counts": counts, "roots": roots, "arts": arts},
                     sort_keys=True,
-                )
+                ),
             )
-            os.replace(tmp, cp)
         except OSError as e:
             print(f"{STMT_CACHE_MARK} ⚠ cache write failed {cp}: {e}", flush=True)
         print(
@@ -229,21 +235,15 @@ def count(hand: str, arm: str, ds: str, arts: dict | None = None) -> tuple[dict[
     """({emb/tree name: slot count}, tree roots counted) over every tree of this hand x dataset.
     With arts, also fills {emb/tree name: joint count (artic_joints)} in the same scan."""
     from dexengine.core import paths as P
-    from dexengine.data.objects import extra_slots as XS
+    from dexengine.record.store.slot_scan import measure
 
-    counts, roots = {}, []
     found, combos = tree_roots(hand, arm, ds)
-    for emb, root in found:
-        roots.append(str(root))
-        for t in sorted(p for p in root.iterdir() if (p / "task_info.json").is_file()):
-            ti = json.loads((t / "task_info.json").read_text())
-            try:
-                rows, _ = XS.slot_rows(str(t), ti, strict=False)
-            except Exception as e:  # noqa: BLE001 — an uncountable tree is an error
-                die(input_missing(f"cannot count K — {emb}/{t.name}: {type(e).__name__}: {e}"))
-            counts[f"{emb}/{t.name}"] = len(rows)
-            if arts is not None:
-                arts[f"{emb}/{t.name}"] = artic_joints(ti, f"{emb}/{t.name}")
+    roots = [str(root) for _, root in found]
+    counts = {}
+    for key, width, joints in measure(found, with_joints=arts is not None):
+        counts[key] = width
+        if arts is not None:
+            arts[key] = joints
     if not counts:
         die(
             input_missing(
@@ -289,10 +289,7 @@ def write(hand: str, arm: str, ds: str) -> dict:
     )
     p = path(hand, arm, ds)
     p.parent.mkdir(parents=True, exist_ok=True)
-    # Per-process temp name: several writers may write the same statement at once; the content is deterministic.
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(doc, indent=1, ensure_ascii=False, sort_keys=True))
-    os.replace(tmp, p)
+    write_atomic(p, json.dumps(doc, indent=1, ensure_ascii=False, sort_keys=True))
     print(
         f"{MARK} statement written {hand} × {ds} K={K} · J={doc[FM.JOINTS_KEY]} (articulated clips "
         f"{doc['artic_clips']}) · clips {len(counts)} → {p}",
@@ -461,12 +458,15 @@ def own(cols: dict, names: dict, forces: dict, meta: dict, clip: str, chans: lis
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=("write", "show"))
+    ap.add_argument("cmd", choices=("write", "show", "check"))
     for k in ("--hand", "--arm", "--dataset"):
         ap.add_argument(k, required=True)
     a = ap.parse_args(argv)
     if a.cmd == "write":
         write(a.hand, a.arm, a.dataset)
+    elif a.cmd == "check":
+        dataset_k(a.hand, a.arm, a.dataset)
+        dataset_j(a.hand, a.arm, a.dataset)
     else:
         d = stated(a.hand, a.arm, a.dataset)
         print(f"{MARK} {a.hand} × {a.dataset} K={d['K']} · clips {d['clips']} · at_k {d['at_k']}")

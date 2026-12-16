@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dexengine"
-version = "0.6.0"
+version = "0.8.0"
 requires-python = ">=3.11"
 description = "DexEngine: scaling human hand-object demonstrations into physically executable whole-robot data."
 readme = "README.md"
@@ -102,3 +102,6 @@ section-order = ["future", "standard-library", "third-party", "omniverse", "isaa
 omniverse = ["isaacsim", "omni", "pxr", "carb", "usdrt"]
 isaaclab = ["isaaclab", "isaaclab_rl", "isaaclab_assets", "isaaclab_tasks"]
 
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["cuda: tests requiring a visible CUDA GPU (opt-in via DEXENGINE_TEST_CUDA=1)"]

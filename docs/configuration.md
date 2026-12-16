@@ -113,8 +113,7 @@ Every stage entry point takes `--data-root DIR`:
 
 They declare it with `config.add_data_root_arg` and apply it with `config.apply_data_root` right after parsing, which
 exports it as `DEXENGINE_MAIN_ROOT` for the process and its children. A dispatcher that hands its command line on
-uses `config.take_data_root`. No entry module reads the data root at import time, so the value reaches every reader
-(`tests/core/test_data_root_cli.py`).
+uses `config.take_data_root`. No entry module reads the data root at import time, so the value reaches every reader.
 
 Other commands the docs name take no `--data-root` and read `DEXENGINE_MAIN_ROOT` (else `configs/layout.yaml:
 data_root`, else the checkout), so export it when the data root is not the checkout:
@@ -150,7 +149,12 @@ it). A thread pool changes no thread setting. Outputs do not depend on the worke
     [CPU] step=<module> usable=<n>(affinity|cpu.max|share) mem=<GiB>(memory.max|host) parent=… per_job=… cap=…
           workers=<n> threads=<n>(owner|env) or threads=-(process-wide) source=owner|option
 
-when it starts and the same line with `peak_parent=… peak_job=…` when it ends. Memory sources are the host's
+when it starts and the same line with `peak_parent=… peak_job=…` when it ends. The process keeps one maximum RSS
+across all reaped children (`peak_children_lifetime`). A new maximum during the pool appears as `peak_job`.
+If the maximum stays unchanged, `peak_job=unknown` because an earlier child may have used more memory.
+Concurrent child processes can contribute to a new maximum. Check suspected overruns in isolation.
+
+Memory sources are the host's
 MemAvailable, the cgroup (`memory.max`, v1 `memory.limit_in_bytes`), a Slurm job's request (`SLURM_MEM_PER_NODE`, or
 `SLURM_MEM_PER_CPU` x `SLURM_CPUS_PER_TASK`) and `DEXENGINE_MEM_GIB`, the smallest wins. When the limit cannot be read
 (a container without the cgroup filesystem, or a Slurm job whose site keeps `--mem` out of `memory.max`) a process
@@ -184,7 +188,7 @@ gym entry point, at import time, where no command line reaches.
 | `DENSE_PLACE_REF_DIR` | rendering with place markers on (`DENSE_PLACE_MARKER`; a figure option) | folder of a frozen place-marker source that this repository does not ship (md5 checked by `record.render.markers_geom`); no default — a marker render dies without it |
 | `ANTHROPIC_API_KEY` | `stage4_record.py text` | language-annotation requests (or the key file named in `dexengine/record/text/api.py`) |
 | `DEXENGINE_POOL_ROOT` | placement judge, bake | reach-map root other than the canonical one (experiments only) |
-| `DEXENGINE_PLUGINS` | RL tasks | comma-separated modules that register task hooks (`dexengine.rl.tasks.hooks`; used by `experiments/`) |
+| `DEXENGINE_PLUGINS` | RL tasks | comma-separated external modules that register task hooks (`dexengine.rl.tasks.hooks`) |
 
 **Set by the launchers.** Users do not set these:
 

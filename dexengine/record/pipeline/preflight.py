@@ -1,10 +1,10 @@
 """Pre-launch Stage-4 Preflight Validator for multi-host & Kubernetes fleets (v0.6).
 
 Runs deterministic static & filesystem integrity checks BEFORE scaling out to N GPUs so host
-sync drift, broken symlinks, non-canonical tree paths, missing RL checkpoints, bad `user_holds.tsv`
+sync drift, broken symlinks, non-canonical tree paths, missing RL checkpoints, invalid hold table
 rows, or missing `augvis_v2` textures are caught in seconds instead of hours into a run:
 
-  1. `user_holds.tsv` schema validation (header, non-empty reasons, no duplicates).
+  1. Hold table schema validation (header, non-empty reasons, no duplicates).
   2. Canonical `seq_dir_identity()` path compliance for every requested `(hand, dataset)` tree.
   3. Broken symlink scan across `data/<ds>`, `precompute/<ds>`, and robot USD directories.
   4. `augvis_v2` `manifest.json` asset & texture file existence verification.
@@ -21,6 +21,7 @@ import os
 import sys
 from pathlib import Path
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.locations import trees as TREES
 from dexengine.record.augment import cells_cond as ACC
 
@@ -88,9 +89,7 @@ def write_f0_clip_list(
         hold_table=hold_table,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(".txt.tmp")
-    tmp.write_text("\n".join(eligible) + ("\n" if eligible else ""), encoding="utf-8")
-    tmp.replace(out_path)
+    write_atomic(out_path, "\n".join(eligible) + ("\n" if eligible else ""), encoding="utf-8")
     return {"eligible": len(eligible), "skipped_low_rate": len(low_rate), "skipped_user_holds": len(held)}
 
 
@@ -105,7 +104,7 @@ class CheckResult:
 
 
 def check_user_holds(hold_table: Path | None = None) -> CheckResult:
-    """Validate the official `configs/record/user_holds.tsv` schema."""
+    """Validate the official hold table schema."""
     try:
         rows = ACC.hold_rows(str(hold_table) if hold_table is not None else None)
     except SystemExit as exc:
@@ -170,9 +169,7 @@ def check_no_broken_symlinks(roots: list[Path], max_depth: int = 4) -> CheckResu
     return CheckResult("broken_symlinks", ok, f"scanned={scanned} broken={len(broken)}", tuple(broken[:25]))
 
 
-_ASSET_PATH_KEYS = frozenset(
-    {"path", "file", "usd", "usda", "usdc", "diffuse", "rough", "normal", "texture", "hdri"}
-)
+_ASSET_PATH_KEYS = frozenset({"path", "file", "usd", "usda", "usdc", "diffuse", "rough", "normal", "texture", "hdri"})
 
 
 def _collect_manifest_paths(obj, out: list[str]) -> None:
@@ -280,7 +277,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hands", default="", help="Comma-separated hand ids (e.g. wuji2,dg5f_s,sharpa_wave,xhand_pro)")
     ap.add_argument("--datasets", default="", help="Comma-separated datasets (e.g. hot3d,grab,taco,oakink2)")
     ap.add_argument("--augvis-root", type=Path, help="Optional augvis_v2 asset directory to verify")
-    ap.add_argument("--hold-table", type=Path, help="Optional override path for user_holds.tsv")
+    ap.add_argument("--hold-table", type=Path, help="Optional override path for the hold table")
     ap.add_argument("--min-rate", type=float, default=0.05, help="RL clip completion floor (default 0.05)")
     ap.add_argument("--arm", default="rby1", help="Arm id prefix for trees (default rby1)")
     return ap

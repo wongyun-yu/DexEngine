@@ -57,6 +57,10 @@ WHITE_PREFIXES = ("material_54_254_255",)
 WHITE_EXACT = {"material_CAD1EE"}
 SILVER_PREFIXES = ("material_91_191_191", "material_90_188_186")
 BLACK_PREFIXES = ("material_0_10_10", "material__0_0_", "ZedMiniBlack")
+G2_WHITE_PREFIXES = ("white", "material_white")
+G2_BLACK_PREFIXES = ("black", "material_black")
+G2_VISOR_PREFIXES = ("FBXASC0485", "FBXASC0491")
+G2_ORANGE_PREFIXES = ("orange", "material_orange")
 STEEL = {
     "name": "rby1_brushed_alu",
     "diffuse": (0.86, 0.87, 0.89),
@@ -81,6 +85,33 @@ BLACK = {
     "metallic": 0.28,
     "roughness": 0.46,
     "specular": 0.45,
+    "pattern": "beadblast",
+    "tex_scale": 24.0,
+}
+G2_SHELL_WHITE = {
+    "name": "g2_satin_ceramic_white",
+    "diffuse": (0.86, 0.87, 0.89),
+    "metallic": 0.32,
+    "roughness": 0.34,
+    "specular": 0.55,
+    "pattern": "beadblast",
+    "tex_scale": 20.0,
+}
+G2_VISOR = {
+    "name": "g2_smoked_visor",
+    "diffuse": (0.025, 0.028, 0.035),
+    "metallic": 0.10,
+    "roughness": 0.14,
+    "specular": 0.80,
+    "pattern": "beadblast",
+    "tex_scale": 24.0,
+}
+G2_ORANGE = {
+    "name": "g2_accent_orange",
+    "diffuse": (0.90, 0.32, 0.02),
+    "metallic": 0.12,
+    "roughness": 0.36,
+    "specular": 0.50,
     "pattern": "beadblast",
     "tex_scale": 24.0,
 }
@@ -131,7 +162,17 @@ def _material_parts(st):
     return matparts
 
 
-def _pick_body_paint(nm: str, parts: set, camera: set) -> dict | None:
+def _pick_body_paint(nm: str, parts: set, camera: set, arm: str = "") -> dict | None:
+    if arm == "g2_crsb":
+        if any(nm.startswith(p) for p in G2_WHITE_PREFIXES):
+            return G2_SHELL_WHITE
+        if any(nm.startswith(p) for p in G2_VISOR_PREFIXES):
+            return G2_VISOR
+        if any(nm.startswith(p) for p in G2_ORANGE_PREFIXES):
+            return G2_ORANGE
+        if any(nm.startswith(p) for p in G2_BLACK_PREFIXES):
+            return BLACK
+        return None
     if nm in WHITE_EXACT or any(nm.startswith(p) for p in WHITE_PREFIXES):
         return STEEL
     if any(nm.startswith(p) for p in SILVER_PREFIXES):
@@ -141,8 +182,8 @@ def _pick_body_paint(nm: str, parts: set, camera: set) -> dict | None:
     return None
 
 
-def _paint_materials(st, matparts, a, camera: set):
-    """Textured brushed-aluminum / satin-silver / bead-blasted-dark OmniPBR paint on RBY1 body materials.
+def _paint_materials(st, matparts, a, camera: set, arm: str = ""):
+    """Textured brushed-aluminum / satin-silver / bead-blasted-dark OmniPBR paint on robot body materials.
     Returns (made, fixed, fail, n_steel, n_black)."""
     from dexengine.record.looks import pbr_tex as PT  # noqa: PLC0415
 
@@ -151,7 +192,7 @@ def _paint_materials(st, matparts, a, camera: set):
     for m in list(st.TraverseAll()):
         if not m.IsA(UsdShade.Material) or m.IsInstanceProxy():
             continue
-        paint = _pick_body_paint(m.GetName(), matparts.get(m.GetPath().pathString, set()), camera)
+        paint = _pick_body_paint(m.GetName(), matparts.get(m.GetPath().pathString, set()), camera, arm=arm)
         if paint is None:
             continue
         ex = next((x for x in Usd.PrimRange(m) if x.IsA(UsdShade.Shader)), None)
@@ -189,7 +230,7 @@ def _paint_materials(st, matparts, a, camera: set):
             mat.CreateVolumeOutput("mdl").ConnectToSource(outp)
             made += ex is None
             fixed += ex is not None
-            if paint is BLACK:
+            if paint in (BLACK, G2_VISOR):
                 n_black += 1
             else:
                 n_steel += 1
@@ -209,10 +250,11 @@ def _apply_render_declarations(base, st, src_usd):
     bad = HLK.problems(st, arm, hand)
     if bad:
         sys.exit(f"[make_mi] differs from the hand look declaration {bad[:4]} — do not use as canonical")
-    print(HC.swap(st, HC.stated_camera_visuals(HC.body_urdf(src_usd), arm)), flush=True)
-    bad = HC.problems(st)
-    if bad:
-        sys.exit(f"[make_mi] head camera rule violated {bad} — do not use as canonical")
+    if HC.camera_link(arm) is not None:
+        print(HC.swap(st, HC.stated_camera_visuals(HC.body_urdf(src_usd), arm)), flush=True)
+        bad = HC.problems(st)
+        if bad:
+            sys.exit(f"[make_mi] head camera rule violated {bad} — do not use as canonical")
     for line in RVP.add(
         st, arm, hand
     ):  # render-only mount parts — a pair without a declaration (dexengine.core.mounts) is left untouched
@@ -250,8 +292,10 @@ def _make(a, base, src, out):
 
     st = Usd.Stage.Open(out)
     matparts = _material_parts(st)
+    arm, _hand = RVP.pair_of(base)
+    cam_vis = set(HC.camera_visual_names(st)) if HC.camera_link(arm) is not None else set()
 
-    made, fixed, fail, n_steel, n_black = _paint_materials(st, matparts, a, set(HC.camera_visual_names(st)))
+    made, fixed, fail, n_steel, n_black = _paint_materials(st, matparts, a, cam_vis, arm=arm)
     _apply_render_declarations(base, st, src)
     st.GetRootLayer().Save()
     st2 = Usd.Stage.Open(out)

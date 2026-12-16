@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import InputMissingError
 from dexengine.core.layout.generations import GENERATION_FILE
 from dexengine.core.layout.layers import _within, data_tops
@@ -14,10 +16,10 @@ ROOT_TAG = "[DATA_ROOT]"
 
 
 # ── Augmentation shadow root: an overlay on the canonical data root (the base) whose writable folders are real ──
-# Why: the batch-augmentation rollout (dexengine.record.augment.scene.init_shadow · shadow_dir) reads variant clips
+# Why: the batch-augmentation rollout (dexengine.record.augment.shadow.init_shadow · shadow_dir) reads variant clips
 # that live only in its overlay and everything else through links into the canonical root — an overlay
-# check_data_root rejects. A registered shadow states its base in SHADOW_FILE (writer scene.init_shadow · reader
-# data_shadow): its links may reach only that base, and a process whose data root is a shadow dies on a write that
+# check_data_root rejects. SHADOW_FILE identifies the base registered by augment.shadow.init_shadow.
+# A shadow may link only to that base. A process whose data root is a shadow dies on a write that
 # lands in the base's data layers (shadow_guard — an audit hook: reading through the links is the point, writing
 # through one is the leak). A shadow inside a collect work piece (<out>/aug/shadow · <out> = run layer
 # run_collect_work) writes its piece freely — run layers are not data layers (data_tops), so no exemption is needed.
@@ -53,14 +55,9 @@ def shadow_record(base: str, purpose: str) -> dict:
 
 
 def write_shadow_record(root: str, base: str, purpose: str) -> dict:
-    """Write the identity of shadow root `root` (writer scene.init_shadow — rewritten when a move to another machine
-    changes the base)."""
+    """Register the base of a new or relocated shadow root."""
     rec = shadow_record(base, purpose)
-    # a tmp unique to each writer — with a fixed name two concurrent writers would move each other's tmp
-    tmp = os.path.join(str(root), f"{SHADOW_FILE}.tmp.{os.getpid()}.{os.urandom(4).hex()}")
-    with open(tmp, "w") as fh:
-        json.dump(rec, fh, indent=1)
-    os.replace(tmp, os.path.join(str(root), SHADOW_FILE))
+    write_atomic(Path(root) / SHADOW_FILE, json.dumps(rec, indent=1))
     return rec
 
 

@@ -163,10 +163,10 @@ def build(
 
 def write(root, d: dict) -> Path:
     """Write atomically (temp + os.replace), so a consumer never reads a half-written file."""
+    from dexengine.core.atomic import write_atomic
+
     p = summary_path(root, d["run_id"])
-    tmp = p.with_name(p.name + f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, p)
+    write_atomic(p, json.dumps(d, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
     return p
 
 

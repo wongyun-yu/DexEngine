@@ -14,6 +14,7 @@ from dexengine.core import paths as P
 from dexengine.core.arms import active_arm_name  # the recorded arm (DEXENGINE_ARM, set by the bundle)
 from dexengine.record.augment import policy as AP
 from dexengine.record.augment import prefetch as PF
+from dexengine.record.augment import rollout_archive as archive_io
 from dexengine.record.augment import run as CB
 from dexengine.record.augment.stage import (
     MARK,
@@ -77,16 +78,21 @@ def _merge_extension(ext, c, V, post, zs, m, k0, best, picked):
     """Physics extension: merge the salvaged of both runs and choose again (spare ∩ first physics = ∅)."""
     import numpy as np
 
-    if ext is not None:  # merge the salvaged of both runs and choose again (spare ∩ first physics = ∅)
+    if ext is not None:
         V2, post2, rd2 = ext
-        z2 = np.load(rd2 / "rollouts.npz", allow_pickle=False)
-        kept2 = {P.tree_name(str(z2["clip_names"][int(ci)])) for ci in z2["kept_clip"]}
-        c["sim"] += sum(P.tree_name(n) in kept2 for n, v in V2.items() if v["k"] != 0)
-        c["phys_ext"] = sum(v["k"] != 0 for v in V2.values())
-        V = {**V, **V2}
-        post = dict(post, kept=[dict(r, src=0) for r in post["kept"]] + [dict(r, src=1) for r in post2["kept"]])
-        zs[1] = z2
-        picked, best, c["pick"] = pick(V, post, m["scale"], AP.CAND_MAX, k0)
+        # Keep the shared first-pass cache warm. Only load the extension states if it wins a slot.
+        with np.load(rd2 / "rollouts.npz", allow_pickle=False) as archive:
+            z2 = {k: archive[k] for k in ("clip_names", "kept_clip")}
+            kept2 = _kept_names(z2)
+            c["sim"] += sum(P.tree_name(n) in kept2 for n, v in V2.items() if v["k"] != 0)
+            c["phys_ext"] = sum(v["k"] != 0 for v in V2.values())
+            V = {**V, **V2}
+            post = dict(post, kept=[dict(r, src=0) for r in post["kept"]] + [dict(r, src=1) for r in post2["kept"]])
+            picked, best, c["pick"] = pick(V, post, m["scale"], AP.CAND_MAX, k0)
+            if any(best[name]["src"] == 1 for name in picked):
+                for k in ("meta", "entities", "states", "kept_offset", "kept_length", "kept_score"):
+                    z2[k] = archive[k]
+                zs[1] = z2
     return V, picked, best
 
 
@@ -130,21 +136,16 @@ def _store_picked(picked, best, vby, zs, d, items, cell_ref, shadow, spec, clip,
         c["stored"] += 1
 
 
-def _load_rollouts_cached(npz_p: Path) -> dict:
-    # Inode LRU-1 cache avoids 30-50x reload of identical hardlinked bundle rollouts.npz
-    import numpy as np
-    _st = os.stat(npz_p)
-    _nk = (_st.st_dev, _st.st_ino, _st.st_size, _st.st_mtime_ns)
-    _nc = globals().setdefault("_STAGE_RUN_NPZ_CACHE", {})
-    if _nk not in _nc:
-        _nc.clear()
-        with np.load(npz_p, allow_pickle=False) as _zf:
-            _nc[_nk] = {k: _zf[k] for k in _zf.files}
-    return _nc[_nk]
+_load_rollouts_cached = archive_io.LastRollout(archive_io.all_arrays)
 
 
-def one_clip(a, cell: dict, clip: str, root: Path, shadow: Path, env: dict, items: list, fp: str) -> dict:
-    bundle, d, vj = PF.take(f"{id(cell)}/{clip}") or gen_for(a, cell, clip, root, shadow, env, fp)
+def _kept_names(z) -> set[str]:
+    names = z["clip_names"]
+    return {P.tree_name(str(names[int(ci)])) for ci in z["kept_clip"]}
+
+
+def one_clip(a, cell: dict, clip: str, generated: tuple, shadow: Path, env: dict, items: list) -> dict:
+    bundle, d, vj = generated
     m = json.loads(vj.read_text())
     nm = clip.removesuffix(P.TREE_SFX)
     seed = AP.clip_seed(clip_info(cell, clip)["ds"], nm)
@@ -186,7 +187,7 @@ def one_clip(a, cell: dict, clip: str, root: Path, shadow: Path, env: dict, item
         return c
     V, spec, rd = rollout(a, cell, vj, d, shadow)
     z = _load_rollouts_cached(rd / "rollouts.npz")
-    kept_names = {P.tree_name(str(z["clip_names"][int(ci)])) for ci in z["kept_clip"]}
+    kept_names = _kept_names(z)
     c["sim"] = sum(P.tree_name(n) in kept_names for n, v in V.items() if v["k"] != 0)
     pj = d / "post.json"
     _post_check(pj, vj, a, shadow, rd, fo, d, env)
@@ -241,7 +242,7 @@ def _start_coll_pool(env: dict) -> tuple[object | None, dict]:
     from dexengine.core import capacity as _CAP
     from dexengine.record.augment import coll_pool as _ACP_POOL
 
-    _cp_workers = max(2, PF.pool_sizes()["gen"])
+    _cp_workers = PF.pool_sizes()["post"]
     _cp_plan = _CAP.plan("dexengine.record.augment.place_gen", _cp_workers, _cp_workers)
     pool = _ACP_POOL.ResidentCollPool(_cp_plan.workers, _cp_plan.initargs)
     return pool, dict(env, **{_ACP_POOL.ENV_COLL_SOCK: pool.sock_path})
@@ -323,9 +324,9 @@ def run(a, per_cell: list[tuple[dict, list[str]]], skipped: dict | None = None, 
                 from dexengine.record.augment import coll_gate as _ACG
 
                 _ACG.run_post_batch(a, cell, clips, _gens, shadow, coll_pool=_coll_pool)
-            for clip in clips:
+            for clip, generated in zip(clips, _gens, strict=True):
                 n0 = len(items)
-                c = one_clip(a, cell, clip, root, shadow, env, items, fp)
+                c = one_clip(a, cell, clip, generated, shadow, env, items)
                 if c["stored"] != c["picked"] or len(items) - n0 != c["picked"]:
                     raise SystemExit(f"{MARK} {clip}: stored {c['stored']} != chosen {c['picked']}")
                 counts.append(c)

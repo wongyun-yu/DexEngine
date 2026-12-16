@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
+from dexengine.data.artic.fk import hinge_rotations
 from dexengine.data.cases import (
     # ASSIGN-1 measurement and shared thresholds (palm, fingertip count, small object, smoothing, joint drive)
     hand_object_assign as H,
@@ -24,12 +25,6 @@ TH_JUMP_M = 0.04  # tracking jump (per frame); ±2 frames are dropped with it
 
 def thresholds() -> dict:
     return {k: v for k, v in globals().items() if k.startswith("TH_")}
-
-
-def _axis_rot(axis, theta):
-    a = np.asarray(axis, float)
-    a = a / (np.linalg.norm(a) + 1e-12)
-    return Rot.from_rotvec(a[None, :] * np.asarray(theta, float)[:, None]).as_matrix()
 
 
 def quat_wxyz_to_mat(q) -> np.ndarray:
@@ -84,7 +79,7 @@ def _q_part(parts, art, loc, hinge):
     for name, (_pts, tree) in parts.items():
         q = loc
         if name == "moving":
-            Rh = _axis_rot(art["axis"], hinge)
+            Rh = hinge_rotations(art["axis"], hinge)
             pos = np.asarray(art["pos"], float)
             q = np.einsum("tji,tkj->tki", Rh, loc - pos) + pos
         d, _ = tree.query(q.reshape(-1, 3))
@@ -101,7 +96,7 @@ def _q_part(parts, art, loc, hinge):
 def _part_world(m, mov, Ro, po, art, hinge, tt):
     x = m
     if art is not None:
-        Rh = _axis_rot(art["axis"], hinge[tt])
+        Rh = hinge_rotations(art["axis"], hinge[tt])
         pos = np.asarray(art["pos"], float)
         xm = np.einsum("tij,tkj->tki", Rh, m - pos) + pos
         x = np.where(mov[..., None], xm, m)

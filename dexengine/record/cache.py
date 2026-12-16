@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.hashing import sha256_file
 from dexengine.record import chain as CANON
 from dexengine.record.looks import look_d as LOOK
@@ -42,6 +43,9 @@ CODE_FILES = (
 RENDER_CODE_FILES = (
     "dexengine/record/render/episode.py",
     "dexengine/record/render/episode_frames.py",
+    "dexengine/record/render/batch_scene.py",
+    "dexengine/record/render/depth.py",
+    "dexengine/record/store/layout.py",
     "dexengine/record/render/rig.py",
     "dexengine/record/render/batched.py",
     *LOOK.CODE_FILES,
@@ -78,6 +82,8 @@ RENDER_CODE_FILES = (
     # is drawn, so a change there must miss the cache as well
     "dexengine/record/render/clip.py",
     "dexengine/record/render/clip_all.py",
+    "dexengine/record/render/bundle_lanes.py",
+    "dexengine/record/pipeline/render_lanes.py",
     "dexengine/record/episodes.py",
     "dexengine/record/session/kit.py",
     # visual augmentation (distractors, colours, swept volumes) is drawn into the frames: every module of the package
@@ -111,7 +117,7 @@ def stage1_hit(d: Path) -> bool:
         return False
     got = sha256_file(npz)
     if not sf.is_file():
-        _write_text(sf, got + "\n")
+        write_atomic(sf, got + "\n")
         print(f"{CACHE_MARK} [STAGE1_SHA] old place: sha {got[:12]} written · {d.name}", flush=True)
     elif (want := sf.read_text().strip()) != got:
         raise SystemExit(
@@ -124,9 +130,9 @@ def stage1_done(d: Path, doc: dict) -> None:
     """A finished stage-1 key place: write the record (content as it is) and the rollouts sha file (checked by
     stage1_hit) atomically."""
     npz = d / "rollouts.npz"
-    _write_text(d / "record.json", json.dumps(doc, indent=1))
+    write_atomic(d / "record.json", json.dumps(doc, indent=1))
     if npz.is_file():
-        _write_text(d / STAGE1_SHA_FILE, sha256_file(npz) + "\n")
+        write_atomic(d / STAGE1_SHA_FILE, sha256_file(npz) + "\n")
 
 
 def stage1_put(src: Path, d: Path) -> bool:  # noqa: V103 — public API for plugins (seed reuse)
@@ -149,12 +155,6 @@ def stage1_put(src: Path, d: Path) -> bool:  # noqa: V103 — public API for plu
     shutil.copyfile(src, t)
     os.replace(t, dst)
     return True
-
-
-def _write_text(p: Path, text: str) -> None:
-    t = p.with_name(p.name + f".tmp{os.getpid()}")
-    t.write_text(text)
-    os.replace(t, p)
 
 
 def code_fingerprint(root: Path = ROOT, files: tuple[str, ...] = CODE_FILES) -> str:

@@ -367,7 +367,10 @@ def _parser():
     ap.add_argument("--min-rate", type=float, default=MIN_RATE)
     ap.add_argument("--gpu", required=True, help=f"CUDA device index ({CPU_ONLY!r} = no GPU: store from the caches)")
     ap.add_argument(
-        "--out", type=Path, required=True, help="output root = work piece (driver: run layer run_collect_work)"
+        "--out",
+        type=Path,
+        required=True,
+        help="bundle work directory (place generated augmentation trees under the data root for portable references)",
     )
     ap.add_argument("--tree", type=Path, default=ROOT, help="code tree that runs the sessions (default this tree)")
     ap.add_argument("--main", type=Path, default=None, help="data root (default paths.main_root())")
@@ -387,6 +390,9 @@ def _parser():
         help="part tail of the round place (piece.part_key; sibling part specs only · none = the round place as it is)",
     )
     ap.add_argument("--orig-fov-out", default="")
+    ap.add_argument("--render-lanes", type=int, choices=(1, 2), default=1, help="concurrent clips on one dedicated GPU")
+    ap.add_argument("--lane-root", type=Path, help="private Kit caches and queues for this launcher")
+    ap.add_argument("--kit-cache-seed", type=Path, help="read-only cache from a completed compatible Kit run")
     ap.add_argument(
         "--queue-root",
         default=os.environ.get("DEXENGINE_RL_QUEUE_ROOT", ""),
@@ -434,6 +440,9 @@ def main() -> int:
     ap = _parser()
     a = ap.parse_args()
     config.apply_data_root(a)
+    if a.render_lanes > 1 or a.kit_cache_seed or a.lane_root:
+        if not a.lane_root or not a.gpu.isdecimal() or a.until == "record":
+            ap.error("render lanes require --lane-root, one numeric --gpu and a render stage")
     if a.gpu == CPU_ONLY:  # every child of this call sees no GPU (set before anything starts)
         if a.until != "store":
             raise SystemExit(f"{MARK} --gpu {CPU_ONLY} stores from the caches only: --until {a.until} needs a GPU")

@@ -25,8 +25,8 @@ Worker memory (``task``): a process-pool task can empty the per-input caches it 
 (glibc keeps freed memory), so a worker's peak is one task's whatever the number of tasks it runs; results do not
 depend on it.
 Marker: ``[CPU] step=… usable=… mem=… parent=… per_job=… workers=… threads=… source=…`` when the pool starts and the
-same line with ``peak_parent=… peak_job=…`` (resource.getrusage — RSS of this process and of its largest reaped
-child) when it ends; a run without the marker did not size its pool here.
+same line with ``peak_parent=… peak_job=…`` when it ends. Report a child peak only if the process-wide
+high-water mark rose during this pool. An older peak can hide the usage of a smaller child.
 """
 
 from __future__ import annotations
@@ -124,24 +124,19 @@ NEEDS: dict[str, Need] = {
     "dexengine.record.augment.coll_pool": unmeasured(6),
     "dexengine.record.augment.cells_steps": unmeasured(4, "io"),
     "dexengine.record.augment.prefetch": unmeasured(2, "thread"),
+    "dexengine.record.augment.shadow": unmeasured(4, "io"),
+    "dexengine.record.render.batched:grade": unmeasured(1, "thread"),
+    "dexengine.record.pipeline.render_lanes": unmeasured(2),
     "dexengine.record.text.sources": unmeasured(8, "process"),
     "dexengine.record.text.api": unmeasured(8, "io"),
     "dexengine.record.looks.augvis.assets": unmeasured(8, "io"),
+    "dexengine.record.store.slot_scan": unmeasured(4),
     "dexengine.record.store.merge_check": unmeasured(4, "process"),
     "dexengine.record.store.lerobot:prewarm": unmeasured(6, "process"),
-    # Measured post-fix (144x raw-buffer copy fix + ffmpeg -threads 2 + single pool; note: in long-lived bundle
-    # processes RUSAGE_CHILDREN peak_job carries the process-lifetime max of earlier Isaac Sim record children).
+    # Measured after limiting ffmpeg to two threads and using one pool with compact frame buffers.
     "dexengine.record.store.lerobot:stats": Need(1.0, 0.8, 6, measured="lerobot_stats_v06"),
     "dexengine.placement.bundle.rl_bundle": unmeasured(8, "thread"),
     "dexengine.retarget.run": unmeasured(8),
-    # the capture front end: every pool runs at the count its config or caller states (option), as before this owner
-    "dexengine.capture.cli:e0_pack": unmeasured(8),
-    "dexengine.capture.cli:pack": unmeasured(8),
-    "dexengine.capture.report": Need(2.1, 2.4, 3, measured="finish_sweep1"),
-    "dexengine.capture.eval.pointtrack_ab": unmeasured(8),
-    "dexengine.capture.stages.common:prefetch": unmeasured(2, "io"),
-    "dexengine.capture.stages.common:background_process": unmeasured(1),
-    "dexengine.capture.stages.common:background_thread": unmeasured(1, "thread"),
     "dexengine.release.fromraw:read": unmeasured(8),
     "dexengine.record.augment.bake_run": unmeasured(8),
     "dexengine.record.augment.recv_clearance": unmeasured(4),
@@ -169,7 +164,7 @@ class Plan:
     def initargs(self) -> tuple:
         return (self.threads,)
 
-    def line(self, end: bool = False) -> str:
+    def line(self, end: bool = False, *, child_rss: tuple[int, int] | None = None) -> str:
         n = self.need
         meas = n.measured or "unmeasured"
         s = (
@@ -183,8 +178,9 @@ class Plan:
             s += f" usd_threads={u}" + ("(loaded before the cap)" if self.threads and u > self.threads else "")
         if end:
             me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
-            kid = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
-            s += f" peak_parent={me:.2f}GiB peak_job={kid:.2f}GiB"
+            before, after = child_rss if child_rss is not None else (0, _child_peak_kib())
+            peak = f"{after / 2**20:.2f}GiB" if after > before else "unknown"
+            s += f" peak_parent={me:.2f}GiB peak_job={peak} peak_children_lifetime={after / 2**20:.2f}GiB"
         return s
 
 
@@ -334,6 +330,10 @@ def restore(old: dict) -> None:
             os.environ[k] = v
 
 
+def _child_peak_kib() -> int:
+    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+
+
 @contextlib.contextmanager
 def sized(step: str, jobs: int, option: int | None = None, *, share: int | None = None):
     """``with capacity.sized(STEP, len(jobs), a.workers) as cap, Pool(cap.workers, worker_init, cap.initargs):`` —
@@ -346,13 +346,17 @@ def sized(step: str, jobs: int, option: int | None = None, *, share: int | None 
     _SAID.add(step)
     if first:
         print(p.line(), file=sys.stderr, flush=True)  # stderr: a step's stdout may be a table or JSON
+    before = _child_peak_kib()
     try:
         yield p
     finally:
+        after = _child_peak_kib()
         restore(old)
         if first:
-            print(p.line(end=True), file=sys.stderr, flush=True)
-        if p.step not in _OVER and (bad := oracle(p)):
+            print(p.line(end=True, child_rss=(before, after)), file=sys.stderr, flush=True)
+        # A Kit process reaped during rendering can dwarf every subsequent ffmpeg process.
+        # An unchanged maximum cannot be attributed to this pool, or subtracted as a delta.
+        if after > before and p.step not in _OVER and (bad := oracle(p, after)):
             _OVER.add(p.step)
             print(bad, file=sys.stderr, flush=True)
 
@@ -360,22 +364,21 @@ def sized(step: str, jobs: int, option: int | None = None, *, share: int | None 
 _OVER: set[str] = set()
 
 
-def oracle(p: Plan) -> str | None:
-    """Statement against measurement (an allowed duplicate: the statement lives in NEEDS, this reads it): the line to
-    print when a process pool's largest reaped worker used more than its per-job statement, else None.
+def oracle(p: Plan, peak_kib: int | None = None) -> str | None:
+    """Warn on a new child RSS high-water mark exceeding the per-job estimate.
 
-    A warning, not a stop: when the pool closes the step's outputs are complete and correct, and RUSAGE_CHILDREN's
-    ru_maxrss is an upper bound (pages shared with the parent count; any child this process reaped before counts) — a
-    stop would discard a good run on a noisy measure. The fix is the statement and its record (capacity_peaks.tsv)."""
+    Concurrent children may also contribute to the measurement. Keep the output and report the
+    observation so the operator can check the step in isolation before changing its memory budget.
+    """
     if p.need.kind != "process":
         return None
-    kid = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
+    kid = (_child_peak_kib() if peak_kib is None else peak_kib) / 2**20
     if kid <= p.need.per_job_gib:
         return None
     return (
         f"{TAG} ✗ peak_job={kid:.2f}GiB > per_job={p.need.per_job_gib}GiB step={p.step} "
-        f"({p.need.measured or 'unmeasured'}) — a worker used more than its statement; a machine sized by it would "
-        f"kill the pool. Raise capacity.NEEDS[{p.step!r}] and record the measurement in capacity_peaks.tsv."
+        f"({p.need.measured or 'unmeasured'}) — a child exceeded the worker estimate during this pool. "
+        "Check the step in isolation before updating capacity_peaks.tsv."
     )
 
 

@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import InputMissingError
 from dexengine.record import hooks as record_hooks
 from dexengine.record.session import body as SB
@@ -245,15 +246,24 @@ def _env_reset(env0: dict) -> str:
     )
 
 
-#: memory growth watch: after every job the host RSS is compared with its value after the first job; above this factor
-#: the worker takes no further job and closes the app (the caller starts a new worker for the next job). Measured:
-#: clip 1 -> 2 -> 4 at 8.6 -> 9.1 -> 9.2 GB (small growth).
-# Support both env var names cleanly
+#: Compare host RSS with the first probe until the worker has written frames, then with its first capture.
 RSS_GROW_MAX = float(
     os.environ.get("DEXENGINE_PERSIST_RSS_GROW_MAX")
     or os.environ.get("DEXENGINE_COLLECT_PERSIST_RSS_GROW_MAX")
     or "2.0"
 )
+#: absolute host RSS cap (MiB) for the render_clips persist worker only (env DEXENGINE_PERSIST_RSS_MAX_MIB; 0 = off).
+RSS_ABS_MAX_MIB_DEFAULT = 24576
+ENV_RSS_ABS_MAX_MIB = "DEXENGINE_PERSIST_RSS_MAX_MIB"
+
+
+def rss_abs_max_mib(env: dict[str, str] | None = None) -> int:
+    """Absolute RSS ceiling (MiB) for the render_clips persist worker (default 24576 MiB = 24 GiB; 0 disables)."""
+    src = os.environ if env is None else env
+    raw = str(src.get(ENV_RSS_ABS_MAX_MIB, "")).strip()
+    if raw.isdigit():
+        return int(raw)
+    return RSS_ABS_MAX_MIB_DEFAULT
 
 
 def _rss_mib() -> int:
@@ -268,6 +278,9 @@ def resume(jpath: Path, summ: dict, todo: list[dict]) -> tuple[list[dict], set[i
     -> (todo unchanged, slots to skip). Marker [RENDER_RESUME]."""
     if not _PERSIST["on"]:
         return todo, set()
+    # _end_job samples RSS only after success. An empty visibility probe or a full resume never
+    # initialized the capture buffers and encoders, so it cannot establish their memory baseline.
+    _PERSIST["capture"] = bool(todo)
     summ["plan_sha"] = hashlib.sha256(Path(summ["plan"]).read_bytes()).hexdigest()[:16]
     try:
         prev = json.loads(jpath.read_text()) if jpath.is_file() else {}
@@ -283,6 +296,7 @@ def resume(jpath: Path, summ: dict, todo: list[dict]) -> tuple[list[dict], set[i
     }
     skip = {i for i, e in enumerate(todo) if (i, e["traj"], e["look"]) in done}
     if skip:
+        _PERSIST["capture"] = len(skip) < len(todo)
         summ["episodes"] += [done[(i, todo[i]["traj"], todo[i]["look"])] for i in sorted(skip)]
         summ["trajs"] += prev.get("trajs", [])
         summ["prim_oracle"] += prev.get("prim_oracle", [])
@@ -313,20 +327,35 @@ SERVE_POLL_S = 0.1
 def _q_jobs(queue: Path, owner: int):
     """Queue job feed: <n>.job (json {clip, dump, seq_dir, plan}) in number order, only those without a start marker
     <n>.start. Ends (None) on a STOP file, the death of the calling process (owner) or no job for SERVE_IDLE_S."""
-    t_idle, idle = time.time(), SERVE_IDLE_S
-    while True:
-        if (queue / "STOP").exists() or (owner and not os.path.exists(f"/proc/{owner}")):
-            return
-        todo = sorted(
-            (p for p in queue.glob("*.job") if not p.with_suffix(".start").exists()), key=lambda p: int(p.stem)
-        )
-        if todo:
-            yield todo[0]
-            t_idle = time.time()
-            continue
-        if time.time() - t_idle > idle:
-            return
-        time.sleep(SERVE_POLL_S)
+    t_idle = time.monotonic()
+    # A fresh worker may inherit jobs from an older worker or a queue without a submission index.
+    # Only scan at worker boot (including legacy, sparse and zero-based queues). Subsequent
+    # submissions are sequential under persist._submit's flock. A start marker is durable
+    # ownership, so an app-key change leaves the first unstarted job for the next worker.
+    stamp = queue.stat().st_mtime_ns
+    existing = sorted(queue.glob("*.job"), key=lambda p: int(p.stem))
+    cursor = int(existing[-1].stem) + 1 if existing else 1
+    pending = iter(p for p in existing if not p.with_suffix(".start").exists())
+    while not (queue / "STOP").exists() and (not owner or os.path.exists(f"/proc/{owner}")):
+        job = next(pending, None)
+        if job is None:
+            job = queue / f"{cursor}.job"
+            if not job.exists():
+                now = queue.stat().st_mtime_ns
+                if now != stamp and not (queue / ".submitted").exists():
+                    stamp = now
+                    waiting = (p for p in queue.glob("*.job") if not p.with_suffix(".start").exists())
+                    job = min(waiting, key=lambda p: int(p.stem), default=None)
+                else:
+                    job = None
+            if job is None:
+                if time.monotonic() - t_idle > SERVE_IDLE_S:
+                    return
+                time.sleep(SERVE_POLL_S)
+                continue
+            cursor = int(job.stem) + 1
+        yield job
+        t_idle = time.monotonic()
 
 
 def _log_size() -> int:
@@ -336,9 +365,7 @@ def _log_size() -> int:
 
 
 def _mark(path: Path, d: dict) -> None:
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(d))
-    os.replace(tmp, path)
+    write_atomic(path, json.dumps(d))
 
 
 def job_start(jf: Path) -> None:
@@ -359,7 +386,7 @@ def _enter_job(i: int, j: dict, jf: Path, argv, env, tree: str, app, launcher, e
 
     if i:
         print(_next_stage(app), flush=True)
-    _PERSIST.update(i=i, n=i + 1, clip=j["clip"], t0=time.perf_counter())
+    _PERSIST.update(i=i, n=i + 1, clip=j["clip"], t0=time.perf_counter(), capture=False)
     if i:
         print(_env_reset(env0), flush=True)
         print(_state_reset(), flush=True)
@@ -376,18 +403,18 @@ def _enter_job(i: int, j: dict, jf: Path, argv, env, tree: str, app, launcher, e
     return snap
 
 
-def _end_job(i: int, j: dict, jf: Path, rss0: int) -> tuple[int, int]:
-    """Check the render function finished, print the job's time and memory, write its .done marker. Returns (this
-    job's RSS, the first job's RSS)."""
+def _end_job(i: int, j: dict, jf: Path, memory: PG.WorkerMemory) -> bool:
+    """Publish a completed job and return whether the worker should retire before its next job."""
     if not _STATE["done"]:
         raise InputMissingError(f"{PERSIST_MARK} job {i + 1} {j['clip']}: the render function did not finish (no DONE)")
     _STATE["done"] = False
     dt = time.perf_counter() - _PERSIST["t0"]
     print(f"{PERSIST_MARK} clip {i + 1}/- end {j['clip']} · {dt:.1f} s", flush=True)
     rss = _rss_mib()
-    rss0 = rss0 or rss
+    retire = memory.observe(rss, capture=_PERSIST["capture"])
     print(
-        f"{PERSIST_MARK} memory job {i + 1} end RSS {rss} MiB · first job {rss0} MiB · gate x{RSS_GROW_MAX}",
+        f"{PERSIST_MARK} memory job {i + 1} end RSS {rss} MiB · baseline {memory.baseline} MiB · "
+        f"capture={memory.captured} · gate x{memory.growth}",
         flush=True,
     )
     _mark(
@@ -399,7 +426,13 @@ def _end_job(i: int, j: dict, jf: Path, rss0: int) -> tuple[int, int]:
             "rss_mib": rss,
         },
     )
-    return rss, rss0
+    if retire:
+        print(
+            f"{PERSIST_MARK} memory gate: RSS {rss} MiB · baseline {memory.baseline} x {memory.growth} · "
+            f"cap {memory.cap} · this worker closes here (the next job gets a new worker)",
+            flush=True,
+        )
+    return retire
 
 
 def render_clips(queue: str, owner: int, hooks: dict) -> None:
@@ -424,9 +457,11 @@ def render_clips(queue: str, owner: int, hooks: dict) -> None:
         flush=True,
     )
     PG.watch_owner(owner)
+    memory = PG.WorkerMemory(rss_abs_max_mib(), RSS_GROW_MAX)
+    PG.watch_rss(memory.cap)
     sys.meta_path.insert(0, PostImport(hooks))
     launcher = app = env0 = key0 = None
-    i = rss0 = 0
+    i = 0
     try:
         for jf in _q_jobs(q, owner):
             j = json.loads(jf.read_text())
@@ -450,14 +485,9 @@ def render_clips(queue: str, owner: int, hooks: dict) -> None:
                     f"{PERSIST_MARK} job {i + 1}: the canonical entry built a new AppLauncher (reuse stand-in failed)"
                 )
             g["main"]()
-            rss, rss0 = _end_job(i, j, jf, rss0)
+            retire = _end_job(i, j, jf, memory)
             i += 1
-            if rss > rss0 * RSS_GROW_MAX:
-                print(
-                    f"{PERSIST_MARK} memory gate: RSS {rss} > {rss0} x {RSS_GROW_MAX} · this worker closes here "
-                    "(the next job gets a new worker)",
-                    flush=True,
-                )
+            if retire:
                 break
         print(f"{PERSIST_DONE} clips={i}", flush=True)
     # the same hard exit as the canonical entry's end block (Kit must not hold the process)

@@ -4,6 +4,71 @@ Every version lists its changes in behaviour or output against the version befor
 written here in the same commit as the code that makes it. Changes that leave every output unchanged are listed last
 in their version.
 
+## v0.8 (from v0.6)
+
+`v0.8` upgrades DexEngine from `v0.6` with **Stage-4 two-lane batched rendering, CPU preflight caches, ordered
+verification, and zero-silent-drop production safeguards**, **AGIBOT Genie G2 CRS-B multi-robot embodiment support**
+(`sharpa_wave` & `wuji2` with deterministic wrist adapters and vendor-calibrated drive configs), and **40 real-world
+deployment environments with configurable RTX lighting & fast post-render photometric color jitter**.
+See the [48 GiB GPU measurements on HOT3D](docs/acceleration.md#48-gib-gpu-measurements-on-hot3d) for the paired
+one-lane vs. two-lane comparison, independent CPU checks, and their limits.
+
+### Stage 4 throughput, two-lane rendering & reliability
+
+- **Two-lane `K=4` rendering & cache seeding (`dexengine/record/render/{bundle_lanes,clip_all,batched,batch_scene}.py`, `dexengine/record/pipeline/{decoupled,render_lanes,kit_cache,stage_queue,claims}.py`):**
+  - Added opt-in two-lane rendering (`--render-lanes 2 --lane-root <dir>`) for both full `scripts/stage4_record.py bundle`
+    runs and the split `decoupled` GPU worker, keeping episode order, visibility, redraw, and merge rules unchanged while
+    lifting paired HOT3D `K=4` throughput from `10.20 → 13.26` video timesteps/s (`863.6 → 664.0 s`, `1.30×`) on a
+    dedicated 48 GiB GPU.
+  - Added `--kit-cache-seed` to copy shader caches in parallel before claiming render work, affinity-grouped queue scans,
+    persistent render plans directly from the shared queue, and race-free Kit worker affinity selection after claim.
+  - Pipelined RGB photometric grading with the next tiled capture, separated shared-trajectory look caches, and
+    restricted tiled room copies strictly to rendering (physics-only rollout/judging keeps its own spacing).
+- **CPU preflight caches & bounded parallel verification (`dexengine/record/store/{slots,slot_scan,merge_check,depth_links,layout}.py`, `dexengine/record/augment/{warm_pose,shadow,rollout_archive,place_gen,bake}.py`, `dexengine/record/driver_check.py`):**
+  - Added `python -m dexengine.record.store.slots check` with writable `DEXENGINE_STMT_CACHE_DIR` and 4-worker concurrent
+    tree classification (`6,434.5 → 846.9 s`, cached check `8.8 s`).
+  - Added `scripts/stage4_record.py warm-pose` with shared `HH_MESH_CACHE` (`632.5 → 6.7 s` grid reuse) and bounded
+    concurrent shadow-tree linking (`14,684 → 44` links on the 4-clip HOT3D check) with relocation-safe link retargeting.
+  - Shared ordered frame checks between recording and merge (up to 4 single-threaded decoders, `105.7 → 28.6 s`),
+    hard-linked identical depth files across visual looks, and validated generated tree paths before starting Kit.
+- **Zero-silent-drop production safeguards & memory isolation (`dexengine/record/{chain,driver_check,store/lerobot,session/persist,session/persist_guard,session/persist_kit,looks/augvis/model_paths}.py`, `dexengine/core/atomic.py`, `scripts/_isaac_env.sh`):**
+  - Retried `ffprobe` on transient metadata failures and raised immediately on null/zero video dimensions; verified
+    `episodes_stats.jsonl` row counts and video/depth frame counts against planned episodes; failed fast on excessive
+    augmentation holds (`region dump missing > 2` or `> 25%` held).
+  - Enforced a `24 GiB` absolute RSS cap on persistent render workers, measured relative growth from first actual
+    capture, separated lifetime child RSS from new pool peaks, detached watchdogs from shared-storage logs, resolved
+    mirrored prop textures via worker-local anonymous USD layers without modifying verified USDs, raised
+    `bake.VARIANT_S` default to `2400 s`, and shared atomic text writes (`dexengine/core/atomic.py`).
+
+### Multi-robot embodiment: AGIBOT Genie G2 CRS-B (`g2_crsb`) & vendor drive plants
+
+- **G2 CRS-B embodiment & deterministic wrist adapters (`configs/robots/arms/g2_crsb.yaml`, `configs/robots/mounts/g2_crsb+{sharpa_wave,wuji2}.yaml`, `assets/robots/g2_crsb/`, `assets/robots/mounts/g2_crsb+*/`, `dexengine/core/{arms,embodiment}.py`, `dexengine/robots/{mount_parts,urdf/truncate,usd/hand_look,usd/render_body,usd/split_arm,vendor}.py`):**
+  - Integrated AgiBot's Apache-2.0 Genie G2 CRS-B (ROKAE 7-DoF dual arms, 37 links, 36 joints, 52 meshes, `LICENSE` and
+    `THIRD_PARTY_NOTICES`) with canonical fixed working posture (`base=[-0.68, 0, 0]`, `+8.02°` chest lean, PD-held G2
+    head camera) and G2 OmniPBR body materials.
+  - Added deterministic solid-of-revolution wrist adapters for `g2_crsb + sharpa_wave` (`16.0 mm`) and `g2_crsb + wuji2`
+    (`5.6 mm` collar matching the `34.1 mm` offset and `1.880°` flange tilt) with `0.000 mm` gap.
+- **Vendor-calibrated arm & finger plants (`configs/rl/{arm_plant_g2_crsb,finger_plant_sharpa_wave}.yaml`, `configs/rl/vendor_plants/`, `dexengine/rl/tasks/scene/{finger_plant,robot}.py`, `dexengine/rl/tasks/mdp/actions/arm_command_path.py`):**
+  - **AGIBOT G2 CRS-B (`arm_plant_g2_crsb.yaml`)**: combines AgiBot's official passive drive sysid
+    (`g2_crsB_drive_params.sysid.yaml`: per-joint L/R `armature`, `dof_damping`, `dof_frictionloss`), ROKAE 7-link
+    kinematics/caps (`110/70/19 Nm`, `3.3/5.0 rad/s`), and the 30 Hz impedance controller (`[80]*6+[40]`).
+  - **Sharpa Wave (`finger_plant_sharpa_wave.yaml`)**: exact 22-joint official MIT-mode `kp`, `kd`, `armature`, and
+    `friction_nm` from `sharpa-robotics/sharpa-urdf-usd-xml` (`MITmode.usda`) via new `override_kp` and per-joint
+    `kd`/`armature` support.
+  - **Wuji Hand 2 (`configs/rl/vendor_plants/finger_plant_wuji2.yaml`, `--set plant_profile=vendor`)**: keeps the realistic default finger drive in `configs/rl/finger_plant_wuji2.yaml` and adds Wuji Technology's official `wuji-isaaclab` `HAND2_DRIVE` 20-joint calibration as an opt-in vendor profile.
+
+### Stage-4 40-scene deployment library, RTX lighting & photometric jitter
+
+- **40 real-world deployment scenes (`dexengine/record/looks/augvis/{rooms,room_builders,room_primitives,room_textures,settings,scene,render}.py`):**
+  - Added 40 parametric architectural scenes across 6 domains (kitchens, dining/cafes, workspaces/labs, living rooms,
+    commercial/retail/medical/outdoor, workshops/reference studios) with deterministic procedural textures (`room_textures.py`,
+    zero external downloads) and per-environment `K`-batched USD room cloning.
+- **Configurable RTX lighting & fast post-render photometric color jitter (`dexengine/record/looks/augvis/photometric.py`):**
+  - Added deterministic exposure, temperature, saturation, brightness, contrast, gamma, and RGB channel jitter
+    preserving brightness retry keys and exact depth/head-view parity.
+- **Retargeting & geometry hygiene (`dexengine/data/{artic/fk,contact/geom}.py`, `dexengine/retarget/`):**
+  - Shared hinge rotations across data preparation and contact geometry and unified floating-hand translation limits.
+
 ## v0.6 (from v0.5.5)
 
 `v0.6` upgrades DexEngine from `v0.5.5` with **end-to-end mass-scale Stage-4 rendering acceleration** (auto

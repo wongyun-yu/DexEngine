@@ -30,6 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dexengine.core.atomic import write_atomic
 from dexengine.core.errors import input_missing
 from dexengine.record import ff_tools as FT
 from dexengine.record.store.parquet import read_table
@@ -157,24 +158,34 @@ def _ckey(p: Path) -> str:
 def _ffprobe_stream(p: Path, count: bool) -> dict:
     """ffprobe of stream v:0 -> {codec, width, height, frames, fps}. count=True decodes every frame (frames =
     nb_read_frames, the decoder's output count); count=False reads the container header (frames = nb_frames, the
-    stated count; 0 when the container states none)."""
+    stated count; 0 when the container states none). Dies loudly if ffprobe fails or returns missing dimensions."""
     n = "nb_read_frames" if count else "nb_frames"
-    r = subprocess.run(
+    cmd = (
         [ffprobe_bin(), "-v", "error", "-select_streams", "v:0"]
-        + (["-count_frames"] if count else [])
-        + ["-show_entries", f"stream=codec_name,width,height,{n},r_frame_rate", "-of", "json", str(p)],
-        capture_output=True,
-        text=True,
+        + (["-threads", "1", "-count_frames"] if count else [])
+        + ["-show_entries", f"stream=codec_name,width,height,{n},r_frame_rate", "-of", "json", str(p)]
     )
-    s = json.loads(r.stdout or "{}").get("streams", [{}])[0]
-    frames = s.get(n, 0) or 0
-    return {
-        "codec": s.get("codec_name"),
-        "width": s.get("width"),
-        "height": s.get("height"),
-        "frames": int(frames) if count or str(frames).isdigit() else 0,
-        "fps": s.get("r_frame_rate"),
-    }
+    last_err = ""
+    for _ in range(2):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            streams = json.loads(r.stdout).get("streams") or []
+            s = streams[0] if streams else {}
+            w, h = s.get("width"), s.get("height")
+            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                frames = s.get(n, 0) or 0
+                return {
+                    "codec": s.get("codec_name"),
+                    "width": w,
+                    "height": h,
+                    "frames": int(frames) if count or str(frames).isdigit() else 0,
+                    "fps": s.get("r_frame_rate"),
+                }
+            last_err = f"invalid stream dims width={w!r} height={h!r}"
+        else:
+            last_err = f"rc={r.returncode} stderr={(r.stderr or '').strip()[:200]}"
+    die(f"ffprobe failed on {p}: {last_err}")
+    return {}  # unreachable: die raises SystemExit
 
 
 def _measure(p: Path) -> dict:
@@ -258,15 +269,29 @@ def drain() -> None:
         )
 
 
-def video_features(probe, paths: dict[str, list[Path]], fps: float) -> dict:
+def video_features(
+    probe, paths: dict[str, list[Path]], fps: float, *, expected_frames: list[int] | None = None
+) -> dict:
     """Video feature specs. probe = store._ffprobe, paths = {key: mp4 per episode}; differing resolutions die."""
     drain()
     out = {}
     for k, ps in paths.items():
-        rs = [probe(p) for p in ps]
+        rs = []
+        for i, path in enumerate(ps):
+            measured = probe(path)
+            if expected_frames is not None:
+                if i >= len(expected_frames) or measured.get("frames") != expected_frames[i]:
+                    want = expected_frames[i] if i < len(expected_frames) else "no video"
+                    die(f"{k} episode {i}: decoded {measured.get('frames')} frames, expected {want} at {path}")
+            rs.append(measured)
+        if expected_frames is not None and len(ps) != len(expected_frames):
+            die(f"{k}: {len(ps)} videos != {len(expected_frames)} episodes")
         if len({(r["width"], r["height"]) for r in rs}) != 1:
             die(f"{k}: resolution differs between episodes {sorted({(r['width'], r['height']) for r in rs})[:3]}")
         r = rs[0]
+        w, h = r.get("width"), r.get("height")
+        if not (isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0):
+            die(f"{k}: invalid video dimensions {r!r} for {ps[0]}")
         out[k] = {
             "dtype": "video",
             "shape": [r["height"], r["width"], 3],
@@ -295,6 +320,8 @@ def _decode(ffmpeg: str, p: Path, h: int, w: int, want: list[int]) -> tuple[list
     300), number of frames written, whether ffmpeg's progress report ends with 0 duplicated and 0 dropped frames)."""
     import tempfile
 
+    if not (isinstance(h, int) and isinstance(w, int) and h > 0 and w > 0):
+        die(f"{p}: invalid decode video dimensions h={h!r} w={w!r}")
     f = int(w / 150) if w > h else int(h / 150)
     frame_bytes = h * w * 3
     with tempfile.NamedTemporaryFile("r", suffix=".progress") as prog:
@@ -413,6 +440,7 @@ def episodes_stats(
     vid_jobs = [(i, k, vids[k][i]) for i in range(n_eps) for k in vids]
     vid_res: list[dict] = [{} for _ in range(n_eps)]
     if vid_jobs:
+
         def _one_vid(job):
             idx, k, p = job
             h, w = features[k]["shape"][:2]
@@ -432,9 +460,7 @@ def episodes_stats(
 
 def write_stats(out: Path, lines: list[dict]) -> None:
     """Write meta/episodes_stats.jsonl ({episode_index, stats} per line, LeRobot v2.1) via a temp file + rename."""
-    tmp = out / (STATS + ".tmp")
-    tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
-    tmp.replace(out / STATS)
+    write_atomic(out / STATS, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines))
 
 
 def read_stats(out: Path) -> list[dict]:

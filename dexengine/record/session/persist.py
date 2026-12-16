@@ -14,16 +14,22 @@ Marker [COLLECT_PERSIST].
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
+
+from dexengine.core.atomic import write_atomic
 
 # This header uses the standard library only: session.launch imports it (host job tools read it with system python).
 
@@ -52,7 +58,45 @@ def _alive(q: Path) -> int:
     return pid if str(q).encode() in cmd and b"render_clips" in cmd else 0
 
 
-def _server(tree: Path, gpu: str, q: Path) -> int:
+def _remove_queue(q: Path, *, grace_s: float = 5.0) -> None:
+    """A network filesystem may keep the unlinked log visible until its last handle closes."""
+    deadline = time.monotonic() + grace_s
+    while True:
+        try:
+            shutil.rmtree(q)
+            return
+        except FileNotFoundError:
+            if not q.exists():
+                return
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTEMPTY, errno.EBUSY):
+                raise
+        if time.monotonic() >= deadline:
+            # This private queue cannot be reused. Keep already published jobs successful.
+            print(f"{PERSIST_MARK} cleanup pending for private queue {q}", file=sys.stderr, flush=True)
+            return
+        time.sleep(POLL_S)
+
+
+@contextlib.contextmanager
+def worker_queue(tmpdir: str | None):
+    """Stop and reap the private worker before retiring its queue, even on a failed claim."""
+    q = Path(tempfile.mkdtemp(prefix="collect_persist_", dir=tmpdir)).resolve()
+    try:
+        yield q
+    finally:
+        proc = _SRV.pop(str(q), None)
+        if proc is not None:
+            (q / "STOP").touch()
+            try:
+                proc.wait(timeout=45)
+            except subprocess.TimeoutExpired:
+                _kill(proc.pid)
+                proc.wait(timeout=10)
+        _remove_queue(q)
+
+
+def _server(tree: Path, gpu: str, q: Path, env: dict[str, str] | None = None) -> int:
     """Live worker pid; start one if none (one launch lock; the worker rc is left in <queue>/server.rc)."""
     with open(q / ".launch.lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -80,7 +124,7 @@ def _server(tree: Path, gpu: str, q: Path) -> int:
             p = subprocess.Popen(
                 ["bash", "-c", f"{inner}; echo $? > {shlex.quote(str(q / 'server.rc'))}"],
                 cwd=tree,
-                env=dict(os.environ, CUDA_VISIBLE_DEVICES=gpu),
+                env={**os.environ, **(env or {}), "CUDA_VISIBLE_DEVICES": gpu},
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -100,10 +144,16 @@ def _server(tree: Path, gpu: str, q: Path) -> int:
 def _submit(q: Path, job: dict) -> int:
     with open(q / ".submit.lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        n = 1 + max((int(x.stem) for x in q.glob("*.job")), default=0)
-        tmp = q / f".{n}.job.tmp"
-        tmp.write_text(json.dumps(job))
-        os.replace(tmp, q / f"{n}.job")
+        # Job logs stay available for diagnosis. Avoid rescanning them for each new clip.
+        index = q / ".submitted"
+        try:
+            n = int(index.read_text()) + 1
+        except (FileNotFoundError, ValueError):
+            n = 1 + max((int(x.stem) for x in q.glob("*.job")), default=0)
+        while (q / f"{n}.job").exists():  # A prior submitter died before advancing the index.
+            n += 1
+        write_atomic(q / f"{n}.job", json.dumps(job))
+        write_atomic(index, str(n))
     return n
 
 
@@ -164,7 +214,16 @@ def _start_off(q: Path, n: int, off0: int) -> int:
 
 
 def run(
-    tree: Path, gpu: str, args: list[str], log: Path, head: str = "", stall_s: float = 600.0, timeout_s: float = 5400.0
+    tree: Path,
+    gpu: str,
+    args: list[str],
+    log: Path,
+    head: str = "",
+    stall_s: float = 600.0,
+    timeout_s: float = 5400.0,
+    *,
+    queue: Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """One render_clip session as a worker job -> (rc, the job's log text), the same shape as launch.run_once.
     rc: 0 = end marker · the worker rc (it died) · 124 = job cap exceeded; a stall (the worker log did not grow for
@@ -172,8 +231,8 @@ def run(
     end), a new worker is started (one Kit, serial)."""
     if args[1] != "render_clip":
         raise SystemExit(f"{PERSIST_MARK} the worker takes render_clip only: {args[:2]}")
-    q = queue_dir(tree, gpu)
-    pid = _server(tree, gpu, q)
+    q = queue if queue is not None else queue_dir(tree, gpu)
+    pid = _server(tree, gpu, q, env)
     job = {
         "clip": Path(args[args.index("--plan") + 1]).parent.name,
         "dump": args[args.index("--dump") + 1],
@@ -182,7 +241,7 @@ def run(
     }
     off0 = (q / "server.log").stat().st_size
     n = _submit(q, job)
-    _srv_retry = 0
+    prestart_restarts = 0
     t0, size, t_grow, stalled = time.time(), -1, time.time(), ""
     while True:
         if (q / f"{n}.done").exists():
@@ -193,22 +252,14 @@ def run(
             time.sleep(0.5)  # look once more (server.rc write vs .done write race)
             if (q / f"{n}.done").exists():
                 continue
-            if not (q / f"{n}.start").exists():  # the worker closed before taking this job: a new worker takes it
-                pid = _server(tree, gpu, q)
-                continue
             rc = _server_rc(q)
-            if rc == 124 and _srv_retry < 1:
-                _srv_retry += 1
-                print(
-                    f"{PERSIST_MARK} server expired (rc=124) during job {n} {job['clip']}; "
-                    "restarting server & retrying",
-                    flush=True,
-                )
-                pid = _server(tree, gpu, q)
-                off0 = (q / "server.log").stat().st_size
-                n = _submit(q, job)
-                t0, size, t_grow, stalled = time.time(), -1, time.time(), ""
+            # An app-key change, RSS gate or idle exit can legitimately close *one* worker.
+            # A fresh worker that cannot start the same job is a launch error, not an endless loop.
+            if not (q / f"{n}.start").exists() and not rc and not prestart_restarts:
+                prestart_restarts += 1
+                pid = _server(tree, gpu, q, env)
                 continue
+            rc = rc or 1
             text = _slice(q, _start_off(q, n, off0), None)
             break
         z = (q / "server.log").stat().st_size

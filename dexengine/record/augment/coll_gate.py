@@ -28,13 +28,13 @@ import json
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-
-import numpy as np
 
 from dexengine.core.arms import active_arm_name  # the recorded arm: DEXENGINE_ARM, set by the augment step
 from dexengine.core.errors import InputMissingError
 from dexengine.core.repo import REPO_ROOT
+from dexengine.record.augment import rollout_archive as archive_io
 from dexengine.record.augment.coll_check import HH_STRIDE, MARK, post_one, pre_one
 
 HERE = Path(__file__).resolve().parent
@@ -263,11 +263,7 @@ def _post_all(todo, names, rank, a, c, fl, ref_kept, m, meta, nk, t0):
 def cmd_post(a) -> int:
     m = json.loads(a.variants.read_text())
     c = dict(_ctx_meta(m, a.shadow, bool(getattr(a, "no_ref", False))), main=str(a.main))
-    with np.load(a.run / "rollouts.npz", allow_pickle=False) as z:
-        meta = json.loads(str(z["meta"]))
-        all_cnames = [str(x) for x in z["clip_names"]]
-        names = [all_cnames[int(ci)] for ci in z["kept_clip"]]
-        rank = [int(r) for r in z["kept_rank"]]
+    meta, names, rank, all_cnames = archive_io.post_index(a.run / "rollouts.npz")
     mine = {P.tree_name(v["name"]) for v in m["variants"]}
     todo = own_rows(names, m)
     nk = len(todo)
@@ -319,14 +315,19 @@ def _commit() -> str:
         return ""
 
 
-def _map_post_tasks(tasks: list, coll_pool) -> list:
-    if coll_pool is not None:
-        return coll_pool.map_tasks("post", tasks)
-    with (
-        capacity.sized(STEP, len(tasks), None, share=_pool_post()) as cap,
-        ProcessPoolExecutor(cap.workers, initializer=capacity.worker_init, initargs=cap.initargs) as ex,
-    ):
-        return list(ex.map(post_one, tasks))
+@contextmanager
+def _post_mapper(coll_pool, task_count):
+    """Keep one pool alive through all ranks. The caller still owns any supplied resident pool."""
+    if not task_count:
+        yield lambda tasks: []
+    elif coll_pool is not None:
+        yield lambda tasks: coll_pool.map_tasks("post", tasks)
+    else:
+        with (
+            capacity.sized(STEP, task_count, None, share=_pool_post()) as cap,
+            ProcessPoolExecutor(cap.workers, initializer=capacity.worker_init, initargs=cap.initargs) as ex,
+        ):
+            yield lambda tasks: list(ex.map(post_one, tasks))
 
 
 def _collect_post_batch_specs(a, clips: list[str], gens: list[tuple], shadow: Path) -> tuple[list[dict], list]:
@@ -348,15 +349,11 @@ def _collect_post_batch_specs(a, clips: list[str], gens: list[tuple], shadow: Pa
         clip_specs.append((clip, Path(d), m, fo, rd, pj))
     npz_meta_cache, first_tasks, per_clip_info = {}, [], []
     for clip, d, m, fo, rd, pj in clip_specs:
-        rk_key = str(rd / "rollouts.npz")
+        path = rd / "rollouts.npz"
+        # Several clip directories hard-link the same rollout. Cache metadata only, for this cell only.
+        rk_key = archive_io.identity(path)
         if rk_key not in npz_meta_cache:
-            with np.load(rk_key, allow_pickle=False) as z:
-                npz_meta_cache[rk_key] = (
-                    json.loads(str(z["meta"])),
-                    [str(z["clip_names"][int(ci)]) for ci in z["kept_clip"]],
-                    [int(r) for r in z["kept_rank"]],
-                    [str(x) for x in z["clip_names"]],
-                )
+            npz_meta_cache[rk_key] = archive_io.post_index(path)
         meta, names, rank, all_cnames = npz_meta_cache[rk_key]
         c_ctx = dict(_ctx_meta(m, shadow, fo), main=str(a.main))
         mine = {P.tree_name(v["name"]) for v in m["variants"]}
@@ -370,17 +367,33 @@ def _collect_post_batch_specs(a, clips: list[str], gens: list[tuple], shadow: Pa
         first = [j for j in rest if ranks and rank[j] == ranks[0]]
         idx_start = len(first_tasks)
         first_tasks.extend((c_ctx, str(shadow), str(rd), j) for j in pv + first)
-        per_clip_info.append({
-            "clip": clip, "d": d, "m": m, "fo": fo, "rd": rd, "pj": pj, "c_ctx": c_ctx,
-            "meta": meta, "names": names, "rank": rank, "nk": len(todo),
-            "pv": pv, "rest": rest, "ranks": ranks, "first": first,
-            "i0": idx_start, "i_pv": idx_start + len(pv), "i1": len(first_tasks),
-        })
+        per_clip_info.append(
+            {
+                "clip": clip,
+                "d": d,
+                "m": m,
+                "fo": fo,
+                "rd": rd,
+                "pj": pj,
+                "c_ctx": c_ctx,
+                "meta": meta,
+                "names": names,
+                "rank": rank,
+                "nk": len(todo),
+                "pv": pv,
+                "rest": rest,
+                "ranks": ranks,
+                "first": first,
+                "i0": idx_start,
+                "i_pv": idx_start + len(pv),
+                "i1": len(first_tasks),
+            }
+        )
     return per_clip_info, first_tasks
 
 
 def _run_post_waves(
-    per_clip_info: list[dict], clip_res: dict, clip_done: dict, fl: dict, shadow: Path, coll_pool
+    per_clip_info: list[dict], clip_res: dict, clip_done: dict, fl: dict, shadow: Path, map_tasks
 ) -> None:
     max_ranks = max((len(info["ranks"]) for info in per_clip_info), default=0)
     for r_i in range(1, max_ranks):
@@ -397,7 +410,7 @@ def _run_post_waves(
             wave_map.append((ci, s0, len(wave_tasks)))
         if not wave_tasks:
             continue
-        wres = _map_post_tasks(wave_tasks, coll_pool)
+        wres = map_tasks(wave_tasks)
         for ci, s0, s1 in wave_map:
             got = wres[s0:s1]
             res_pv = [r for r in clip_res[ci] if "_pv00" in r["name"]]
@@ -413,17 +426,18 @@ def run_post_batch(a, cell: dict, clips: list[str], gens: list[tuple], shadow: P
     per_clip_info, first_tasks = _collect_post_batch_specs(a, clips, gens, shadow)
     if not per_clip_info:
         return 0
-    first_res = _map_post_tasks(first_tasks, coll_pool)
-    clip_res, clip_rule, clip_done = {}, {}, {}
-    for ci, info in enumerate(per_clip_info):
-        res_pv = first_res[info["i0"] : info["i_pv"]]
-        res_head = first_res[info["i_pv"] : info["i1"]]
-        rule = apply_post_rule(res_pv, fl, None)
-        apply_post_rule(res_head, fl, res_pv)
-        clip_res[ci] = res_pv + res_head
-        clip_rule[ci] = rule
-        clip_done[ci] = {r["name"] for r in res_head if r["post_ok"]}
-    _run_post_waves(per_clip_info, clip_res, clip_done, fl, shadow, coll_pool)
+    with _post_mapper(coll_pool, len(first_tasks)) as map_tasks:
+        first_res = map_tasks(first_tasks)
+        clip_res, clip_rule, clip_done = {}, {}, {}
+        for ci, info in enumerate(per_clip_info):
+            res_pv = first_res[info["i0"] : info["i_pv"]]
+            res_head = first_res[info["i_pv"] : info["i1"]]
+            rule = apply_post_rule(res_pv, fl, None)
+            apply_post_rule(res_head, fl, res_pv)
+            clip_res[ci] = res_pv + res_head
+            clip_rule[ci] = rule
+            clip_done[ci] = {r["name"] for r in res_head if r["post_ok"]}
+        _run_post_waves(per_clip_info, clip_res, clip_done, fl, shadow, map_tasks)
     tot_s = round(time.time() - t0_all, 1)
     for ci, info in enumerate(per_clip_info):
         out = {
