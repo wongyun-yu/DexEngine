@@ -85,3 +85,39 @@ def test_a_one_hand_left_build_still_reads_the_legacy_slot(one_hand, capsys):
     t._apply_arm_feedforward()
     assert t._ff_vel_ids == LEFT_IDS and seen["cache"] == "active cache"
     assert "CANNOT engage" not in capsys.readouterr().out
+
+
+_BOTH = dict(
+    _arm_ik_joint_ids_left=LEFT_IDS,
+    _arm_ik_joint_ids_right=RIGHT_IDS,
+    _arm_ik_cache_all_left="left cache",
+    _arm_ik_cache_all_len_left="left len",
+    _arm_ik_cache_all_right="right cache",
+    _arm_ik_cache_all_len_right="right len",
+)
+
+
+def test_switch_off_restores_the_earlier_rule_on_the_split_left_term(split, monkeypatch, capsys):
+    """DEXENGINE_ARM_FF_LEFT_SPLIT=0: the split left term runs without the velocity lead (gravity compensation only),
+    the rule the paper's checkpoints were trained with; it says so once and does not report a missing cache."""
+    monkeypatch.setenv("DEXENGINE_ARM_FF_LEFT_SPLIT", "0")
+    t, seen = _term(SimpleNamespace(**_BOTH))
+    t._apply_arm_feedforward()
+    t._apply_arm_feedforward()
+    out = capsys.readouterr().out
+    assert seen["cache"] is None
+    assert out.count("reference velocity lead OFF") == 1 and "CANNOT engage" not in out
+
+
+def test_switch_off_leaves_the_right_term_and_one_hand_builds_alone(split, monkeypatch):
+    monkeypatch.setenv("DEXENGINE_ARM_FF_LEFT_SPLIT", "0")
+    t, seen = _term(SimpleNamespace(**_BOTH), side="right")
+    t._apply_arm_feedforward()
+    assert seen == {"src": "_arm_ik_cache_all_right", "cache": "right cache"}
+    monkeypatch.delenv("DEXENGINE_BI_SPLIT_ARTIC")
+    env = SimpleNamespace(
+        _arm_ik_joint_ids_right=LEFT_IDS, _arm_ik_cache_all_right="active cache", _arm_ik_cache_all_len_right="n"
+    )
+    t, seen = _term(env)
+    t._apply_arm_feedforward()
+    assert seen["cache"] == "active cache"

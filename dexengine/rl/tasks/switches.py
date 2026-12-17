@@ -75,6 +75,13 @@ class RLSwitches:
     arm_ff: bool = _sw(True, "DEXENGINE_ARM_FF", "arm feed-forward (gravity compensation + reference velocity lead)")
     arm_ff_mode: str = _sw("lead", "DEXENGINE_ARM_FF_MODE", "feed-forward channel: lead | vel | torque | both")
     arm_ff_vel_scale: float = _sw(1.0, "DEXENGINE_ARM_FF_VEL_SCALE", "scale of the reference velocity fed forward")
+    arm_ff_left_split: bool = _sw(
+        True,
+        "DEXENGINE_ARM_FF_LEFT_SPLIT",
+        "split (bimanual) articulation: the left arm takes the reference velocity lead like the right arm; off = the "
+        "rule before it, left arm on position PD plus gravity compensation (the paper's Tab. 2 checkpoints)",
+        before=True,
+    )
     arm_joint_residual: bool = _sw(
         False,
         "DEXENGINE_ARM_JOINT_RESIDUAL",

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from dexengine.rl.swallow import note_once
+from dexengine.rl.tasks import env_flags
 
 if TYPE_CHECKING:
     pass
@@ -87,6 +88,23 @@ class ArmFeedforwardMixin:
         from dexengine.rl.tasks.scene import split_artic as _split_artic_ffb
 
         _sd_ff_side = getattr(self, "_side_rb", "right")
+        if (
+            _split_artic_ffb.enabled()
+            and _sd_ff_side == "left"
+            and env_flags.get("DEXENGINE_ARM_FF_LEFT_SPLIT") != "1"
+        ):
+            # The rule before the left arm took the lead: velocity lead off on the split left term, gravity
+            # compensation kept. Checkpoints trained under it (the paper's Tab. 2 runs) are judged with it.
+            if not self._ff_warned:
+                self._ff_warned = True
+                print(
+                    "[ARM_FF] side='left' split articulation: reference velocity lead OFF "
+                    "(DEXENGINE_ARM_FF_LEFT_SPLIT=0, the rule of checkpoints trained before the left lead); "
+                    "gravity compensation kept",
+                    flush=True,
+                )
+            self._apply_arm_feedforward_effort(f"_arm_ik_cache_all_{_sd_ff_side}", _sd_ff_side, None, None, eff_ff, robot)
+            return
         cache_all = getattr(self._env, f"_arm_ik_cache_all_{_sd_ff_side}", None)
         cache_len_t = getattr(self._env, f"_arm_ik_cache_all_len_{_sd_ff_side}", None)
         _cache_src = f"_arm_ik_cache_all_{_sd_ff_side}"

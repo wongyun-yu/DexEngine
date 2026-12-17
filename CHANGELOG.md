@@ -23,6 +23,12 @@ v0 reproduces the code that generated the released v0 data:
 
 ### Differences from the generation code
 
+- **Left arm lead of the two-arm (split) robot, and a switch for checkpoints trained without it:** the left arm takes
+  the reference-velocity lead like the right arm (switch `arm_ff_left_split`, `DEXENGINE_ARM_FF_LEFT_SPLIT`, default
+  on). The code that trained the RL checkpoints of the paper's Tab. 2 ran the left arm on position control plus
+  gravity compensation, without the lead; judging those checkpoints with the lead on lowers some clips (one clip from
+  0.94 to 0.80 ADD-AUC). `scripts/stage3_rl.py --set arm_ff_left_split=0` restores that rule for a judge or a run, and
+  the log prints `[ARM_FF] side='left' split articulation: reference velocity lead OFF`.
 - **Head camera:** the training robot's head camera body and the frame-0 repair's robot description carry the robot's
   ZED Mini (Stereolabs mesh, datasheet mass) at the calibrated mount, as in v0.1, instead of a larger stand-in camera
   body of untraced origin. The frame-0 input key of SharpA trees changes once; frame-0 values do not change (the hand
