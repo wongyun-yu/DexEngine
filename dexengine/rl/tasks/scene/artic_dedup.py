@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dexengine.rl import lab_api as _lab
+
 
 def install_scene_artic_dedup(scene) -> None:
     """Iterate unique articulation objects in InteractiveScene hot loops while preserving lookup aliases.
@@ -12,6 +14,23 @@ def install_scene_artic_dedup(scene) -> None:
     """
     if getattr(scene, "_dex_artic_dedup_installed", False):
         return
+    if _lab.LAB3:
+        # Extras participate in scene[name] lookup without being stepped.
+        # Keep Lab's native sensor batching, rendering and masked resets.
+        aliases = {
+            "right_hand": scene["robot"],
+            "left_hand": scene._articulations.get("robot_left", scene["robot"]),
+        }
+        if aliases.keys() & scene._extras.keys():
+            raise ValueError("Hand alias conflicts with an existing scene extra")
+        scene._extras.update(aliases)
+        scene._dex_hand_aliases = aliases
+        scene._dex_artic_dedup_installed = True
+        return
+    _install_legacy_hooks(scene)
+
+
+def _install_legacy_hooks(scene):
     cache = [-1, ()]
 
     def _unique_artics():

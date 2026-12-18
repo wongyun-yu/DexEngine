@@ -10,6 +10,7 @@ import torch
 from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
 from isaaclab.managers.action_manager import ActionTerm
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 from dexengine.rl.tasks.mdp.naming import resolve_ee_to_wrist_rot, resolve_link7_to_wrist_offset
 
@@ -279,7 +280,7 @@ class ArmIKFingersPositionAction(ArmKinematicsMixin, ArmIKProcessMixin, ActionTe
 
     def _resolve_finger_joint_limits(self, cfg, body_names):
         """Finger joint limits for ManipTrans-style scaling scale(a, lo, hi) = 0.5 * (a + 1) * (hi - lo) + lo."""
-        joint_pos_limits = self._asset.data.soft_joint_pos_limits[0]  # (num_joints, 2)
+        joint_pos_limits = _lab.data(self._asset).soft_joint_pos_limits[0]  # (num_joints, 2)
         self._finger_lower = joint_pos_limits[self._finger_joint_ids, 0]  # (6,)
         self._finger_upper = joint_pos_limits[self._finger_joint_ids, 1]  # (6,)
         # ── Finger ROM floor (wuji hyperextension experiment) ──────────────────────

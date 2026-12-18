@@ -29,6 +29,7 @@ Camera:
 
 from __future__ import annotations
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 
 # Parse DEXENGINE_KEY_LIGHT here (a temporary in a configclass body would be taken for a scene entity)
@@ -122,7 +123,7 @@ class TacoEvalSceneCfg(InteractiveSceneCfg):
         prim_path="{ENV_REGEX_NS}/DeskCollisionTop",
         init_state=AssetBaseCfg.InitialStateCfg(
             pos=(DESK_OFFSET_X, 0.0, DESK_TOP_CENTER_Z),
-            rot=(0.707, 0.0, 0.0, 0.707),
+            rot=_lab.to_lab((0.707, 0.0, 0.0, 0.707)),
         ),
         spawn=sim_utils.CuboidCfg(
             size=(2 * DESK_TOP_HALF_Y, 2 * DESK_TOP_HALF_X, DESK_TOP_THICK),
@@ -183,7 +184,7 @@ class TacoEvalSceneCfg(InteractiveSceneCfg):
         spawn=None,
         init_state=ArticulationCfg.InitialStateCfg(
             pos=ROBOT_DEFAULT_POS,
-            rot=(1.0, 0.0, 0.0, 0.0),
+            rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0)),
         ),
     )
 
@@ -203,7 +204,7 @@ class TacoEvalSceneCfg(InteractiveSceneCfg):
         ),
         init_state=RigidObjectCfg.InitialStateCfg(
             pos=(0.0, 0.0, -10.0),
-            rot=(1.0, 0.0, 0.0, 0.0),
+            rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0)),
         ),
     )
 
@@ -249,7 +250,7 @@ class TacoEvalSceneCfg(InteractiveSceneCfg):
         ),
         offset=CameraCfg.OffsetCfg(
             pos=CAMERA_OFFSET_POS,
-            rot=CAMERA_OFFSET_ROT,
+            rot=_lab.to_lab(CAMERA_OFFSET_ROT),
             convention="ros",
         ),
     )

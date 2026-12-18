@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dexengine.core.errors import InputMissingError
 from dexengine.record.render import body as B
+from dexengine.rl import lab_api as _lab
 
 # cut planes (heights in m relative to the desk prim origin), measured on Willow.usd /World/Metal (pxr): floor bar
 # vertices <= 0.096 · leg rings 0.148-0.155 · 0.250-0.254 · 0.371 · 0.489-0.492 · 0.587-0.595 · frame under the top
@@ -120,7 +121,7 @@ def _scene_prim(raw_env, key: str) -> str:
     cfg = getattr(raw_env.cfg.scene, key, None)
     if cfg is None:
         raise InputMissingError(f"{MARK} desk_stretch: the scene cfg has no {key}: not a desk scene")
-    return cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0").replace("env_.*", "env_0")
+    return _lab.env_prim_path(cfg.prim_path)
 
 
 def stretch_prim(root, sp: dict) -> dict:

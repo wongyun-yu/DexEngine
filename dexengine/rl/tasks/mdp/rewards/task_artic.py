@@ -8,6 +8,8 @@ import torch
 
 from isaaclab.managers import ManagerTermBase
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
@@ -15,7 +17,7 @@ if TYPE_CHECKING:
 def _arti_theta_ref(env, traj_mgr, obj, side: str):
     """(current θ (N,), reference θ (N,)) of articulated side `side`, read by both the reward and the θ judge
     termination (one-joint convention; reference column owner: the trajectory manager's `{side}_obj_arti`)."""
-    theta = obj.data.joint_pos[:, 0]
+    theta = _lab.data(obj).joint_pos[:, 0]
     ref_state = traj_mgr.get_reference_state(env.episode_length_buf)
     key = f"{side}_obj_arti"
     if key not in ref_state:

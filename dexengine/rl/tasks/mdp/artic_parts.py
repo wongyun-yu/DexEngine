@@ -25,6 +25,8 @@ import re
 
 import numpy as np
 
+from dexengine.rl import lab_api as _lab
+
 _SURFACE_FILE = "surface_points.npz"
 _KINDS = ("hinge", "slide")
 _BASE, _MOVING = (
@@ -93,7 +95,7 @@ def joint_kind_span(env, object_key: str):
         raise RuntimeError(
             f"[ARTIC][kind] {object_key}: no joint prim found in {len(missing)}/{n} envs (e.g. {missing[:5]})"
         )
-    lim = obj.data.joint_pos_limits[:, 0, :]
+    lim = _lab.data(obj).joint_pos_limits[:, 0, :]
     span = (lim[:, 1] - lim[:, 0]).float()
     bad = ~(
         (span > 0) & torch.isfinite(span)

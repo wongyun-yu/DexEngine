@@ -51,6 +51,7 @@ from dexengine.record.render import cameras as CAMS
 from dexengine.record.render import markers as PM  # clears the place markers (off = no prims)
 from dexengine.record.scene import extras as EXV
 from dexengine.record.scene import supports as SUP
+from dexengine.rl import lab_api as _lab
 
 MARK = "[RENDER_CLIP]"
 OFF_KEYS = ("head_camera", "front_camera") + (() if CAMS.exo_on() else ("collect_exo_front",))
@@ -62,15 +63,12 @@ LOAD_METHOD = (
     "env DEXENGINE_SEQ_LIST <- plan.seq_list · trajectory k = fixed reset clip_ids (clip_names.index)"
 )
 PLAN_KEYS = ("clip", "out", "seq_dir", "seq_list", "trajs", "episodes", "round", "deck")
-#: plan.per_look values (planned by render.clip.per_look); the two head sessions draw no episode:
-#:   choose  augment choice + allow measurement (original) -> episodes_plan · _look/allow.json
-#:   measure allow measurement of an orig random-look plan (incl. the original off-screen rule) -> _look/allow.json
-#:   fixed   a drawing session: record.episodes.EPISODES_PER_SESSION episodes · with a random look, allow comes from
-#:           the file only (LookRun.adopt; 0 measure renders: ghost of the original object) · for augment the
-#:           original is loaded only for calibrate
-#: a plan beyond that (episodes > the session cap, a choice without per_look) dies at the session entry.
-PER_LOOK_PHASES = ("choose", "choose_and_d", "measure", "fixed")
-HEAD_PHASES = ("choose", "measure")
+# A head sees the full plan for selection or calibration. A measurement render
+# leaves camera history, so drawing may precede it or use a confirmed cache hit.
+# A fixed session receives only the remaining episodes and reads the allow file.
+FUSED_PHASES = ("choose_and_d", "measure_and_d", "draw_then_measure", "cached_orig")
+HEAD_PHASES = ("choose", "measure", *FUSED_PHASES)
+PER_LOOK_PHASES = (*HEAD_PHASES, "fixed")
 
 
 def log_problems(text: str) -> list[str]:
@@ -86,6 +84,20 @@ def zero_by_rule(text: str) -> bool:
 
     lines = text.splitlines()
     return f"{MARK} DONE episodes=0/0 " in text and any(ln.startswith(EPI.ORIG_FOV_MARK) for ln in lines)
+
+
+def can_draw_original(plan: dict) -> bool:
+    """Only the original's D followed by at most four variants can share a scene."""
+    eps = plan.get("episodes") or []
+    return (
+        plan.get("round") == "orig"
+        and len(plan.get("trajs", [])) == 1
+        and 2 <= len(eps) <= 5
+        and eps[0]["look"] == "D"
+        and len({e["look"] for e in eps}) == len(eps)
+        and all(e["traj"] == plan["trajs"][0]["name"] and not e.get("redraw") for e in eps)
+        and not plan.get("redraw")
+    )
 
 
 def _check_session_rule_episodes(path, d: dict, ph: str | None) -> None:
@@ -140,7 +152,9 @@ def load_plan(path) -> dict:
                 "per_look=choose (first episode only, every other look in a new session)"
             )
         return d
-    if ph == "choose" or (ph == "measure" and d.get("round") != "orig"):
+    if ph in ("choose", "choose_and_d") or (
+        ph in ("measure", "measure_and_d", "draw_then_measure", "cached_orig") and d.get("round") != "orig"
+    ):
         raise InputMissingError(
             f"{MARK} plan {path}: per_look={ph} · no choice · round {d.get('round')}: "
             "choose needs a choice plan, measure is orig only"
@@ -154,6 +168,8 @@ def load_plan(path) -> dict:
             f"{MARK} plan {path}: {len(d['episodes'])} episodes in one session > {k}: "
             "a new session per look (render.clip.per_look)"
         )
+    if ph in ("draw_then_measure", "cached_orig") and not can_draw_original(d):
+        raise InputMissingError(f"{MARK} expected a single original trajectory with D first")
     _check_session_rule_episodes(path, d, ph)
     if RD.redraw_plan_problems(d):
         raise SystemExit(f"{MARK} plan {path}: {RD.redraw_plan_problems(d)}")
@@ -174,7 +190,7 @@ def cams_off(rig) -> dict:
     vm, rows = ViewportManager(), []
     off_keys = [k for k in OFF_KEYS if k in rig.cam_keys]  # = OFF_KEYS for an arm (floating: no head camera prim)
     for k in off_keys:
-        for rp in rig.cams[k].render_product_paths:
+        for rp in _lab.render_product_paths(rig.cams[k]):
             tex = vm._hydra_textures.get(vm._context, rp).hydra_texture
             tex.updates_enabled = False
             if tex.updates_enabled is not False:
@@ -267,8 +283,8 @@ def _clear(raw_env, extras: dict, supports: dict) -> list[str]:
         if r.get("prim"):
             rm(r["prim"])
     for d in supports.get("discs", []):
-        path = raw_env.scene[d["slot"]].cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0")
-        prim = stage.GetPrimAtPath(path.replace("env_.*", "env_0"))
+        path = _lab.env_prim_path(raw_env.scene[d["slot"]].cfg.prim_path)
+        prim = stage.GetPrimAtPath(path)
         UsdGeom.Imageable(prim).MakeInvisible()
         UsdShade.MaterialBindingAPI(prim).UnbindAllBindings()
         rm(f"/World/AugMaterials/look_support_{prim.GetName()}")

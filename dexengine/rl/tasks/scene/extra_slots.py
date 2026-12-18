@@ -41,6 +41,8 @@ import os
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 PREFIX = "extra_obj_"  # scene entity name prefix (slot k = f"{PREFIX}{k}")
 SENSOR_PREFIX = (
     "extra_contact_"  # contact sensor of slot k = f"{SENSOR_PREFIX}{k}" (a name that does not overlap PREFIX)
@@ -279,7 +281,7 @@ class ExtraSlots:
         for k, obj in enumerate(self.objs):
             rs = torch.zeros(len(ids), 13, device=env.device)
             rs[:, 0:3], rs[:, 3:7] = pos[:, k], quat[:, k]
-            obj.write_root_state_to_sim(rs, ids)
+            obj.write_root_state_to_sim(_lab.to_lab_pose(rs), ids)
         self._flush(ids, env.trajectory_manager.clip_ids[ids])
         if (
             self.prev is not None
@@ -298,7 +300,7 @@ class ExtraSlots:
             pos, quat = self.carry.apply(env, ids, env.trajectory_manager.clip_ids[ids], pos, quat)
         self._tick(env, pos, quat, nxt)
         for k, obj in enumerate(self.objs):
-            obj.write_root_link_pose_to_sim(torch.cat([pos[:, k], quat[:, k]], dim=-1))
+            obj.write_root_link_pose_to_sim(_lab.to_lab_pose(torch.cat([pos[:, k], quat[:, k]], dim=-1)))
         self.prev, self.prev_q, self.prev_f = pos, quat, nxt
 
     def _tick(self, env, pos: torch.Tensor, quat: torch.Tensor, frames: torch.Tensor) -> None:
@@ -306,7 +308,10 @@ class ExtraSlots:
         target pose, frame prev_f)."""
         if self.prev is not None:
             f = torch.stack(
-                [s.data.net_forces_w.reshape(env.num_envs, -1, 3).norm(dim=-1).amax(dim=-1) for s in self.sensors],
+                [
+                    _lab.data(s).net_forces_w.reshape(env.num_envs, -1, 3).norm(dim=-1).amax(dim=-1)
+                    for s in self.sensors
+                ],
                 dim=1,
             )  # (n, K)
             ci = env.trajectory_manager.clip_ids[self.all_ids]

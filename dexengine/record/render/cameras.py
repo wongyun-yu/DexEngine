@@ -32,6 +32,7 @@ import math
 import os
 
 from dexengine.core.errors import InputMissingError
+from dexengine.rl import lab_api as _lab
 from dexengine.robots.usd import head_camera as HC  # mount owner (render body builder); no pxr in its header
 
 # numpy is imported inside functions only: session modules read this module before AppLauncher
@@ -319,7 +320,7 @@ def add_scene_cameras(cfg) -> str:
             horizontal_aperture=f["horizontal_aperture"],
             clipping_range=f["clipping_range"],
         ),
-        offset=CameraCfg.OffsetCfg(pos=f["pos"], rot=f["rot"], convention="opengl"),
+        offset=CameraCfg.OffsetCfg(pos=f["pos"], rot=_lab.to_lab(f["rot"]), convention="opengl"),
     )
     return (
         f"[SCENE_CAM] head_camera every step ({'present' if head is not None else 'absent'}) · front_camera "
@@ -429,7 +430,7 @@ def add_collect_cameras(cfg) -> str:
                 width=k["render_width"],
                 data_types=types,
                 spawn=spawn,
-                offset=CameraCfg.OffsetCfg(pos=tuple(pos), rot=tuple(rot), convention="ros"),
+                offset=CameraCfg.OffsetCfg(pos=tuple(pos), rot=_lab.to_lab(tuple(rot)), convention="ros"),
             ),
         )
     cfg.scene.collect_exo_front = _exo_cam_cfg(front, CameraCfg, tiled_cls, copy)

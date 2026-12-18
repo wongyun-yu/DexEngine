@@ -14,6 +14,8 @@ import torch
 
 from isaaclab.managers import ManagerTermBase, TerminationTermCfg
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
@@ -110,12 +112,12 @@ class FingertipTrackingExceeded(ManagerTermBase):
 
         terminated = None
         if side in ("right", "both"):
-            rh_cur = env.scene["right_hand"].data.body_link_pos_w[:, self._rh_tip_ids_t, :] - origins
+            rh_cur = _lab.data(env.scene["right_hand"]).body_link_pos_w[:, self._rh_tip_ids_t, :] - origins
             rh_diff = ref_body["right_body_pos"][:, self._fk_tip_idx_t, :] - rh_cur
             terminated = ((rh_diff * rh_diff).sum(dim=-1) > thresh_sq).any(dim=-1)
 
         if side in ("left", "both"):
-            lh_cur = env.scene["left_hand"].data.body_link_pos_w[:, self._lh_tip_ids_t, :] - origins
+            lh_cur = _lab.data(env.scene["left_hand"]).body_link_pos_w[:, self._lh_tip_ids_t, :] - origins
             lh_diff = ref_body["left_body_pos"][:, self._fk_tip_idx_t, :] - lh_cur
             lh_bad = ((lh_diff * lh_diff).sum(dim=-1) > thresh_sq).any(dim=-1)
             terminated = lh_bad if terminated is None else (terminated | lh_bad)
@@ -180,10 +182,10 @@ class ArticulatedObjectSanity(ManagerTermBase):
         from dexengine.rl.tasks.scene.spawn_hold import step_began_pinned
 
         obj = env.scene[object_key]
-        rs = obj.data.root_state_w
-        jp, jv = obj.data.joint_pos, obj.data.joint_vel
+        rs, _ = _lab.root_state_buffer(obj)  # finiteness is invariant to quaternion order
+        jp, jv = _lab.data(obj).joint_pos, _lab.data(obj).joint_vel
         bad = ~(torch.isfinite(rs).all(dim=-1) & torch.isfinite(jp).all(dim=-1) & torch.isfinite(jv).all(dim=-1))
-        fast = (obj.data.root_lin_vel_w.norm(dim=-1) > lin_vel_max) | (jv.abs() > joint_vel_max).any(dim=-1)
+        fast = (_lab.data(obj).root_lin_vel_w.norm(dim=-1) > lin_vel_max) | (jv.abs() > joint_vel_max).any(dim=-1)
         fast = torch.nan_to_num(fast.float(), nan=1.0).bool()
         ab = self._abs.absurd(obj, env.scene.env_origins)
         self._abs.note(env, object_key, bad, ab)
@@ -301,8 +303,8 @@ def _palm_body_ids(env, lin_vel_threshold, ang_vel_threshold, joints_vel_thresho
 
     if side in ("right", "both"):
         # Wrist velocity
-        rh_lin_vel = torch.norm(rh.data.body_link_lin_vel_w[:, rh_palm_id, :], dim=-1)
-        rh_ang_vel = torch.norm(rh.data.body_link_ang_vel_w[:, rh_palm_id, :], dim=-1)
+        rh_lin_vel = torch.norm(_lab.data(rh).body_link_lin_vel_w[:, rh_palm_id, :], dim=-1)
+        rh_ang_vel = torch.norm(_lab.data(rh).body_link_ang_vel_w[:, rh_palm_id, :], dim=-1)
         terminated = terminated | (rh_lin_vel > lin_vel_threshold) | (rh_ang_vel > ang_vel_threshold)
         _diag["rh_lin_vel"] = rh_lin_vel
         _diag_thresh["rh_lin_vel"] = lin_vel_threshold
@@ -314,8 +316,8 @@ def _palm_body_ids(env, lin_vel_threshold, ang_vel_threshold, joints_vel_thresho
         )
 
     if side in ("left", "both"):
-        lh_lin_vel = torch.norm(lh.data.body_link_lin_vel_w[:, lh_palm_id, :], dim=-1)
-        lh_ang_vel = torch.norm(lh.data.body_link_ang_vel_w[:, lh_palm_id, :], dim=-1)
+        lh_lin_vel = torch.norm(_lab.data(lh).body_link_lin_vel_w[:, lh_palm_id, :], dim=-1)
+        lh_ang_vel = torch.norm(_lab.data(lh).body_link_ang_vel_w[:, lh_palm_id, :], dim=-1)
         terminated = terminated | (lh_lin_vel > lin_vel_threshold) | (lh_ang_vel > ang_vel_threshold)
         _diag["lh_lin_vel"] = lh_lin_vel
         _diag_thresh["lh_lin_vel"] = lin_vel_threshold
@@ -324,14 +326,19 @@ def _palm_body_ids(env, lin_vel_threshold, ang_vel_threshold, joints_vel_thresho
 
         _vb, _vd = _fh_vel_ids(env, lh, "left")
         lh_body_vel_norms = torch.norm(
-            lh.data.body_link_lin_vel_w[:, 1:, :] if _vb is None else lh.data.body_link_lin_vel_w[:, _vb, :], dim=-1
+            _lab.data(lh).body_link_lin_vel_w[:, 1:, :]
+            if _vb is None
+            else _lab.data(lh).body_link_lin_vel_w[:, _vb, :],
+            dim=-1,
         )
         lh_mean_body_vel = lh_body_vel_norms.mean(dim=-1)
         terminated = terminated | (lh_mean_body_vel > joints_vel_threshold)
         _diag["lh_joints_vel"] = lh_mean_body_vel
         _diag_thresh["lh_joints_vel"] = joints_vel_threshold
 
-        lh_dof_vel_mean = (lh.data.joint_vel if _vd is None else lh.data.joint_vel[:, _vd]).abs().mean(dim=-1)
+        lh_dof_vel_mean = (
+            (_lab.data(lh).joint_vel if _vd is None else _lab.data(lh).joint_vel[:, _vd]).abs().mean(dim=-1)
+        )
         terminated = terminated | (lh_dof_vel_mean > dof_vel_threshold)
         _diag["lh_dof_vel"] = lh_dof_vel_mean
         _diag_thresh["lh_dof_vel"] = dof_vel_threshold
@@ -345,7 +352,8 @@ def _velocity_exceeded(env, joints_vel_threshold, dof_vel_threshold, _diag, _dia
         env, rh, "right"
     )  # indices on path C only; the default path is (None, None), the old formula
     rh_body_vel_norms = torch.norm(
-        rh.data.body_link_lin_vel_w[:, 1:, :] if _vb is None else rh.data.body_link_lin_vel_w[:, _vb, :], dim=-1
+        _lab.data(rh).body_link_lin_vel_w[:, 1:, :] if _vb is None else _lab.data(rh).body_link_lin_vel_w[:, _vb, :],
+        dim=-1,
     )  # skip root
     rh_mean_body_vel = rh_body_vel_norms.mean(dim=-1)
     terminated = terminated | (rh_mean_body_vel > joints_vel_threshold)
@@ -353,7 +361,7 @@ def _velocity_exceeded(env, joints_vel_threshold, dof_vel_threshold, _diag, _dia
     _diag_thresh["rh_joints_vel"] = joints_vel_threshold
 
     # DOF velocities: the mean absolute joint speed, against the threshold (200 rad/s by default)
-    rh_dof_vel_mean = (rh.data.joint_vel if _vd is None else rh.data.joint_vel[:, _vd]).abs().mean(dim=-1)
+    rh_dof_vel_mean = (_lab.data(rh).joint_vel if _vd is None else _lab.data(rh).joint_vel[:, _vd]).abs().mean(dim=-1)
     terminated = terminated | (rh_dof_vel_mean > dof_vel_threshold)
     _diag["rh_dof_vel"] = rh_dof_vel_mean
     _diag_thresh["rh_dof_vel"] = dof_vel_threshold

@@ -34,6 +34,7 @@ from dexengine.core.arms import (
     sim_hand_limits,
     urdf_variant,
 )
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import hooks
 from dexengine.rl.tasks.scene import split_artic as _split_artic
 from dexengine.robots import selection as _rs
@@ -61,7 +62,7 @@ def _live(scene) -> dict[str, tuple[float, float]]:
         art = arts.get(key)
         if art is None:
             continue
-        lim = art.data.joint_pos_limits[0].detach().cpu().tolist()
+        lim = _lab.data(art).joint_pos_limits[0].detach().cpu().tolist()
         for name, (lo, hi) in zip(art.joint_names, lim, strict=False):
             got.setdefault(name, (float(lo), float(hi)))
     return got

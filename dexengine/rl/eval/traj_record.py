@@ -33,6 +33,7 @@ import torch
 
 from dexengine.core.hashing import sha256_file
 from dexengine.core.run_identity import tree_identity
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.app import TRAJ_RECORD as ENV_VAR  # noqa: F401  (value: output .npz path; empty = no recording)
 from dexengine.rl.eval import traj_select
 from dexengine.rl.eval.traj_file import SCHEMA_VERSION  # the file format belongs to traj_file
@@ -66,7 +67,8 @@ def scene_entities(scene) -> list[dict]:
             f"[TRAJ_REC] dynamic assets without a record rule {bad} — only articulations and rigid bodies are handled"
         )
     ents, lo = [], 0
-    for kind, table in (("artic", scene.articulations), ("rigid", scene.rigid_objects)):
+    arts = {**scene.articulations, **getattr(scene, "_dex_hand_aliases", {})}
+    for kind, table in (("artic", arts), ("rigid", scene.rigid_objects)):
         for name, alias in _unique_assets(scene, table):
             if kind == "rigid" and all_obj_body(name):
                 continue
@@ -101,11 +103,11 @@ def state_vector(scene, ents: list[dict]) -> torch.Tensor:
     parts = []
     for e in ents:
         a = scene.articulations[e["name"]] if e["kind"] == "artic" else scene.rigid_objects[e["name"]]
-        pose = a.data.root_link_pose_w
+        pose = _lab.data(a).root_link_pose_w
         parts.append(pose[:, :3] - org)
         parts.append(pose[:, 3:7])
         if e["kind"] == "artic":
-            parts.append(a.data.joint_pos)
+            parts.append(_lab.data(a).joint_pos)
     return torch.cat(parts, dim=-1).float()
 
 
@@ -180,7 +182,7 @@ def write_states(scene, binds: list[Binding], states: torch.Tensor, env_ids: tor
     for b in binds:
         root = states[:, b.root_cols]
         pose = torch.cat([root[:, :3] + org, root[:, 3:7]], dim=-1)
-        b.asset.write_root_link_pose_to_sim(pose, env_ids=env_ids)
+        b.asset.write_root_link_pose_to_sim(_lab.to_lab_pose(pose), env_ids=env_ids)
         if b.kind == "artic":
             q = states[:, b.joint_cols]
             b.asset.write_joint_state_to_sim(q, torch.zeros_like(q), env_ids=env_ids)

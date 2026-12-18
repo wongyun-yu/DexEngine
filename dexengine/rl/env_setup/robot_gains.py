@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags, switches
 
 
@@ -209,16 +210,16 @@ def apply_arm_gain_override(raw_env):
     for _rob, _regex in _targets:
         arm_ids, _ = _rob.find_joints(_regex)
         aidt = torch.tensor(arm_ids, device=_rob.device, dtype=torch.long)
-        _kp0 = float(_rob.data.joint_stiffness[0, aidt].mean().item())
-        _kd0 = float(_rob.data.joint_damping[0, aidt].mean().item())
+        _kp0 = float(_lab.data(_rob).joint_stiffness[0, aidt].mean().item())
+        _kd0 = float(_lab.data(_rob).joint_damping[0, aidt].mean().item())
         if kp0 is None:
             kp0, kd0 = _kp0, _kd0
         if kp_env:
             _rob.write_joint_stiffness_to_sim(float(kp_env), joint_ids=arm_ids)
         if kd_env:
             _rob.write_joint_damping_to_sim(float(kd_env), joint_ids=arm_ids)
-        kp1 = float(_rob.data.joint_stiffness[0, aidt].mean().item())
-        kd1 = float(_rob.data.joint_damping[0, aidt].mean().item())
+        kp1 = float(_lab.data(_rob).joint_stiffness[0, aidt].mean().item())
+        kd1 = float(_lab.data(_rob).joint_damping[0, aidt].mean().item())
         _n += len(arm_ids)
     if not (kp_env or kd_env):
         return kp0, kd0
@@ -260,7 +261,7 @@ def apply_hand_friction(raw_env, friction):
         return
     f, n_env, parts, written = float(friction), raw_env.num_envs, [], 0
     for name, art in arts:
-        view = art.root_physx_view
+        view = _lab.view(art)
         mat = view.get_material_properties().clone()  # (n_env, n_shapes, 3) CPU
         mat[:, :, 0] = f  # static
         mat[:, :, 1] = f  # dynamic
@@ -276,9 +277,9 @@ def apply_hand_friction(raw_env, friction):
         keys = []
     held = [k for k in split_artic.ROBOT_KEYS if k in keys]
     total = (
-        sum(int(raw_env.scene[k].root_physx_view.max_shapes) for k in held)
+        sum(int(_lab.view(raw_env.scene[k]).max_shapes) for k in held)
         if held
-        else sum(int(a.root_physx_view.max_shapes) for _, a in arts)
+        else sum(int(_lab.view(a).max_shapes) for _, a in arts)
     )
     print(
         f"[hand_friction] robot collision friction set to {friction} (static+dynamic) on {written} of {total} shapes "

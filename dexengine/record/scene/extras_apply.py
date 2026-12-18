@@ -27,6 +27,7 @@ from dexengine.record.scene.extras import (
     spawn,
     summary,
 )
+from dexengine.rl import lab_api as _lab
 
 if TYPE_CHECKING:  # the render session imports this module before AppLauncher: numpy inside functions only ([PRE_APP])
     import numpy as np
@@ -34,7 +35,7 @@ if TYPE_CHECKING:  # the render session imports this module before AppLauncher: 
 
 # ── Isaac render session ────────────────────────────────────────────────────────
 def _prim_path(raw_env, name: str) -> str:
-    return raw_env.scene[name].cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0").replace("env_.*", "env_0")
+    return _lab.env_prim_path(raw_env.scene[name].cfg.prim_path)
 
 
 def _qmat_wxyz(q):
@@ -156,10 +157,10 @@ def _fast_rollout_loop(binds, write, usteps, robot, movers, arts, trees, solids,
             for a in arts:
                 a.update(1e-6)
             r_pos = np.array(
-                [a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in r_info]
+                [_lab.data(a).body_pos_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in r_info]
             )
             r_quat = np.array(
-                [a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in r_info]
+                [_lab.data(a).body_quat_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in r_info]
             )
         else:
             r_pos = np.array([poses[nm]["body_pos"][t, bi] for nm, _, bi in r_info])
@@ -168,10 +169,10 @@ def _fast_rollout_loop(binds, write, usteps, robot, movers, arts, trees, solids,
         if movers:
             if poses is None:
                 m_pos = np.array(
-                    [a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in m_info]
+                    [_lab.data(a).body_pos_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in m_info]
                 )
                 m_quat = np.array(
-                    [a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in m_info]
+                    [_lab.data(a).body_quat_w[0, bi].detach().cpu().numpy().astype(np.float64) for _, a, bi in m_info]
                 )
             else:
                 m_pos = np.array([poses[nm]["body_pos"][t, bi] for nm, _, bi in m_info])
@@ -217,8 +218,8 @@ def rollout_overlap(raw_env, binds, write, steps, cands: list[dict], pts: dict, 
                 a.update(1e-6)
             w_r = np.concatenate(
                 [
-                    RP.quat_apply(a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(float), P)
-                    + a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(float)
+                    RP.quat_apply(_lab.data(a).body_quat_w[0, bi].detach().cpu().numpy().astype(float), P)
+                    + _lab.data(a).body_pos_w[0, bi].detach().cpu().numpy().astype(float)
                     for a, bi, P in robot
                 ]
             )
@@ -226,8 +227,8 @@ def rollout_overlap(raw_env, binds, write, steps, cands: list[dict], pts: dict, 
             if movers:
                 w_m = np.concatenate(
                     [
-                        RP.quat_apply(a.data.body_quat_w[0, bi].detach().cpu().numpy().astype(float), P)
-                        + a.data.body_pos_w[0, bi].detach().cpu().numpy().astype(float)
+                        RP.quat_apply(_lab.data(a).body_quat_w[0, bi].detach().cpu().numpy().astype(float), P)
+                        + _lab.data(a).body_pos_w[0, bi].detach().cpu().numpy().astype(float)
                         for a, bi, P in movers
                     ]
                 )
@@ -263,7 +264,7 @@ def main_oracle(binds, tree_dir, ti: dict, z_off: float, origin: np.ndarray) -> 
     from dexengine.placement.coords import core as C
 
     slots = [
-        b.asset.data.root_pos_w[0].detach().cpu().numpy().astype(float) - origin
+        _lab.data(b.asset).root_pos_w[0].detach().cpu().numpy().astype(float) - origin
         for b in binds
         if b.name.startswith("object")
     ]

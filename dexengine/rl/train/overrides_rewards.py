@@ -2,6 +2,7 @@
 wiring."""
 
 from dexengine.core.errors import InputMissingError
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.train.finger_penalty import (
     _finger_penalty_side,
     _finger_penalty_span,
@@ -148,11 +149,14 @@ def _finger_gain_overrides(args_cli, cfg):
             if _akey not in _acts:
                 continue
             _fa = _acts[_akey]
-            _old = f"effort={_fa.effort_limit_sim} vel={_fa.velocity_limit_sim} Kd={_fa.damping} Kp={_fa.stiffness}"
+            _old = (
+                f"effort={getattr(_fa, _lab.EFFORT)} vel={getattr(_fa, _lab.VELOCITY)} "
+                f"Kd={_fa.damping} Kp={_fa.stiffness}"
+            )
             if _fg_eff is not None:
-                _fa.effort_limit_sim = float(_fg_eff)
+                setattr(_fa, _lab.EFFORT, float(_fg_eff))
             if _fg_vel is not None:
-                _fa.velocity_limit_sim = float(_fg_vel)
+                setattr(_fa, _lab.VELOCITY, float(_fg_vel))
             if _fg_kd is not None:
                 _fa.damping = float(_fg_kd)
             if _fg_kp is not None:
@@ -160,8 +164,8 @@ def _finger_gain_overrides(args_cli, cfg):
             _fg_applied = True
             print(
                 f"[train_cfg_overrides] FINGER GAINS on {_nm}.{_akey}: "
-                f"OLD[{_old}] -> NEW[effort={_fa.effort_limit_sim} "
-                f"vel={_fa.velocity_limit_sim} Kd={_fa.damping} Kp={_fa.stiffness}]"
+                f"OLD[{_old}] -> NEW[effort={getattr(_fa, _lab.EFFORT)} "
+                f"vel={getattr(_fa, _lab.VELOCITY)} Kd={_fa.damping} Kp={_fa.stiffness}]"
             )
         if not _fg_applied:  # a meaningful flag with no consumer is a failure, not a warning
             raise RuntimeError(

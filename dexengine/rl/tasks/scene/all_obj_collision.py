@@ -9,6 +9,7 @@ Callers: the authoring `collision_authoring.author_collision_filters`, the rende
 from __future__ import annotations
 
 from dexengine.core.errors import InputMissingError
+from dexengine.rl import lab_api as _lab
 
 
 def author_all_obj_collision(scene, cfg) -> dict:
@@ -253,12 +254,12 @@ def place_all_obj_bodies(raw_env, extras: dict, shift_z: float) -> None:
         ent = raw_env.scene[f"{ALL_OBJ_KEY}{k}"]
         p = placed.get(x["name"])
         if p is None:
-            pose = ent.data.default_root_state[:, :7].clone()
+            pose = _lab.data(ent).default_root_state[:, :7].clone()
         else:
             pose = torch.tensor([[*p["scene_xyz"], *p["scene_wxyz"]]], dtype=torch.float32, device=origin.device)
             pose[:, :3] += origin
             pose[:, 2] += float(shift_z)
-        ent.write_root_pose_to_sim(pose)
+        ent.write_root_pose_to_sim(_lab.to_lab_pose(pose))
         poses.append(pose)
         said.append(f"{x['name']} {'stands' if p is not None else 'hidden'}")
     raw_env.cfg.all_obj_placed = {n: p["prim"] for n, p in placed.items()}
@@ -293,14 +294,14 @@ def reset_all_obj_multi(env, env_ids) -> None:
             device=org.device,
         )
         pose[:, :3] += org[idt]
-        env.scene[f"{ALL_OBJ_KEY}{k}"].write_root_pose_to_sim(pose, env_ids=idt)
+        env.scene[f"{ALL_OBJ_KEY}{k}"].write_root_pose_to_sim(_lab.to_lab_pose(pose), env_ids=idt)
         want[k] = pose
     if env.__dict__.get("_all_obj_multi_said"):
         return
     env.__dict__["_all_obj_multi_said"] = True
     err, n_on = 0.0, 0
     for k, pose in want.items():
-        got = env.scene[f"{ALL_OBJ_KEY}{k}"].root_physx_view.get_transforms()[idt]
+        got = _lab.view(env.scene[f"{ALL_OBJ_KEY}{k}"]).get_transforms()[idt]
         err = max(err, float((got[:, :3] - pose[:, :3]).norm(dim=1).max()))
         n_on += sum(k < len(m["rows"][i % C]) for i in ids)
     print(
@@ -325,7 +326,7 @@ def assert_all_obj_ready(raw_env) -> None:
     for k, pose in enumerate(
         raw_env.cfg.all_obj_poses
     ):  # every episode: start from the same pose even if the previous episode's reset moved it
-        raw_env.scene[f"{ALL_OBJ_KEY}{k}"].write_root_pose_to_sim(pose)
+        raw_env.scene[f"{ALL_OBJ_KEY}{k}"].write_root_pose_to_sim(_lab.to_lab_pose(pose))
     check_all_obj_pose(raw_env, "frame 0")
 
 
@@ -351,10 +352,10 @@ def check_all_obj_pose(raw_env, when: str) -> None:
     said, bad = [], []
     for k, x in enumerate(raw_env.cfg.all_obj_bodies):
         ent = raw_env.scene[f"{ALL_OBJ_KEY}{k}"]
-        got = ent.root_physx_view.get_transforms()[0].detach().cpu().numpy()  # xyz · xyzw
+        got = _lab.view(ent).get_transforms()[0].detach().cpu().numpy()  # xyz · xyzw
         prim = raw_env.cfg.all_obj_placed.get(x["name"])
         if prim is None:
-            want = ent.data.default_root_state[0, :3].detach().cpu().numpy()
+            want = _lab.data(ent).default_root_state[0, :3].detach().cpu().numpy()
             rot = None
         else:
             m = UsdGeom.Xformable(stage.GetPrimAtPath(prim)).ComputeLocalToWorldTransform(Usd.TimeCode.Default())

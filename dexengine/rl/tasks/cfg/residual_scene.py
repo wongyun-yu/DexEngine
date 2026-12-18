@@ -13,6 +13,7 @@ from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 
 from dexengine.core.hands import mirror_right_to_left as _mirror_right_to_left
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.cfg.residual import _OBJ_FRICTION, make_object_mass_props
 from dexengine.rl.tasks.scene import split_artic as _split_artic
 
@@ -85,28 +86,28 @@ def _residual_terminations_cfg(*, bimanual, left_uni, mdp, object_mass_props, ta
     return ArmResidualTerminationsCfg, left_present, object_mass_props
 
 
+def _force_sensor(prim_path, **kwargs):
+    cfg = ContactSensorCfg(prim_path=prim_path, update_period=0.0, history_length=0, **kwargs)
+    if _lab.LAB3:
+        from dexengine.rl.lab_contact import StepContactSensor
+
+        cfg.class_type = StepContactSensor
+    return cfg
+
+
 def _objfilter_sensor(body, object_prim, ns=_ROBOT_NS):
     """A single-body contact sensor filtered against one object prim.
 
     One body x N envs against one object x N envs fills force_matrix_w; a multi-body sensor with a single filter
     leaves it zero (PhysX filter cardinality). Used for the five per-fingertip sensors of each side.
     """
-    return ContactSensorCfg(
-        prim_path=ns + body,
-        update_period=0.0,
-        history_length=0,
-        filter_prim_paths_expr=[object_prim],
-    )
+    return _force_sensor(ns + body, filter_prim_paths_expr=[object_prim])
 
 
 def _hand_contact(ns, body_regex):
     """Multi-body hand contact sensor (net force per body, for the rewards and the net+dist gate). It carries no
     object filter (see _objfilter_sensor); object-filtered force comes from the per-fingertip sensors."""
-    return ContactSensorCfg(
-        prim_path=ns + body_regex,
-        update_period=0.0,
-        history_length=0,
-    )
+    return _force_sensor(ns + body_regex)
 
 
 def _ground(ground_friction):
@@ -155,7 +156,7 @@ def _object(prim_path, diffuse_color, max_depenetration_velocity, object_mass_pr
         ),
         init_state=RigidObjectCfg.InitialStateCfg(
             pos=(0.0, 0.0, 0.768),
-            rot=(1.0, 0.0, 0.0, 0.0),
+            rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0)),
         ),
     )
 

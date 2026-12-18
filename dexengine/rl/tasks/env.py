@@ -181,6 +181,12 @@ class ArmResidualTrainEnv(PerSideResetMixin, ObjectPinMixin, ArmTrainEnv):
     _audit_collision_and_preset = audit_collision_and_preset
 
     def _reset_idx(self, env_ids):
+        # Lab 3.1 emits slice(None) on startup and int32 ids on partial resets.
+        # Use one index tensor for trajectory state, DR and the spawn hold timer.
+        if isinstance(env_ids, slice):
+            env_ids = torch.arange(self.num_envs, device=self.device)[env_ids]
+        elif isinstance(env_ids, torch.Tensor):
+            env_ids = env_ids.long()
         self._vw_pose_cache = None
         self._obj_kp_pose_cache = None
         self._in_reset_idx = True
@@ -211,7 +217,11 @@ class ArmResidualTrainEnv(PerSideResetMixin, ObjectPinMixin, ArmTrainEnv):
                 self._sh_expected_el_ver = self.episode_length_buf._version
             elif n_ids > 0:
                 cached = getattr(self, "_dr_env_ids_cpu_cache", None)
-                if isinstance(env_ids, torch.Tensor) and cached is not None and cached[0] == (id(env_ids), env_ids._version):
+                if (
+                    isinstance(env_ids, torch.Tensor)
+                    and cached is not None
+                    and cached[0] == (id(env_ids), env_ids._version)
+                ):
                     ids_np = cached[1].numpy()
                 elif isinstance(env_ids, torch.Tensor):
                     ids_np = env_ids.detach().cpu().numpy()

@@ -11,6 +11,8 @@ import torch
 from isaaclab.assets import Articulation
 from isaaclab.managers import ManagerTermBase
 
+from dexengine.rl import lab_api as _lab
+
 #: Returned by a split-out loop step that skips the rest of this iteration (`continue`).
 _SKIP = object()
 
@@ -38,7 +40,7 @@ def resolve_tip_body_ids(hand: Articulation, side: str) -> list[int]:
     """
     from dexengine.rl.tasks.mdp.naming import resolve_tip_body_names
 
-    body_names = hand.data.body_names
+    body_names = _lab.data(hand).body_names
     names = resolve_tip_body_names(hand, side)
     missing = [n for n in names if n not in body_names]
     if missing:
@@ -85,12 +87,12 @@ def tip_sites_w(hand: Articulation, tip_body_ids, tip_offsets) -> torch.Tensor:
     ``tip_offsets`` is the (n_tips, 3) tensor from ``resolve_tip_offsets_tensor``
     or None; None returns the body origins EXACTLY (no math executed), keeping
     the RH56F1 path byte-identical."""
-    tips_w = hand.data.body_link_pos_w[:, tip_body_ids, :]  # (N,n,3) WORLD
+    tips_w = _lab.data(hand).body_link_pos_w[:, tip_body_ids, :]  # (N,n,3) WORLD
     if tip_offsets is None:
         return tips_w
-    from isaaclab.utils.math import quat_apply
+    from dexengine.rl.lab_math import quat_apply
 
-    q = hand.data.body_link_quat_w[:, tip_body_ids, :]  # (N,n,4) wxyz WORLD
+    q = _lab.body_quat(hand, tip_body_ids)  # (N,n,4) wxyz WORLD
     N, n = tips_w.shape[0], tips_w.shape[1]
     off = tip_offsets.unsqueeze(0).expand(N, n, 3)
     return tips_w + quat_apply(q.reshape(-1, 4), off.reshape(-1, 3)).reshape(N, n, 3)
@@ -212,7 +214,7 @@ def tip_to_surface_dist(
     from dexengine.rl.tasks.mdp.tip_surface_gpu import nearest_surface as _nearest_surface  # noqa: PLC0415
 
     min_d, _, _ = _nearest_surface(
-        tips_w, obj.data.root_pos_w, obj.data.root_quat_w, surf_local, None, clip_ids=clip_ids
+        tips_w, _lab.data(obj).root_pos_w, _lab.data(obj).root_quat_w, surf_local, None, clip_ids=clip_ids
     )
     return min_d
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.judge.park import (
     AIR_MIN,
     D_AFTER_HOLD,
@@ -205,20 +206,20 @@ class Park:
         gdt = abs(float(self.env.sim.cfg.gravity[2])) * float(self.env.step_dt)
         held = self.env.held_object_assets()
         if step == self.d_at[0]:
-            ids = torch.arange(self.n, device=held[0][1].data.root_lin_vel_w.device)
+            ids = torch.arange(self.n, device=_lab.data(held[0][1]).root_lin_vel_w.device)
             frames = self.env.reference_frames(ids)
             for side, obj in held:
                 gap = self.env.object_support_gap(ids, frames, side, obj) * 1000.0
                 self.d_prev[side] = (
-                    obj.data.root_lin_vel_w[: self.n].clone(),
+                    _lab.data(obj).root_lin_vel_w[: self.n].clone(),
                     self._hand_touch(side),
-                    gap.abs().to(obj.data.root_lin_vel_w.device) <= REST_GAP_MM,
+                    gap.abs().to(_lab.data(obj).root_lin_vel_w.device) <= REST_GAP_MM,
                 )
             return
         parts = []
         for side, obj in held:
             v1, t1, rest = self.d_prev[side]
-            v2 = obj.data.root_lin_vel_w[: self.n]
+            v2 = _lab.data(obj).root_lin_vel_w[: self.n]
             free = ~(t1 | self._hand_touch(side).to(v2.device))
             fall = fall_accum_mask(v1, v2, gdt)
             c = int((fall & rest & free).sum())
@@ -324,11 +325,11 @@ class Park:
         cid = self._clip_of(ids)
         for si, (side, obj) in enumerate(self.env.held_object_assets()):
             pos, _q, lift, src = self.env.object_pin_pose(ids, frames, side, obj, ref)  # pose parking used
-            z = obj.data.root_pos_w[ids, 2] - self.env.scene.env_origins[ids, 2]
+            z = _lab.data(obj).root_pos_w[ids, 2] - self.env.scene.env_origins[ids, 2]
             dz.append((z - pos[:, 2]).abs())
             signed.append((side, z - pos[:, 2], lift))
             lifts.append(lift)
-            vel = obj.data.root_lin_vel_w[ids]
+            vel = _lab.data(obj).root_lin_vel_w[ids]
             ffv.append(free_fall_mask(vel, gdt))
             ffs.append(pin_fall_mask(vel, (z - pos[:, 2]).float() * 1000.0, gdt, drop))
             reach.append(gravity_reach_mask(vel[:, 2], (z - pos[:, 2]).float() * 1000.0, float(self.env.step_dt)))

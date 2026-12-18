@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import isaaclab.utils.math as math_utils
+from dexengine.rl import lab_api as _lab
+from dexengine.rl import lab_math as math_utils
 
 if TYPE_CHECKING:
     pass
@@ -53,8 +54,8 @@ class ArmIKProcessMixin:
         link7_pos_w, link7_quat_w = self._wrist_to_link7_batch(wrist_pos_w, wrist_quat_w)
 
         # -- Transform link7 world pose to robot root frame --
-        root_pos_w = self._asset.data.root_pos_w
-        root_quat_w = self._asset.data.root_quat_w
+        root_pos_w = _lab.data(self._asset).root_pos_w
+        root_quat_w = _lab.data(self._asset).root_quat_w
         link7_pos_b, link7_quat_b = math_utils.subtract_frame_transforms(
             root_pos_w, root_quat_w, link7_pos_w, link7_quat_w
         )
@@ -65,7 +66,7 @@ class ArmIKProcessMixin:
 
         # -- Feed current EE pose + command to controller --
         ee_pos_b, ee_quat_b = self._compute_ee_pose_in_root()
-        self._ik_controller.set_command(self._ik_commands, ee_pos_b, ee_quat_b)
+        _lab.set_pose_command(self._ik_controller, self._ik_commands, ee_pos_b, ee_quat_b)
 
     def _compute_wrist_target(self):
         """Compute wrist target via proper quaternion composition."""
@@ -98,8 +99,8 @@ class ArmIKProcessMixin:
             target_quat_local = math_utils.quat_mul(quat_local, delta_quat)
         else:
             # Current-state mode (baseline): target = current_virtual_wrist ⊕ delta
-            link7_pos_w = self._asset.data.body_pos_w[:, self._ee_body_idx]
-            link7_quat_w = self._asset.data.body_quat_w[:, self._ee_body_idx]
+            link7_pos_w = _lab.data(self._asset).body_pos_w[:, self._ee_body_idx]
+            link7_quat_w = _lab.body_quat(self._asset, self._ee_body_idx, link=False)
 
             N = link7_pos_w.shape[0]
             r_offset = self._r_offset_fwd_wxyz.unsqueeze(0).expand(N, -1)
@@ -147,12 +148,12 @@ class ArmIKProcessMixin:
             self._processed_actions[:] = 0.0
             self._prev_actions[:] = 0.0
             # Initialize arm targets from current actual joint positions
-            self._prev_arm_targets[:] = self._asset.data.joint_pos[:, self._arm_joint_ids]
+            self._prev_arm_targets[:] = _lab.data(self._asset).joint_pos[:, self._arm_joint_ids]
         else:
             self._raw_actions[env_ids] = 0.0
             self._processed_actions[env_ids] = 0.0
             self._prev_actions[env_ids] = 0.0
-            self._prev_arm_targets[env_ids] = self._asset.data.joint_pos[env_ids][:, self._arm_joint_ids]
+            self._prev_arm_targets[env_ids] = _lab.data(self._asset).joint_pos[env_ids][:, self._arm_joint_ids]
 
         # Clear temporal ensembling history for reset envs
         if self._use_temporal_ensembling:
@@ -169,8 +170,8 @@ class ArmIKProcessMixin:
             ids = slice(None)
         else:
             ids = env_ids
-        link7_pos_w = self._asset.data.body_pos_w[ids, self._ee_body_idx]
-        link7_quat_w = self._asset.data.body_quat_w[ids, self._ee_body_idx]
+        link7_pos_w = _lab.data(self._asset).body_pos_w[ids, self._ee_body_idx]
+        link7_quat_w = _lab.body_quat(self._asset, self._ee_body_idx, env_ids=ids, link=False)
         N = link7_pos_w.shape[0]
         r_offset = self._r_offset_fwd_wxyz.unsqueeze(0).expand(N, -1)
         vw_quat_w = math_utils.quat_mul(link7_quat_w, r_offset)

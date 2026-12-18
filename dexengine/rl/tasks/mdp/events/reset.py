@@ -8,6 +8,7 @@ import torch
 
 from isaaclab.managers import SceneEntityCfg
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 
 if TYPE_CHECKING:
@@ -78,7 +79,7 @@ def reset_hands_to_trajectory(
     rh_joint_ids, lh_joint_ids = _cached_hand_ids(traj_mgr)
 
     if env_flags.get("DEXENGINE_RIGHT_PARK") == "1" and rh_joint_ids is not None:
-        rh_qpos = right_hand.data.default_joint_pos[env_ids][:, rh_joint_ids]
+        rh_qpos = _lab.data(right_hand).default_joint_pos[env_ids][:, rh_joint_ids]
 
     if (
         rh_joint_ids is not None
@@ -110,9 +111,9 @@ def reset_hands_to_trajectory(
             origins = env.scene.env_origins[env_ids]
         root_pose = torch.cat([origins, root_quat.expand(len(env_ids), -1)], dim=-1)
         zero_root_vel = torch.zeros(len(env_ids), 6, device=env.device)
-        right_hand.write_root_pose_to_sim(root_pose, env_ids)
+        right_hand.write_root_pose_to_sim(_lab.to_lab_pose(root_pose), env_ids)
         right_hand.write_root_velocity_to_sim(zero_root_vel, env_ids)
-        left_hand.write_root_pose_to_sim(root_pose, env_ids)
+        left_hand.write_root_pose_to_sim(_lab.to_lab_pose(root_pose), env_ids)
         left_hand.write_root_velocity_to_sim(zero_root_vel, env_ids)
 
 
@@ -178,7 +179,7 @@ def _randomize_episode_subset(
     n_rand = randomized_env_ids.shape[0]
 
     # Read current joint positions (set by reset_hands_to_trajectory)
-    joint_pos = right_hand.data.joint_pos[randomized_env_ids].clone()
+    joint_pos = _lab.data(right_hand).joint_pos[randomized_env_ids].clone()
 
     # Determine finger joint indices and wrist joint index
     traj_mgr = env.trajectory_manager
@@ -197,7 +198,7 @@ def _randomize_episode_subset(
         max_opening_rad = finger_open_deg * math.pi / 180.0
         fids = torch.tensor(finger_ids, device=device) if not isinstance(finger_ids, torch.Tensor) else finger_ids
 
-        lower = right_hand.data.joint_pos_limits[0, fids, 0]
+        lower = _lab.data(right_hand).joint_pos_limits[0, fids, 0]
         current_finger_pos = joint_pos[:, fids]
         headroom = (current_finger_pos - lower).clamp(min=0.0)
 
@@ -286,7 +287,7 @@ def reset_object_to_trajectory(
                 f"{root_state[:, 7:10].norm(dim=1).mean().item():.3f} m/s"
             )
 
-    obj.write_root_state_to_sim(root_state, env_ids)
+    obj.write_root_state_to_sim(_lab.to_lab_pose(root_state), env_ids)
 
     # Articulated objects get their **joint values** back to the reference too: resetting the pose only would start the
     # lid at the last episode's angle, off the reference. Rigid objects have no joints (0 written). Owner of the joint

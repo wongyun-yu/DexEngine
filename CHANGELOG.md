@@ -13,6 +13,18 @@ deployment environments with configurable RTX lighting & fast post-render photom
 See the [48 GiB GPU measurements on HOT3D](docs/acceleration.md#48-gib-gpu-measurements-on-hot3d) for the paired
 one-lane vs. two-lane comparison, independent CPU checks, and their limits.
 
+### PhysX runtime and throughput
+
+- Run Stages 3 and 4 on the original Isaac Lab 2.3 environment or a separate
+  [Lab 3.1 and Isaac Sim 6.2 environment](docs/installation.md#stage-3-and-stage-4-on-isaac-lab-31).
+  Normalize body poses, contact reads and applied forces at the simulator boundary.
+- Batch trajectory tracking in Stage 1 and vectorize ordered placement scoring in Stage 2.
+- Reuse fixed-seed wrist IK within a policy action, read contact data once per step and
+  classify each scene once for slot assignment and checkpoint checks in Stage 3.
+- Reuse calibrated render sessions when camera and asset fingerprints match. Refresh cameras
+  without advancing physics and submit the active views together. The launchers retain the
+  Warp cache across workers. Replayed poses and visual variants still require their own observations.
+
 ### Stage 4 throughput, two-lane rendering & reliability
 
 - **Two-lane `K=4` rendering & cache seeding (`dexengine/record/render/{bundle_lanes,clip_all,batched,batch_scene}.py`, `dexengine/record/pipeline/{decoupled,render_lanes,kit_cache,stage_queue,claims}.py`):**

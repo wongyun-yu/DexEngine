@@ -8,12 +8,38 @@ and checks the result.
 
 from __future__ import annotations
 
+from itertools import product
+
 import numpy as np
 
 #: DP step cost: a per-joint step over `budget_mult` × the velocity budget costs this many times its size.
 JUMP_PENALTY = 50.0
 #: DP bonus per unit of joint-limit margin (normalised), subtracted from the cost of a candidate.
 MARGIN_BONUS = 1e-3
+
+_NEIGHBORS = np.asarray(list(product((0, -1, 1), repeat=3)), dtype=np.intp)
+
+
+def _deduplicate(q, threshold):
+    """Greedy first occurrence wins. A discarded pose must never suppress a later one."""
+    if len(q) < 2:
+        return q
+    remaining = np.ones(len(q), dtype=bool)
+    # The normal pool has at most 27 cells x 3 atoms x 4 valleys.
+    # Bound quadratic storage for larger custom pools. SciPy's Chebyshev
+    # distance ignores NaNs, so keep the original comparison for those.
+    if 16 <= len(q) <= 512 and np.isfinite(q).all():
+        from scipy.spatial.distance import pdist, squareform
+
+        far = squareform(pdist(q, metric="chebyshev") > threshold)
+        for i in range(len(q) - 1):
+            if remaining[i]:
+                remaining[i + 1 :] &= far[i, i + 1 :]
+        return q[remaining]
+    for i in range(len(q) - 1):
+        if remaining[i]:
+            remaining[i + 1 :] &= np.max(np.abs(q[i + 1 :] - q[i]), axis=1) > threshold
+    return q[remaining]
 
 
 def collect(a, T, K, VQ, VOK, gi, nx, ny, nz, aiN, _pin):
@@ -22,25 +48,24 @@ def collect(a, T, K, VQ, VOK, gi, nx, ny, nz, aiN, _pin):
     Candidates = valid valleys (VOK) of the 3×3×3 cells around the target cell gi[f] for the frame's top atoms
     aiN[f], deduplicated by max joint distance > `a.dedup_deg`. With `_pin` (the judge trajectory) only candidates
     within `a.dp_pin_rad` of it are kept and the pinned pose itself is the first candidate."""
-    THR_D = np.deg2rad(a.dedup_deg)
+    threshold = np.deg2rad(a.dedup_deg)
+    if not T:
+        return [], []
+    cells = np.asarray(gi, dtype=np.intp)[:T, None, :] + _NEIGHBORS
+    in_bounds = np.all((cells >= 0) & (cells < (nx, ny, nz)), axis=2)
     cand_q, cand_of = [], []  # flattened candidates / per frame (start, count)
     for f in range(T):
-        qs = [] if _pin is None else [_pin[f].copy()]
-        x0, y0, z0 = gi[f]
-        for dx in (0, -1, 1):
-            for dy in (0, -1, 1):
-                for dz in (0, -1, 1):
-                    x, y, zc = x0 + dx, y0 + dy, z0 + dz
-                    if not (0 <= x < nx and 0 <= y < ny and 0 <= zc < nz):
-                        continue
-                    for at in aiN[f]:
-                        for kk in range(K):
-                            if VOK[x, y, zc, at, kk]:
-                                q = VQ[x, y, zc, at, kk].astype(np.float64)
-                                if _pin is not None and np.abs(q - _pin[f]).max() > a.dp_pin_rad:
-                                    continue
-                                if all(np.abs(q - q2).max() > THR_D for q2 in qs):
-                                    qs.append(q)
+        # nonzero keeps cell -> atom -> valley order. Process one frame
+        # at a time so long clips do not materialize the whole pose pool.
+        x, y, z = cells[f, in_bounds[f]].T
+        atoms = np.asarray(aiN[f], dtype=np.intp)
+        cell, atom, valley = np.nonzero(VOK[x[:, None], y[:, None], z[:, None], atoms, :K])
+        q = VQ[x[cell], y[cell], z[cell], atoms[atom], valley].astype(np.float64, copy=False)
+        if _pin is not None:
+            pin = _pin[f]
+            close = np.max(np.abs(q - pin), axis=1) <= a.dp_pin_rad
+            q = np.concatenate((pin[None], q[close]))
+        qs = _deduplicate(q, threshold)
         cand_of.append((len(cand_q), len(qs)))
         cand_q.extend(qs)
     return cand_q, cand_of

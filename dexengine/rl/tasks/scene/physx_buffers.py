@@ -12,6 +12,8 @@ from __future__ import annotations
 #: Isaac Lab's default 2^26 overflowed ("Contacts have been dropped"). Every env holds the same kind of scene, so the
 #: need scales with the env count: 2^30 at NE 4096 (7.9x the peak; 3.3x after a scene with 2.4x the triangle cells per
 #: env) and the same ratio at any NE, never below Isaac Lab's default (NE <= 256 keep 2^26: byte-equal there).
+from dexengine.rl import lab_api as _lab
+
 PHYSX_COLLISION_STACK_LOG2 = 30
 PHYSX_COLLISION_STACK_REF_NE = 4096
 #: Isaac Lab's PhysxCfg.gpu_collision_stack_size (the floor; the value before this rule).
@@ -125,6 +127,6 @@ def line(stage, physx_cfg, scene_path: str, num_envs: int) -> str:
 
 def print_line(env) -> str:
     """The marker of a built env (its stage, cfg.sim.physx, its env count)."""
-    s = line(env.scene.stage, env.cfg.sim.physx, env.cfg.sim.physics_prim_path, env.scene.num_envs)
+    s = line(env.scene.stage, _lab.physx(env.cfg.sim), env.cfg.sim.physics_prim_path, env.scene.num_envs)
     print(s, flush=True)
     return s

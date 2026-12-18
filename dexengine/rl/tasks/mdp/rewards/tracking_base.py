@@ -8,14 +8,16 @@ import torch
 
 from isaaclab.managers import ManagerTermBase, RewardTermCfg
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 from dexengine.rl.tasks.mdp.naming import (
     TIP_FINGERS,
     resolve_independent_joints,
-    resolve_link7_to_wrist_offset,
     resolve_palm_body_id,
     resolve_wrist_joints,
+    wrist_mount_tensors,
 )
 
 # MuJoCo FK body index mapping (per hand, 13 bodies):
@@ -105,23 +107,16 @@ class _BimanualRewardBase(ManagerTermBase):
         # the wrist, so no transform is applied (is_link7 is False).
         from dexengine.rl.tasks.mdp.naming import is_arm_ee_body as _is_ee
 
-        self._rh_is_link7 = _is_ee(rh.data.body_names[self._rh_palm_body_id])
-        self._lh_is_link7 = _is_ee(lh.data.body_names[self._lh_palm_body_id])
+        self._rh_is_link7 = _is_ee(_lab.data(rh).body_names[self._rh_palm_body_id])
+        self._lh_is_link7 = _is_ee(_lab.data(lh).body_names[self._lh_palm_body_id])
         # SIDE-AWARE mounting rotation (right Rz-90 / left Rz+90; the mirror is proven
         # from the URDF). The prior single Rz(-90) gave the LEFT
         # virtual-wrist orientation a 180deg error in RewardEefRot. MUST match the action
         # term's _r_offset_fwd_wxyz.
-        from dexengine.rl.tasks.mdp.naming import resolve_ee_to_wrist_rot as _rot_pair  # side-aware pair
-
-        self._rh_wrist_r_offset = torch.tensor(list(_rot_pair(rh, "right")), device=env.device)
-        self._lh_wrist_r_offset = torch.tensor(list(_rot_pair(lh, "left")), device=env.device)
-        # Back-compat alias (right-hand value) for any external readers.
+        self._rh_wrist_r_offset, self._rh_wrist_t_offset = wrist_mount_tensors(env, rh, "right")
+        self._lh_wrist_r_offset, self._lh_wrist_t_offset = wrist_mount_tensors(env, lh, "left")
+        # Back-compat aliases (right-hand values) for any external readers.
         self._wrist_r_offset = self._rh_wrist_r_offset
-        # Translation is hand-dependent (RH56F1 0.0555, SharpA 0.0655) and the
-        # two hands can differ on a mixed robot; resolve per side.
-        self._rh_wrist_t_offset = torch.tensor(list(resolve_link7_to_wrist_offset(rh, "right")), device=env.device)
-        self._lh_wrist_t_offset = torch.tensor(list(resolve_link7_to_wrist_offset(lh, "left")), device=env.device)
-        # Back-compat alias (right-hand value) for any external readers.
         self._wrist_t_offset = self._rh_wrist_t_offset
 
         # Independent joint IDs in PhysX order (for velocity reward, indexing joint_pos/joint_vel)
@@ -156,7 +151,7 @@ class _BimanualRewardBase(ManagerTermBase):
         """Find PhysX joint indices for given joint names. Returns None if empty."""
         if not joint_names:
             return None
-        ids = [asset.data.joint_names.index(n) for n in joint_names]
+        ids = [_lab.data(asset).joint_names.index(n) for n in joint_names]
         return torch.tensor(ids, device=asset.device)
 
     def _combine(self, rh_reward: torch.Tensor, lh_reward: torch.Tensor) -> torch.Tensor:
@@ -174,15 +169,23 @@ class _BimanualRewardBase(ManagerTermBase):
         if is_link7 and env is not None and side is not None:
             from dexengine.rl.tasks.mdp.observations.v2 import get_virtual_wrist_cached  # noqa: PLC0415
 
-            t_off = t_offset if t_offset is not None else (self._rh_wrist_t_offset if side == "right" else self._lh_wrist_t_offset)
-            r_off = r_offset if r_offset is not None else (self._rh_wrist_r_offset if side == "right" else self._lh_wrist_r_offset)
+            t_off = (
+                t_offset
+                if t_offset is not None
+                else (self._rh_wrist_t_offset if side == "right" else self._lh_wrist_t_offset)
+            )
+            r_off = (
+                r_offset
+                if r_offset is not None
+                else (self._rh_wrist_r_offset if side == "right" else self._lh_wrist_r_offset)
+            )
             vw_pos, vw_quat, _, _, _, _ = get_virtual_wrist_cached(env, side, asset, palm_body_id, r_off, t_off)
             return vw_pos - origins, vw_quat
 
-        from isaaclab.utils.math import quat_apply, quat_mul
+        from dexengine.rl.lab_math import quat_apply, quat_mul
 
-        pos = asset.data.body_link_pos_w[:, palm_body_id, :] - origins
-        quat = asset.data.body_link_quat_w[:, palm_body_id, :]
+        pos = _lab.data(asset).body_link_pos_w[:, palm_body_id, :] - origins
+        quat = _lab.body_quat(asset, palm_body_id)
         if is_link7:
             n = pos.shape[0]
             t_off = t_offset if t_offset is not None else self._wrist_t_offset
@@ -208,7 +211,7 @@ class _BimanualRewardBase(ManagerTermBase):
         """Compute fingertip tracking reward for a single hand side."""
         hand = env.scene[f"{side}_hand"]
         body_ids = self._rh_body_ids_list if side == "right" else self._lh_body_ids_list
-        cur = hand.data.body_link_pos_w[:, body_ids[body_idx], :] - origins
+        cur = _lab.data(hand).body_link_pos_w[:, body_ids[body_idx], :] - origins
         ref = ref_body[f"{side}_body_pos"][:, body_idx, :]
         dist = torch.norm(ref - cur, dim=-1)
         if contact_gated_hinge and hinge_threshold_m > 0.0:
@@ -258,7 +261,7 @@ class _BimanualRewardBase(ManagerTermBase):
             from dexengine.rl.tasks.mdp.rewards.contact_base import OBJ_SENSOR_NAMES  # noqa: PLC0415
 
             sensor = env.scene[OBJ_SENSOR_NAMES[side][TIP_FINGERS.index(finger)]]
-            force_xyz = sensor.data.net_forces_w[:, 0, :]
+            force_xyz = _lab.data(sensor).net_forces_w[:, 0, :]
             return torch.norm(force_xyz, dim=-1) > force_threshold
         sensor = env.scene[hc_key]
         cache_key = f"_contact_tip_ids_{side}"
@@ -271,7 +274,7 @@ class _BimanualRewardBase(ManagerTermBase):
                 raise ValueError(f"{side}_hand_contact has no body {missing} (sensor bodies {sensor.body_names})")
             setattr(self, cache_key, [sensor.body_names.index(n) for n in tip_names])
         tip_id = getattr(self, cache_key)[TIP_FINGERS.index(finger)]
-        force_xyz = sensor.data.net_forces_w[:, tip_id, :]
+        force_xyz = _lab.data(sensor).net_forces_w[:, tip_id, :]
         return torch.norm(force_xyz, dim=-1) > force_threshold
 
     def _body_group_reward(self, env: ManagerBasedEnv, body_indices: list[int], k: float) -> torch.Tensor:
@@ -289,7 +292,7 @@ class _BimanualRewardBase(ManagerTermBase):
         def _side_group(side: str) -> torch.Tensor:
             hand = env.scene[f"{side}_hand"]
             ids = rh_ids if side == "right" else lh_ids
-            cur = hand.data.body_link_pos_w[:, ids, :] - origins
+            cur = _lab.data(hand).body_link_pos_w[:, ids, :] - origins
             ref = ref_body[f"{side}_body_pos"][:, idx_t, :]
             return torch.exp(-k * torch.norm(ref - cur, dim=-1).mean(dim=-1))
 

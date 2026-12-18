@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-blue"></a>
-  <img alt="Isaac Lab 2.2, Isaac Sim 5.1" src="https://img.shields.io/badge/Isaac%20Lab-2.2%20%C2%B7%20Isaac%20Sim%205.1-76B900?logo=nvidia&logoColor=white">
+  <img alt="Isaac Lab 2.3 and 3.1" src="https://img.shields.io/badge/Isaac%20Lab-2.3%20%2F%203.1-76B900?logo=nvidia&logoColor=white">
   <img alt="Python 3.11 and 3.12" src="https://img.shields.io/badge/Python-3.11%20%C2%B7%203.12-3776AB?logo=python&logoColor=white">
 </p>
 
@@ -87,6 +87,10 @@ Stages 2–4 also need Isaac Lab; the MANO models and four shipped inputs are do
 | [Changelog](CHANGELOG.md) | every behaviour change, per version |
 
 ## What changed in v0.8
+
+Stages 3 and 4 can use Isaac Lab 3.1 with Isaac Sim 6.2 on PhysX. The original Lab 2.3 path
+remains available. See the [separate environment setup](docs/installation.md#stage-3-and-stage-4-on-isaac-lab-31).
+Track development on `main` and check out a version tag such as `v0.8` for a fixed revision.
 
 `v0.8` updates DexEngine from `v0.6` across Stage-4 throughput and reliability, multi-robot embodiment support, and
 real-world deployment scene augmentation ([full changelog](CHANGELOG.md)):

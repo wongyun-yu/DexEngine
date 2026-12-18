@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import torch
 
-import isaaclab.utils.math as math_utils
+from dexengine.rl import lab_api as _lab
+from dexengine.rl import lab_math as math_utils
 
 
 class ResidualTargetMixin:
@@ -216,8 +217,8 @@ class ResidualTargetMixin:
         else:
             link7_pos_w_t, link7_quat_w_t = inner._wrist_to_link7_batch(wrist_pos_w, wrist_quat_w)
 
-            root_pos_w = inner._asset.data.root_pos_w
-            root_quat_w = inner._asset.data.root_quat_w
+            root_pos_w = _lab.data(inner._asset).root_pos_w
+            root_quat_w = _lab.data(inner._asset).root_quat_w
             link7_pos_b, link7_quat_b = math_utils.subtract_frame_transforms(
                 root_pos_w, root_quat_w, link7_pos_w_t, link7_quat_w_t
             )
@@ -225,7 +226,7 @@ class ResidualTargetMixin:
             inner._ik_commands[:, :3] = link7_pos_b
             inner._ik_commands[:, 3:7] = link7_quat_b
             ee = inner._compute_ee_pose_in_root() if inner._ik_controller.cfg.use_relative_mode else (None, None)
-            inner._ik_controller.set_command(inner._ik_commands, ee[0], ee[1])
+            _lab.set_pose_command(inner._ik_controller, inner._ik_commands, *ee)
 
         # ============================================================
         # Fingers: base + residual*rs_finger (affine ManipTrans scaling, order-safe)
@@ -241,8 +242,8 @@ class ResidualTargetMixin:
         # the override releases permanently until the next reset.
         # ------------------------------------------------------------
         if self._pre_contact_enabled:
-            palm_pos_w = inner._asset.data.body_pos_w[:, inner._ee_body_idx]  # (N, 3)
-            obj_pos_w = self._env.scene[self._obj_scene_key].data.root_pos_w  # (N, 3)
+            palm_pos_w = _lab.data(inner._asset).body_pos_w[:, inner._ee_body_idx]  # (N, 3)
+            obj_pos_w = _lab.data(self._env.scene[self._obj_scene_key]).root_pos_w  # (N, 3)
             palm_to_obj = torch.norm(palm_pos_w - obj_pos_w, dim=-1)  # (N,)
 
             # Latch: still-active envs remain active only while palm is far

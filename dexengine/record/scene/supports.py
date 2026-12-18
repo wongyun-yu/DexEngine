@@ -21,6 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from dexengine.core.errors import InputMissingError
+from dexengine.rl import lab_api as _lab
 
 MARK = "[COLLECT_SUPPORT]"
 SHOWN = f"{MARK} supports shown "  # head of the support marker line (printed by show, required by log_problems)
@@ -74,12 +75,11 @@ def show(raw_env, desk: dict | None, shift_z: float = 0.0) -> dict:
             continue
         hk = float(rows["h"][0, k])  # pillar height: disc thickness · stand height (from desk top)
         want = [float(rows["x"][0, k]), float(rows["y"][0, k]), float(rows["top"][0, k]) - 0.5 * hk + shift_z]
-        got = (raw_env.scene[name].data.root_pos_w[0].detach().cpu().numpy().astype(float) - origin).tolist()
+        got = (_lab.data(raw_env.scene[name]).root_pos_w[0].detach().cpu().numpy().astype(float) - origin).tolist()
         err = max(abs(a - b) for a, b in zip(got, want, strict=True))
         if err > SUPPORT_POS_TOL_M:
             raise SystemExit(f"{MARK} disc {name} pose {got} != table centre + world shift {want} (error {err:.4f} m)")
-        path = raw_env.scene[name].cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0")
-        path = path.replace("env_.*", "env_0")
+        path = _lab.env_prim_path(raw_env.scene[name].cfg.prim_path)
         prim = stage.GetPrimAtPath(path)
         if not prim.IsValid():
             raise InputMissingError(f"{MARK} disc prim {path} missing")

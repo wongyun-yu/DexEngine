@@ -36,6 +36,7 @@ from dexengine.core.hands import (
     finger_velocity_applied,
 )
 from dexengine.core.hands import mirror_right_to_left as _to_left
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.scene import finger_plant
 from dexengine.robots.selection import USD_CACHE_DIR, assert_generation_coherent, combo_usd_path
 
@@ -243,7 +244,8 @@ def _combo_actuators_and_articulation(
             arm_extra["friction"] = arm_friction
             arm_extra["dynamic_friction"] = arm_friction
         actuators = {
-            f"{arm.name}_arm": ImplicitActuatorCfg(
+            f"{arm.name}_arm": _lab.implicit_actuator(
+                ImplicitActuatorCfg,
                 joint_names_expr=arm.joint_names_expr(),
                 velocity_limit_sim=arm.limit_map("velocity"),
                 effort_limit_sim=arm.limit_map("effort"),
@@ -253,7 +255,8 @@ def _combo_actuators_and_articulation(
             ),
         }
     if arm.head_joint_names:
-        actuators[f"{arm.name}_head"] = ImplicitActuatorCfg(
+        actuators[f"{arm.name}_head"] = _lab.implicit_actuator(
+            ImplicitActuatorCfg,
             joint_names_expr=list(arm.head_joint_names),
             effort_limit_sim=arm.head_drive.effort_limit,
             velocity_limit_sim=arm.head_drive.velocity_limit,
@@ -293,7 +296,8 @@ def _floating_hand_joints(ImplicitActuatorCfg, hand, usd_path):
         # virtual joints (gains = WRIST_GAINS)
         usd_path = str(_fh.mode_canon_path(usd_path))
         _vg = _fh.vj_actuator_gains()
-        actuators["floating_wrist_vj"] = ImplicitActuatorCfg(
+        actuators["floating_wrist_vj"] = _lab.implicit_actuator(
+            ImplicitActuatorCfg,
             joint_names_expr=_fh.vj_joint_names("right") + _fh.vj_joint_names("left"),
             stiffness=_vg["stiffness"],
             damping=_vg["damping"],
@@ -385,7 +389,8 @@ def _finger_effort_cap(
         + (f" joint friction={_span(_friction_args['friction'])} N·m" if _friction_args else ""),
         flush=True,
     )
-    actuators[finger_actuator_key(hand.name)] = ImplicitActuatorCfg(
+    actuators[finger_actuator_key(hand.name)] = _lab.implicit_actuator(
+        ImplicitActuatorCfg,
         joint_names_expr=finger_joints,
         # Finger gains are the HAND's (HandSpec requires them — no shared finger gain to fall back to).
         stiffness=_mirror_keys(hand.finger_kp),
@@ -397,7 +402,8 @@ def _finger_effort_cap(
     )
     if hand.coupled_joint_names_right:
         coupled_joints = list(hand.coupled_joint_names_right) + [_to_left(n) for n in hand.coupled_joint_names_right]
-        actuators[f"{hand.name}_mimic"] = ImplicitActuatorCfg(
+        actuators[f"{hand.name}_mimic"] = _lab.implicit_actuator(
+            ImplicitActuatorCfg,
             joint_names_expr=coupled_joints,
             stiffness=mimic_kp,
             damping=mimic_kd,

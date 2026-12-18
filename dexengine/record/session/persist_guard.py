@@ -26,9 +26,10 @@ OWNER_POLL_S = 5
 class WorkerMemory:
     """Track one Kit lifetime, including the transition from visibility probes to real captures."""
 
-    def __init__(self, cap: int, growth: float):
+    def __init__(self, cap: int, growth: float, *, reserve: int = 0):
         self.cap = cap
         self.growth = growth
+        self.reserve = reserve
         self.baseline = 0
         self.captured = False
 
@@ -41,7 +42,10 @@ class WorkerMemory:
             # the absolute watchdog is enabled. Later probe or capture jobs never raise it again.
             self.baseline = rss
         self.captured |= capture
-        return rss > self.baseline * self.growth
+        # Finish an already verified capture before rotating. A hard kill
+        # during the next scene loses the whole in-progress look group.
+        low_headroom = capture and self.cap > 0 and self.reserve > 0 and self.cap - rss < self.reserve
+        return low_headroom or rss > self.baseline * self.growth
 
 
 def _reaper(sh: str) -> subprocess.Popen:

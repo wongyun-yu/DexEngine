@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
@@ -145,7 +147,7 @@ class RewardEefRot(_BimanualRewardBase):
         def _joint_rot(asset, ids, ref_key):
             if ids is None:
                 return torch.ones(N, device=env.device)
-            err = torch.sum(torch.abs(ref_state[ref_key][:, ids] - asset.data.joint_pos[:, ids]), dim=-1)
+            err = torch.sum(torch.abs(ref_state[ref_key][:, ids] - _lab.data(asset).joint_pos[:, ids]), dim=-1)
             return torch.exp(-k * err)
 
         if self._side == "right":

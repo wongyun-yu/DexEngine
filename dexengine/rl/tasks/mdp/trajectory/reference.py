@@ -548,7 +548,7 @@ class ReferenceStateMixin:
         self, state: dict[str, torch.Tensor], n_clips: int, T: int, dev: torch.device
     ) -> dict[str, torch.Tensor]:
         """Precompute per-(clip, frame) 50 Hz object linear velocity and angular velocities (axis-angle)."""
-        from isaaclab.utils.math import axis_angle_from_quat, quat_conjugate, quat_mul
+        from dexengine.rl.lab_math import axis_angle_from_quat, quat_conjugate, quat_mul
 
         clip_lens = self._loader.get_clip_lengths(torch.arange(n_clips, device=dev))
         f_cur = torch.arange(T, device=dev).unsqueeze(0).expand(n_clips, T)

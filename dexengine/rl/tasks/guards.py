@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 #: (A) speed threshold, shared by linear (m/s), angular (rad/s) and joint speeds (rad/s or m/s)
 ABSURD_VEL = 1.0e3
 #: (A) distance threshold (m) between the object root and the env origin
@@ -41,7 +43,7 @@ def absurd(obj, env_origins: torch.Tensor) -> torch.Tensor:
     """(num_envs,) bool: absurd state of the articulated object obj.
 
     NaN compares False (the caller counts non-finite states separately)."""
-    d = obj.data
+    d = _lab.data(obj)
     pos = d.root_state_w[:, :3] - env_origins
     return (
         (d.root_lin_vel_w.norm(dim=-1) > ABSURD_VEL)

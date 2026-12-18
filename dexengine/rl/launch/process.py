@@ -125,7 +125,7 @@ def isaaclab_dir(root: Path) -> Path:
             return c.resolve()
     raise RecipeError(
         "Isaac Lab not found — set ISAACLAB_DIR=<Isaac Lab checkout>. Expected layout: "
-        "$ISAACLAB_DIR/isaaclab.sh and an executable $ISAACLAB_DIR/env_isaaclab/bin/python (the "
+        "isaaclab.sh (Lab 2.3) or VERSION (Lab 3.1) and an executable $ISAACLAB_DIR/env_isaaclab/bin/python (the "
         "Isaac Lab venv). Unset, only a sibling ../IsaacLab is searched (of the code tree, the cwd, "
         f"the data root, the main checkout; looked at {[str(c) for c in cands]})"
     )
@@ -288,6 +288,14 @@ def child_environ(launch: Launch, root: Path) -> dict:
     return env
 
 
+def launcher_args(lab: Path) -> list[str]:
+    """Lab 3.1 uses its Python entry point directly."""
+    script = lab / "isaaclab.sh"
+    if not script.exists() and (lab / "VERSION").is_file() and (lab / "VERSION").read_text().startswith("3.1."):
+        return [str(lab / "env_isaaclab/bin/python")]
+    return [str(script), "-p"]
+
+
 def start(launch: Launch, root: Path, dry_run: bool) -> int:
     """Run the trainer to completion (stdout and stderr into its log) and return its exit code; a dry run writes
     the dump into the log and returns the result of the process's preflight (`preflight`), or 0 when the launch asks
@@ -320,7 +328,7 @@ def start(launch: Launch, root: Path, dry_run: bool) -> int:
         cpus, src = aff
         print(f"{_ca.MARK} GPU{gpu} pinned to CPUs {_ca.format_cpulist(cpus)} ({len(cpus)} cores, {src})", flush=True)
         preexec = lambda: _ca.apply_affinity(cpus)  # noqa: E731
-    cmd = [str(isaaclab_dir(root) / "isaaclab.sh"), "-p", *launch.argv]
+    cmd = [*launcher_args(isaaclab_dir(root)), *launch.argv]
     print(f"[launch {time.strftime('%T')}] {launch.argv[0]} exp -> {launch.log}", flush=True)
     kw = {"preexec_fn": preexec} if preexec is not None else {}
     with open(launch.log, "wb") as f:
@@ -384,7 +392,9 @@ def preflight(launch: Launch, root: Path) -> int:
     lab = isaaclab_dir(root)
     one = {"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
     env = {**child_environ(launch, root), **one, "CUDA_VISIBLE_DEVICES": "", "ISAACLAB_PATH": str(lab), PF.ENV: "1"}
-    cmd = [wrapper_python(env), *launch.argv]
+    launcher = launcher_args(lab)
+    python = launcher[0] if len(launcher) == 1 else wrapper_python(env)
+    cmd = [python, *launch.argv]
     with open(out, "wb") as f:
         p = subprocess.Popen(
             cmd,

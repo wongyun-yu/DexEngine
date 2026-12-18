@@ -19,6 +19,7 @@ import time
 
 from isaaclab.scene import InteractiveScene
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 from dexengine.rl.tasks.scene.all_obj_collision import author_all_obj_collision
 from dexengine.rl.tasks.scene.collision_extra_slots import author_extra_collision
@@ -33,8 +34,21 @@ class PostSpawnHookScene(InteractiveScene):
     hooks: list = []  # [(callable(scene), label)]
     AUTHORS_ROBOT_OFF_GROUPS = True  # filter_collisions below authors the planned robot-off groups (collision_groups)
 
+    def _collect_asset_cfgs(self):
+        # Lab 3.1 calls this before it enters ReplicateSession.
+        from dexengine.rl.tasks.scene.clip_clones import clip_plan
+
+        cfgs, worlds, weights = super()._collect_asset_cfgs()
+        if worlds is not None:
+            raise ValueError("DexEngine supplies its own ordered clip plan")
+        return clip_plan(self, cfgs)
+
     def _add_entities_from_cfg(self):
         super()._add_entities_from_cfg()
+        if not _lab.LAB3:
+            self._author_filters()
+
+    def _author_filters(self):
         for fn, label in list(type(self).hooks):
             t0 = time.time()
             fn(self)
@@ -48,6 +62,11 @@ class PostSpawnHookScene(InteractiveScene):
         from dexengine.rl.tasks.scene import collision_split_off as SG
         from dexengine.rl.tasks.scene.collision_groups import author_pending
 
+        # In Lab 3.1 the clone session exits after _add_entities_from_cfg.
+        # This is the first point with all envs materialized and PhysX still stopped.
+        if _lab.LAB3 and not getattr(self, "_dex_filters_authored", False):
+            self._author_filters()
+            self._dex_filters_authored = True
         super().filter_collisions(global_prim_paths)
         t0 = time.time()
         if author_pending(self) is not None:

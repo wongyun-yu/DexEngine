@@ -23,7 +23,15 @@ from dexengine.record.rollout import recorder as REC
 
 ROOT = Path(__file__).resolve().parents[2]
 # entry session = render side
+_LAB_FILES = (
+    "dexengine/rl/lab_api.py",
+    "dexengine/rl/lab_version.py",
+    "dexengine/rl/lab_contact.py",
+    "dexengine/rl/lab_math.py",
+    "dexengine/rl/tasks/scene/clip_clones.py",
+)
 CODE_FILES = (
+    *_LAB_FILES,
     "dexengine/record/rollout/recorder.py",
     "dexengine/record/rollout/oracle_gate.py",
     "dexengine/record/session/runner.py",
@@ -41,6 +49,7 @@ CODE_FILES = (
 )
 # stage-2 cache fingerprint
 RENDER_CODE_FILES = (
+    *_LAB_FILES,
     "dexengine/record/render/episode.py",
     "dexengine/record/render/episode_frames.py",
     "dexengine/record/render/batch_scene.py",
@@ -164,11 +173,30 @@ def code_fingerprint(root: Path = ROOT, files: tuple[str, ...] = CODE_FILES) -> 
     return h.hexdigest()[:16]
 
 
+# RTX keeps history between frames. Session boundaries and the temporal batch
+# size therefore belong to the render key, even with an identical look plan.
+_SESSION_DEFAULTS = {
+    "V05_REUSE_ALLOW": "1",
+    "V05_FUSE_CHOOSE_D": "1",
+    "V05_FUSE_MEASURE_D": "1",
+    "V05_CACHE_SINGLE_SESSION": "1",
+    "V05_DRAW_BEFORE_MEASURE": "0",
+    "V05_GROUP_LOOK_D": "1",
+    "V05_GROUP_RANDOM_PER_TRAJ": "1",
+    "V05_GROUP_ALL_RANDOM": "1",
+}
+
+
+def session_enabled(name: str) -> bool:
+    return os.environ.get(name, _SESSION_DEFAULTS[name]) == "1"
+
+
 def render_fingerprint(tree: Path) -> str:
-    """Stage-2 fingerprint = render code bytes + the tail of switches that change the render outputs
-    (chain.render_tag; off = no tail). The desk adds no tail: one desk (Willow) for every scene — the old Willow
-    fingerprint form (render_unify removed the box desk's +desk_box_ tail)."""
-    return code_fingerprint(tree, RENDER_CODE_FILES) + CANON.render_tag() + PM.tag()
+    """Render code and the settings that affect camera history and visible content."""
+    settings = {key: session_enabled(key) for key in _SESSION_DEFAULTS}
+    settings["V05_BATCH_ENVS"] = os.environ.get("V05_BATCH_ENVS", "auto").strip().lower()
+    digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
+    return code_fingerprint(tree, RENDER_CODE_FILES) + CANON.render_tag() + PM.tag() + "+sessions_" + digest
 
 
 def cache_key(tree_clips: list[str], ckpt_sha: str, rollouts: int, code_fp: str, partner: bool = False) -> str:

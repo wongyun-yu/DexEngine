@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 MARK = "[EXTRA_CARRY]"
 
 
@@ -104,7 +106,7 @@ class CarryState:
         pc, qc = pos.clone(), quat.clone()
         mi, si = self.main[ci], self.slot[ci]  # (n, K)
         for j, ent in enumerate(self.mains):
-            d = env.scene[ent].data
+            d = _lab.data(env.scene[ent])
             m = mi == j
             pc = torch.where(m[..., None], d.root_pos_w[ids][:, None, :].expand(n, K, 3), pc)
             qc = torch.where(m[..., None], d.root_quat_w[ids][:, None, :].expand(n, K, 4), qc)

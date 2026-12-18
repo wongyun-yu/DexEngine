@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 
 from dexengine.core.errors import InputMissingError
 from dexengine.record.render.body_geom import box_sdist, desk_box, mesh_points
+from dexengine.rl import lab_api as _lab
 
 MARK = "[COLLECT_BODY]"
 CONST_TOL_M = 1e-6  # root z constant within the episode · equal between sides
@@ -235,7 +236,7 @@ def link_delta(ch: dict, d: dict, link: str):
 
 # ───────────────────────── render session (Kit) ─────────────────────────
 def _root_path(b) -> str:
-    return b.asset.cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0").replace("env_.*", "env_0")
+    return _lab.env_prim_path(b.asset.cfg.prim_path)
 
 
 def plan(raw_env, binds, st, aerial: bool) -> dict:
@@ -246,7 +247,7 @@ def plan(raw_env, binds, st, aerial: bool) -> dict:
     dzs = []
     for b in robots:
         rz = np.asarray(st[:, b.root_cols.start + 2], float)
-        d0 = float(b.asset.data.default_root_state[0, 2])
+        d0 = float(_lab.data(b.asset).default_root_state[0, 2])
         if float(rz.max() - rz.min()) > CONST_TOL_M:
             raise SystemExit(f"{MARK} {b.name} root z changes within the episode ({rz.min():.6f}…{rz.max():.6f})")
         dzs.append(float(rz[0]) - d0)
@@ -285,14 +286,14 @@ def check_relative(raw_env, binds, st, sh, write_states) -> float:
             for b in binds:
                 b.asset.update(1e-6)
                 pts.append(
-                    (b.asset.data.body_pos_w[0] if b.kind == "artic" else b.asset.data.root_pos_w[0:1])
+                    (_lab.data(b.asset).body_pos_w[0] if b.kind == "artic" else _lab.data(b.asset).root_pos_w[0:1])
                     .detach()
                     .cpu()
                     .numpy()
                     .astype(float)
                 )
             P = np.concatenate(pts)
-            rel.append(P - robot.asset.data.root_pos_w[0].detach().cpu().numpy().astype(float))
+            rel.append(P - _lab.data(robot.asset).root_pos_w[0].detach().cpu().numpy().astype(float))
         worst = max(worst, float(np.abs(rel[1] - rel[0]).max()))
     if worst > REL_TOL_M:
         raise SystemExit(
@@ -386,7 +387,7 @@ def body_boxes(raw_env, binds, body: dict) -> dict:
     import omni.usd
     from pxr import UsdGeom
 
-    import isaaclab.utils.math as mu
+    from dexengine.rl import lab_math as mu
 
     stage = omni.usd.get_context().get_stage()
     ch = body.get("_chain") or chain()
@@ -397,8 +398,8 @@ def body_boxes(raw_env, binds, body: dict) -> dict:
     a = own[0].asset
     a.update(1e-6)
     R = np.eye(4)
-    R[:3, :3] = mu.matrix_from_quat(a.data.root_quat_w[0:1])[0].detach().cpu().numpy().astype(float)
-    R[:3, 3] = (a.data.root_pos_w[0] - raw_env.scene.env_origins[0]).detach().cpu().numpy().astype(float)
+    R[:3, :3] = mu.matrix_from_quat(_lab.data(a).root_quat_w[0:1])[0].detach().cpu().numpy().astype(float)
+    R[:3, 3] = (_lab.data(a).root_pos_w[0] - raw_env.scene.env_origins[0]).detach().cpu().numpy().astype(float)
     d = None
     if body["method"] == "torso":
         d = deltas(ch, body["_sol"]["q"], body["_sol"]["base_dx"], body["root_z_offset_m"])

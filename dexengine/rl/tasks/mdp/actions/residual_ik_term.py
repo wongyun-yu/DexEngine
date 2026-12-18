@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import isaaclab.utils.math as math_utils
 from isaaclab.managers.action_manager import ActionTerm
 
+from dexengine.rl import lab_math as math_utils
 from dexengine.rl.tasks import env_flags, hooks
 from dexengine.rl.tasks.mdp.actions import arm_plant
 from dexengine.rl.tasks.mdp.actions.arm_ik import (

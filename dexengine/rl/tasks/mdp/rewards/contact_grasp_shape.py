@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.mdp.rewards.contact_base import surf_pts_and_clips_for, tip_to_surface_dist
 from dexengine.rl.tasks.mdp.rewards.contact_grasp import grasp_centroid_world, safe_normalize
 from dexengine.rl.tasks.mdp.rewards.contact_match import ContactMatchBase
@@ -126,7 +127,7 @@ class RewardPreGraspOrient(ContactMatchBase):
         hand = env.scene[self._hand_key]
         if self._palm_id is None:
             self._palm_id = resolve_palm_body_id(hand, self._side)
-        palm = hand.data.body_link_pos_w[:, self._palm_id, :]  # (N,3)
+        palm = _lab.data(hand).body_link_pos_w[:, self._palm_id, :]  # (N,3)
         tips = self._tip_positions_w(env)  # (N,5,3) tip SITES
         open_dir = safe_normalize(tips.mean(dim=1) - palm)  # (N,3)
         to_obj = safe_normalize(grasp_centroid_world(self, env) - palm)

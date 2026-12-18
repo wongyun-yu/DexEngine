@@ -13,6 +13,7 @@ import torch
 
 from isaaclab.assets import Articulation
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.mdp.trajectory.bodies import BodyPositionMixin
 from dexengine.rl.tasks.mdp.trajectory.bodies_load import BodyLoadMixin
 from dexengine.rl.tasks.mdp.trajectory.clock import ClipClockMixin
@@ -126,13 +127,15 @@ class TrajectoryManager(WristPoseMixin, BodyPositionMixin, BodyLoadMixin, ClipCl
             ]
         for order, convention in _candidates:
             try:
-                self._right_perm, self._right_hand_ids = self._build_permutation(right_hand.data.joint_names, order)
+                self._right_perm, self._right_hand_ids = self._build_permutation(
+                    _lab.data(right_hand).joint_names, order
+                )
                 self._joint_convention = convention
                 break
             except ValueError:
                 continue
         else:
-            raise ValueError(f"Cannot match joints. PhysX has: {right_hand.data.joint_names}")
+            raise ValueError(f"Cannot match joints. PhysX has: {_lab.data(right_hand).joint_names}")
 
         if self._joint_convention.endswith("_fingers"):
             self._fingers_only = True
@@ -156,7 +159,7 @@ class TrajectoryManager(WristPoseMixin, BodyPositionMixin, BodyLoadMixin, ClipCl
         }
         try:
             self._left_perm, self._left_hand_ids = self._build_permutation(
-                left_hand.data.joint_names, left_orders[self._joint_convention]
+                _lab.data(left_hand).joint_names, left_orders[self._joint_convention]
             )
         except ValueError:
             # Mixed-hand robot (right and left hands differ): retry the
@@ -167,7 +170,9 @@ class TrajectoryManager(WristPoseMixin, BodyPositionMixin, BodyLoadMixin, ClipCl
             self._left_perm = None
             for _order in (DATASET_LEFT_JOINT_ORDER, SHARPA_LEFT_JOINT_ORDER, SHARPA_LEFT_FINGER_ORDER):
                 try:
-                    self._left_perm, self._left_hand_ids = self._build_permutation(left_hand.data.joint_names, _order)
+                    self._left_perm, self._left_hand_ids = self._build_permutation(
+                        _lab.data(left_hand).joint_names, _order
+                    )
                     self._left_ref_zero = True
                     print(
                         "[TrajectoryManager] Left hand embodiment differs from "
@@ -185,7 +190,7 @@ class TrajectoryManager(WristPoseMixin, BodyPositionMixin, BodyLoadMixin, ClipCl
         print(f"[TrajectoryManager] Left perm: {self._left_perm.tolist()}")
 
         # Load body positions and build body name permutations (Rule 4: runtime)
-        self._load_body_positions(cfg.data_dir, right_hand.data.body_names, left_hand.data.body_names)
+        self._load_body_positions(cfg.data_dir, _lab.data(right_hand).body_names, _lab.data(left_hand).body_names)
 
         # Left-hand reference validity (False = zero the left ref qpos; set
         # above when the left hand embodiment differs from the dataset hand).
@@ -275,7 +280,7 @@ class TrajectoryManager(WristPoseMixin, BodyPositionMixin, BodyLoadMixin, ClipCl
             self._base_root_quat = torch.tensor(ROOT_QUAT_WXYZ.tolist(), device=self.device, dtype=torch.float32)
 
         if self._rotate:
-            from isaaclab.utils.math import quat_mul as _quat_mul
+            from dexengine.rl.lab_math import quat_mul as _quat_mul
 
             # Rz(-90°) quaternion in wxyz
             rz_m90_wxyz = torch.tensor([0.7071068, 0.0, 0.0, -0.7071068], device=self.device)

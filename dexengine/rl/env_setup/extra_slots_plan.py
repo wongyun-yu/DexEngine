@@ -76,6 +76,7 @@ def _plan_clip_key(tree: str, ti_path: str) -> tuple | None:
         os.environ.get("DEXENGINE_MAIN_ROOT", ""),
         os.environ.get("DEXENGINE_OVERLAY_MANIFEST", ""),
         id(_xs.slot_rows),
+        id(_xs.slot_rows_of),
         id(_xs.clip_rows),
         id(_xs.held_intervals),
         id(_oh.usd_file),
@@ -112,8 +113,11 @@ def _plan_clip(plan: SlotPlan, tree: str, q: str) -> str:
         ti = json.load(f)
     dset = str(ti.get("dataset_name") or "")
     plan.dsets.add(dset)
-    slots, out = _xs.slot_rows(tree, ti)  # above K_MAX fails here; shares outside the slots are counted
-    _split_static_extras(plan, out, ti, tree, q)
+    # Classification reads trajectories and measures contact against the scene.
+    # Share the result between slot selection and ledger checks within this call.
+    clip_rows = _xs.clip_rows(tree, ti)
+    slots, out = _xs.slot_rows_of(tree, clip_rows)
+    _split_static_extras(plan, out, clip_rows, q)
     rows = [_slot_row(tree, ti, q, r) for r in slots]
     plan.rows.append(rows)
     # ledger signature rows: a placement variant's are its source's (the classification is the source's; a brushed
@@ -160,18 +164,17 @@ def _slot_row(tree: str, ti: dict, q: str, r: dict) -> dict:
     return dict(r, usd=usd, held=held, shape=_cs.row_shape(str(ti["dataset_name"]), r))
 
 
-def _split_static_extras(plan: SlotPlan, out: dict, ti: dict, tree: str, q: str) -> None:
+def _split_static_extras(plan: SlotPlan, out: dict, rows: list[dict], q: str) -> None:
     """Extras the rule splits on (static, never touched by a hand: receivers, visual only, hand-touched receivers),
     read by the old-ledger comparison; the brushed static extras the placement rule dropped; the outside-slot shares."""
-    _cr = _xs.clip_rows(tree, ti)
     plan.sensitive[q] = sum(
         1
-        for r in _cr
+        for r in rows
         if r["cls"] == _xs.VISUAL_ONLY
         or (r["cls"] == _xs.STATIC_SPAWN and r["why"] == _xs.RECEIVER)
         or _xs.hand_receiver(r)
     )
-    if _gone := _pr.spawn_dropped(_cr):  # brushed static extras the placement rule dropped from this clip's scene
+    if _gone := _pr.spawn_dropped(rows):  # brushed static extras the placement rule dropped from this clip's scene
         plan.dropped[q] = _gone
     for c, names in out.items():
         plan.routed[c] += len(names)

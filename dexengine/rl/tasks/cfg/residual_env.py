@@ -12,6 +12,7 @@ from dexengine.core.desk import apply_desk_top as _apply_desk_top
 from dexengine.core.desk import desk_size_mark as _desk_size_mark
 from dexengine.core.desk import desk_top as _desk_top
 from dexengine.core.desk import run_dataset as _desk_run_dataset
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 from dexengine.rl.tasks.cfg.residual import physx_shift
 from dexengine.rl.tasks.scene import split_artic as _split_artic
@@ -61,6 +62,7 @@ def _residual_env_cfg(
             # run dataset's top statement (dexengine.core.desk.desk_top, the function the judge and bake read); the env
             # checks it against the measurement (dexengine.rl.tasks.scene.desk_check).
             _desk_msg = _apply_desk_top(self.scene, _desk_top())
+            _lab.adapt_willow_scale(self.scene)
             print(_desk_size_mark(_desk_run_dataset()), flush=True)
 
             # ContactSensorCfg does NOT enable contact reporting — it REQUIRES it
@@ -100,8 +102,8 @@ def _residual_env_post_init_collisions(self, left_present, max_depenetration_vel
         self.scene.robot.spawn.articulation_props.enabled_self_collisions = True
         # Buffer exponent = the same read as the effective block (physx_shift).
         _shift_bi = physx_shift()
-        self.sim.physx.gpu_temp_buffer_capacity = 2 ** (26 - _shift_bi)
-        self.sim.physx.gpu_max_rigid_patch_count = 2 ** (24 - _shift_bi)
+        _lab.physx(self.sim).gpu_temp_buffer_capacity = 2 ** (26 - _shift_bi)
+        _lab.physx(self.sim).gpu_max_rigid_patch_count = 2 ** (24 - _shift_bi)
         print(
             "[ArmResidual __post_init__] left_present (bimanual): "
             "enabled_self_collisions=True (+ cross-hand-only FilteredPairs via "
@@ -136,7 +138,7 @@ def _residual_env_post_init_collisions(self, left_present, max_depenetration_vel
             # to the reference object pose each reset (~0.768 m, on the 0.76 m desk).
             init_state=RigidObjectCfg.InitialStateCfg(
                 pos=(0.0, 0.0, 0.768),
-                rot=(1.0, 0.0, 0.0, 0.0),
+                rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0)),
             ),
         )
 
@@ -152,11 +154,11 @@ def _residual_env_post_init_physx(self):
     # warns explicitly on overflow, so a measured reduction is safe. Canonical 2 = VRAM 30.9 -> 19.3 GB
     # (32 clips) and 20.4 GB (256 clips), 0 overflows measured.
     _shift = physx_shift()
-    self.sim.physx.gpu_found_lost_pairs_capacity = 2 ** (26 - _shift)
-    self.sim.physx.gpu_found_lost_aggregate_pairs_capacity = 2 ** (26 - _shift)
-    self.sim.physx.gpu_total_aggregate_pairs_capacity = 2 ** (26 - _shift)
-    self.sim.physx.gpu_max_rigid_contact_count = 2 ** (27 - _shift)
-    self.sim.physx.gpu_max_rigid_patch_count = 2 ** (23 - _shift)
+    _lab.physx(self.sim).gpu_found_lost_pairs_capacity = 2 ** (26 - _shift)
+    _lab.physx(self.sim).gpu_found_lost_aggregate_pairs_capacity = 2 ** (26 - _shift)
+    _lab.physx(self.sim).gpu_total_aggregate_pairs_capacity = 2 ** (26 - _shift)
+    _lab.physx(self.sim).gpu_max_rigid_contact_count = 2 ** (27 - _shift)
+    _lab.physx(self.sim).gpu_max_rigid_patch_count = 2 ** (23 - _shift)
     # Memory knobs set in the process environment (unset = the
     # values above). DEXENGINE_PHYSX_CONTACT_CAP_LOG2 / DEXENGINE_PHYSX_PATCH_CAP_LOG2 set the contact /
     # patch stream caps as powers of two; past a cap PhysX reports a buffer overflow and drops the extra
@@ -167,9 +169,9 @@ def _residual_env_post_init_physx(self):
     _cap_p = env_flags.get("DEXENGINE_PHYSX_PATCH_CAP_LOG2")
     _cap_auto = env_flags.get("DEXENGINE_PHYSX_CAP_AUTO") == "1"
     if _cap_c:
-        self.sim.physx.gpu_max_rigid_contact_count = 2 ** int(_cap_c)
+        _lab.physx(self.sim).gpu_max_rigid_contact_count = 2 ** int(_cap_c)
     if _cap_p:
-        self.sim.physx.gpu_max_rigid_patch_count = 2 ** int(_cap_p)
+        _lab.physx(self.sim).gpu_max_rigid_patch_count = 2 ** int(_cap_p)
     if _cap_c or _cap_p:
         print(
             f"[PhysX caps] override: contact=2^{int(_cap_c) if _cap_c else 27 - _shift} "
@@ -185,8 +187,8 @@ def _residual_env_post_init_physx(self):
         except Exception:  # noqa: BLE001 — torch raises AssertionError or RuntimeError without a GPU; unknown VRAM reads 0
             _vram_gb = 0.0
         _cc, _pp = (23, 20) if _vram_gb >= 40 else (22, 19)
-        self.sim.physx.gpu_max_rigid_contact_count = 2**_cc
-        self.sim.physx.gpu_max_rigid_patch_count = 2**_pp
+        _lab.physx(self.sim).gpu_max_rigid_contact_count = 2**_cc
+        _lab.physx(self.sim).gpu_max_rigid_patch_count = 2**_pp
         print(f"[PhysX caps] auto: VRAM={_vram_gb:.0f}G → contact=2^{_cc} patch=2^{_pp}", flush=True)
     self._physx_cap_overrides = (bool(_cap_c) or _auto_applied, bool(_cap_p) or _auto_applied)
     if _shift:

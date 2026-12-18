@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import isaaclab.utils.math as math_utils
+from dexengine.rl import lab_api as _lab
+from dexengine.rl import lab_math as math_utils
 
 if TYPE_CHECKING:
     pass
@@ -44,7 +45,7 @@ class ResidualStateMixin:
                 raise RuntimeError(f"[EFFORT_ANNEAL] {n}: {len(hit)} hardware cap regexes match (must be one)")
             return hit[0]
 
-        phys = inner._asset.data.joint_effort_limits[0, ids].clone()
+        phys = _lab.data(inner._asset).joint_effort_limits[0, ids].clone()
         start = torch.full_like(phys, float(build))
         end = torch.tensor([_cap(n) for n in names], device=phys.device, dtype=phys.dtype)
         if not bool((start > end).all()):
@@ -183,9 +184,9 @@ class ResidualStateMixin:
             )
         robot = self._inner._asset
         arm_ids = self._inner._arm_joint_ids
-        q = robot.data.joint_pos[:, arm_ids]
-        qd = robot.data.joint_vel[:, arm_ids]
-        q_cmd = robot.data.joint_pos_target[:, arm_ids]
+        q = _lab.data(robot).joint_pos[:, arm_ids]
+        qd = _lab.data(robot).joint_vel[:, arm_ids]
+        q_cmd = _lab.data(robot).joint_pos_target[:, arm_ids]
         tm = self._traj_mgr
         elen = self._env.episode_length_buf
         f = tm.side_abs_frames(side, elen, clamp=True) if hasattr(tm, "side_abs_frames") else tm._abs_frames(elen)
@@ -213,8 +214,8 @@ class ResidualStateMixin:
         ):
             return torch.zeros(N, 2 * self._nw, device=self.device)
         robot = self._inner._asset
-        q = robot.data.joint_pos[:, ids]
-        qd = robot.data.joint_vel[:, ids]
+        q = _lab.data(robot).joint_pos[:, ids]
+        qd = _lab.data(robot).joint_vel[:, ids]
         return torch.cat([q - self._arm_ref_q(self._env.episode_length_buf), qd], dim=-1)
 
     def _park_still(self, *refs: torch.Tensor) -> tuple:
@@ -244,8 +245,8 @@ class ResidualStateMixin:
     def _virtual_wrist_w(self) -> tuple[torch.Tensor, torch.Tensor]:
         """World pose of the actual virtual wrist (link7 + wrist offset) (pos (N,3), quat wxyz (N,4))."""
         inner = self._inner
-        link7_pos_w = inner._asset.data.body_pos_w[:, inner._ee_body_idx]
-        link7_quat_w = inner._asset.data.body_quat_w[:, inner._ee_body_idx]
+        link7_pos_w = _lab.data(inner._asset).body_pos_w[:, inner._ee_body_idx]
+        link7_quat_w = _lab.body_quat(inner._asset, inner._ee_body_idx, link=False)
         N = link7_pos_w.shape[0]
         r_offset = inner._r_offset_fwd_wxyz.unsqueeze(0).expand(N, -1)
         link7_rot = math_utils.matrix_from_quat(link7_quat_w)
@@ -304,10 +305,20 @@ class ResidualStateMixin:
             # Identified compliant arm plant: solve clamped open-loop kinematic IK from q_ref(t + lookahead) rather
             # than 1-step DLS linearized at the lagging physical joint state q_actual (which blows up OOB/singularity
             # errors under 150-350 ms impedance lag).
-            self._inner.apply_actions(kin_ik=(plant.model[self._side_rb], self._kinematic_ik_seed()))
+            model = plant.model[self._side_rb]
+            inner = self._inner
+            if getattr(inner, "_held_ik_model", None) is model:
+                # Only the open-loop solver with a fixed reference seed can
+                # reuse the solution. Still write targets on every substep.
+                inner._asset.set_joint_position_target(inner._prev_arm_targets, joint_ids=inner._arm_joint_ids)
+                inner._apply_fingers(inner._prev_arm_targets)
+            else:
+                inner.apply_actions(kin_ik=(model, self._kinematic_ik_seed()))
         elif lead_dq is not None:
+            self._inner._held_ik_model = None
             self._inner.apply_actions(lead_dq=lead_dq)
         else:
+            self._inner._held_ik_model = None
             self._inner.apply_actions()
         if self._arm_joint_res and self._arm_q_target is not None:  # arm joint target replaces the IK solution
             self._inner._asset.set_joint_position_target(
@@ -321,6 +332,7 @@ class ResidualStateMixin:
         """Reset action buffers and delegate to inner action term."""
         self._arm_plant_obs_reset_seen = True
         # Reset inner action term (handles arm targets, finger targets)
+        self._inner._held_ik_model = None
         self._inner.reset(env_ids)
         if getattr(self, "_arm_plant", None) is not None:  # identified arm plant: reference at the reset target
             self._arm_plant.reset(self._inner._asset, env_ids)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 
 from dexengine.record.looks import look_d as LOOK
+from dexengine.rl import lab_api as _lab
 
 BATCH_MARK = "[BATCH_RENDER]"
 MIN_ENV_SPACING_M = 12.0  # 6 m room width + 6 m clearance guarantees zero inter-room bleed
@@ -274,7 +275,7 @@ def mirror_torso_and_desk(raw_env, binds, body: dict) -> None:
     if ds_plan and "desk" not in ds_plan:
         d0 = raw_env.cfg.scene.desk.prim_path
         for i in range(1, k):
-            dp = d0.replace("{ENV_REGEX_NS}", f"/World/envs/env_{i}").replace("env_.*", f"env_{i}")
+            dp = _lab.env_prim_path(d0, i)
             root = stage.GetPrimAtPath(dp)
             if root.IsValid():
                 DS.stretch_prim(root, ds_plan)
@@ -302,9 +303,9 @@ def mirror_traj_overlays(raw_env, supports: dict, extras: dict) -> None:
         if stage.GetPrimAtPath(PMS.ROOT).IsValid():
             mirror_prim_subtree(stage, PMS.ROOT, f"/World/envs/env_{i}/CollectLook/place_markers", (0.0, 0.0, 0.0))
         for d in supports.get("discs", []):
-            p0_str = raw_env.scene[d["slot"]].cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0")
-            p0 = stage.GetPrimAtPath(p0_str.replace("env_.*", "env_0"))
-            pi = stage.GetPrimAtPath(p0_str.replace("env_0", f"env_{i}").replace("env_.*", f"env_{i}"))
+            path = raw_env.scene[d["slot"]].cfg.prim_path
+            p0 = stage.GetPrimAtPath(_lab.env_prim_path(path))
+            pi = stage.GetPrimAtPath(_lab.env_prim_path(path, i))
             if p0.IsValid() and pi.IsValid():
                 UsdGeom.Imageable(pi).MakeVisible()
                 mat = UsdShade.MaterialBindingAPI(p0).ComputeBoundMaterial()[0]
@@ -333,8 +334,8 @@ def clear_batched_overlays(raw_env, supports: dict) -> list[str]:
                 stage.RemovePrim(p)
                 gone.append(p)
         for d in supports.get("discs", []):
-            p0_str = raw_env.scene[d["slot"]].cfg.prim_path.replace("{ENV_REGEX_NS}", f"/World/envs/env_{i}")
-            pi = stage.GetPrimAtPath(p0_str.replace("env_.*", f"env_{i}"))
+            path = raw_env.scene[d["slot"]].cfg.prim_path
+            pi = stage.GetPrimAtPath(_lab.env_prim_path(path, i))
             if pi.IsValid():
                 UsdGeom.Imageable(pi).MakeInvisible()
                 UsdShade.MaterialBindingAPI(pi).UnbindAllBindings()

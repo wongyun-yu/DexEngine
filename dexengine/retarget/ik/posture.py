@@ -103,6 +103,7 @@ class PosturePrior:
             self.contact_mask[:, k] = contact_raw[fg.side][:, fg.contact_col] > 0.5
         self.weights = np.where(self.contact_mask, conf["contact_weight_scale"], 1.0)
         self._bar_idx = np.array([int(np.searchsorted(self.dof_adr, j.dadr)) for j in self.barrier_joints], dtype=int)
+        self._bar_q = self.qpos_adr[self._bar_idx]
         self._bar_a = np.array([j.band[0] for j in self.barrier_joints])
         self._bar_b = np.array([j.band[1] for j in self.barrier_joints])
         self._build_vec_tables()
@@ -190,6 +191,8 @@ class PosturePrior:
     # --- per-step forces -----------------------------------------------------------------------------------------
     def forces(self, q: np.ndarray, t: int, q_prev: np.ndarray | None) -> np.ndarray:
         """Force vector over `dof_adr` for the current configuration, frame `t` and the previous accepted frame."""
+        if not self._has_shaped and not self._bar_idx.size and q_prev is not None and self.lam_vel > 0:
+            return (-self.lam_vel) * (q[self.qpos_adr] - q_prev[self.qpos_adr])
         out = np.zeros(self.dof_adr.size)
         if self._has_shaped and self.fingers:
             w = self.weights[t]
@@ -219,7 +222,7 @@ class PosturePrior:
             if self.lam_abd > 0 and self._abd_d.size:
                 np.add.at(out, self._abd_d, -self.lam_abd * w[self._abd_f] * (q[self._abd_q] - self._abd_n))
         if self._bar_idx.size:
-            x = q[self.qpos_adr[self._bar_idx]]
+            x = q[self._bar_q]
             out[self._bar_idx] += (-self.lam_lim) * (
                 np.minimum(x - self._bar_a, 0.0) + np.maximum(x - self._bar_b, 0.0)
             )

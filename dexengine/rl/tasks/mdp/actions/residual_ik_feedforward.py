@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.swallow import note_once
 
 if TYPE_CHECKING:
@@ -51,7 +52,7 @@ class ArmFeedforwardMixin:
                 else:
                     sel = torch.tensor(ids, dtype=torch.long, device=self._inner._asset.device)
                 self._arm_jerk_sel = sel
-            q = self._inner._asset.data.joint_pos[:, sel]
+            q = _lab.data(self._inner._asset).joint_pos[:, sel]
             ring_attr = f"_arm_jerk_ring_{side}"
             ring = getattr(self._env, ring_attr, None)
             if ring is None or ring["buf"].shape[1:] != q.shape:
@@ -100,13 +101,13 @@ class ArmFeedforwardMixin:
     def _compute_lead_dq(self, robot, qd_ref, qdd_ref) -> torch.Tensor:
         """Compute position-channel lead offset ``_dq`` (cached per step via ``_ff_lead_cache``)."""
         if self._ff_kdkp is None:
-            _st = robot.root_physx_view.get_dof_stiffnesses().to(qd_ref.device)[:, self._ff_vel_ids]
-            _dp = robot.root_physx_view.get_dof_dampings().to(qd_ref.device)[:, self._ff_vel_ids]
+            _st = _lab.view(robot).get_dof_stiffnesses().to(qd_ref.device)[:, self._ff_vel_ids]
+            _dp = _lab.view(robot).get_dof_dampings().to(qd_ref.device)[:, self._ff_vel_ids]
             self._ff_kdkp = _dp / _st.clamp(min=1e-6)
         _dq = self._ff_kdkp * qd_ref
         if self._ff_mode == "lead2":
             if self._ff_minv is None:
-                _v2 = robot.root_physx_view
+                _v2 = _lab.view(robot)
                 _fn = getattr(_v2, "get_generalized_mass_matrices", None)
                 _st2 = _v2.get_dof_stiffnesses().to(qd_ref.device)[:, self._ff_vel_ids]
                 if _fn is not None:
@@ -159,7 +160,7 @@ class ArmFeedforwardMixin:
             plant.bind(robot)  # its mass and gain writes come before this step's gravity query
         eff_ff = None
         try:
-            gc = robot.root_physx_view.get_gravity_compensation_forces()[:, self._ff_arm_all_ids]
+            gc = _lab.view(robot).get_gravity_compensation_forces()[:, self._ff_arm_all_ids]
             eff_ff = self._ff_grav_sign * gc
         except Exception:  # noqa: BLE001 — the PhysX query is optional; a failure turns the feedforward term off
             eff_ff = None
@@ -254,7 +255,7 @@ class ArmFeedforwardMixin:
             _m, qd_ref, tau_ff = self._reference_derivatives(eff_ff, robot, qd_ref, qdd_ref, lead_applied=lead_applied)
             if _m in ("torque", "both", "ct"):
                 if self._ff_damping is None:
-                    _damp_all = robot.root_physx_view.get_dof_dampings().to(qd_ref.device)
+                    _damp_all = _lab.view(robot).get_dof_dampings().to(qd_ref.device)
                     self._ff_damping = _damp_all[:, self._ff_vel_ids]
                     self._ff_vel_pos_in_all = [self._ff_arm_all_ids.index(j) for j in self._ff_vel_ids]
                 tau_ff = self._ff_damping * qd_ref
@@ -262,7 +263,7 @@ class ArmFeedforwardMixin:
                     eff_ff[:, self._ff_vel_pos_in_all] = eff_ff[:, self._ff_vel_pos_in_all] + tau_ff
             if not self._ff_logged:
                 self._ff_logged = True
-                _rb = robot.data.joint_vel_target[0, self._ff_vel_ids].abs().mean().item()
+                _rb = _lab.data(robot).joint_vel_target[0, self._ff_vel_ids].abs().mean().item()
                 print(
                     f"[ResidualArmIKAction] ARM_FF ENGAGED side='{_sd_ff_side}' mode={self._ff_mode} "
                     f"cache={_cache_src} shape={tuple(cache_all.shape)} ids={self._ff_ids_src} "
@@ -310,7 +311,7 @@ class ArmFeedforwardMixin:
             # reported; if absent this degrades to gravity-only and says so loudly.
             if not self._ff_idff_probed:
                 self._ff_idff_probed = True
-                _v = robot.root_physx_view
+                _v = _lab.view(robot)
                 for _nm in ("get_generalized_mass_matrices", "get_mass_matrices"):
                     if hasattr(_v, _nm):
                         self._ff_massfn = getattr(_v, _nm)
@@ -350,7 +351,7 @@ class ArmFeedforwardMixin:
         if _m in ("vel", "both"):
             robot.set_joint_velocity_target(qd_ref, joint_ids=self._ff_vel_ids)
         if _m in ("lead", "lead2") and not lead_applied:
-            q_now = robot.data.joint_pos_target[:, self._ff_vel_ids]
+            q_now = _lab.data(robot).joint_pos_target[:, self._ff_vel_ids]
             _dq = self._compute_lead_dq(robot, qd_ref, qdd_ref)
             robot.set_joint_position_target(q_now + _dq, joint_ids=self._ff_vel_ids)
         return _m

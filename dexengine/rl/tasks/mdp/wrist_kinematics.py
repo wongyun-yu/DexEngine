@@ -16,8 +16,7 @@ from __future__ import annotations
 
 import torch
 
-import isaaclab.utils.math as math_utils
-
+from dexengine.rl import lab_math as math_utils
 from dexengine.rl.tasks.mdp.naming import resolve_ee_to_wrist_rot, resolve_link7_to_wrist_offset
 
 

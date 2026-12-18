@@ -45,6 +45,7 @@ from dexengine.core.floating import (  # noqa: F401
     root_body,
     source_urdf,
 )
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.floating_hand.anchor import (  # noqa: F401
     anchor_check,
     anchor_minmid,
@@ -217,7 +218,7 @@ def reset_floating_hands_to_trajectory(env, env_ids) -> None:
         pos = tm.get_wrist_pos_w(None, side=side)[env_ids] + env.scene.env_origins[env_ids]
         quat = tm.get_wrist_quat_w(None, side=side)[env_ids]
         root_quat = env._fh_anchor_tab[side][tm.clip_ids[env_ids]] if anchor else quat
-        art.write_root_pose_to_sim(torch.cat([pos, root_quat], dim=-1), env_ids)
+        art.write_root_pose_to_sim(_lab.to_lab_pose(torch.cat([pos, root_quat], dim=-1)), env_ids)
         if not joint:  # the joint drive's root (the anchor) is world-fixed — virtual joint velocity 0 takes its place
             art.write_root_velocity_to_sim(zero6, env_ids)
         if joint:

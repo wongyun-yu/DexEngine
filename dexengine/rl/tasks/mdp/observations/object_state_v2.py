@@ -10,10 +10,11 @@ import numpy as np
 import torch
 
 from isaaclab.managers import ManagerTermBase, ObservationTermCfg
-from isaaclab.utils.math import axis_angle_from_quat, quat_conjugate, quat_mul
 
+from dexengine.rl import lab_api as _lab
+from dexengine.rl.lab_math import axis_angle_from_quat, quat_conjugate, quat_mul
 from dexengine.rl.tasks.mdp import physx_props
-from dexengine.rl.tasks.mdp.naming import resolve_link7_to_wrist_offset
+from dexengine.rl.tasks.mdp.naming import wrist_mount_tensors
 from dexengine.rl.tasks.mdp.observations.v2 import REF_FPS, get_virtual_wrist_cached, rot6d_from_quat
 
 if TYPE_CHECKING:
@@ -94,7 +95,7 @@ class ObjectStateV2(ManagerTermBase):
 
         hand = env.scene[f"{self._side}_hand"]
         self._palm_body_id = resolve_palm_body_id(hand, self._side)
-        palm_name = hand.data.body_names[self._palm_body_id]
+        palm_name = _lab.data(hand).body_names[self._palm_body_id]
         from dexengine.rl.tasks.mdp.naming import is_arm_ee_body as _is_ee
 
         if not _is_ee(palm_name):
@@ -102,12 +103,7 @@ class ObjectStateV2(ManagerTermBase):
                 f"[ObjectStateV2:{self._side}] full-robot mode required (palm body is "
                 f"'{palm_name}', expected the active arm's EE link)."
             )
-        from dexengine.rl.tasks.mdp.naming import resolve_ee_to_wrist_rot as _rot_pair  # side-aware pair
-
-        self._link7_to_wrist_rot = torch.tensor(list(_rot_pair(hand, self._side)), device=env.device)
-        self._link7_to_wrist_trans = torch.tensor(
-            list(resolve_link7_to_wrist_offset(hand, self._side)), device=env.device
-        )
+        self._link7_to_wrist_rot, self._link7_to_wrist_trans = wrist_mount_tensors(env, hand, self._side)
 
         self._fingertip_body_ids(cfg, env, hand, _load_object_surface_pointcloud, mesh_dir, resolve_tip_body_names)
         if self._fixed_layout:
@@ -130,7 +126,7 @@ class ObjectStateV2(ManagerTermBase):
         self._tip_body_ids = []
         for name in tip_names:
             try:
-                self._tip_body_ids.append(hand.data.body_names.index(name))
+                self._tip_body_ids.append(_lab.data(hand).body_names.index(name))
             except ValueError:  # noqa: PERF203 — each tip body is looked up alone; a missing one is printed
                 print(f"[ObjectStateV2:{self._side}] WARNING: tip body '{name}' not found")
                 self._tip_body_ids.append(0)
@@ -221,8 +217,8 @@ class ObjectStateV2(ManagerTermBase):
 
     def _object_kinematics_wrist_frame(self, env, N, device, hand, obj, origins, vw_conj, vw_pos, vw_rot):
         """Object kinematics (15) + ref tracking (18) + surface (35) + privileged (19) via 1 batched bmm."""
-        obj_pos = obj.data.root_pos_w - origins
-        obj_quat = obj.data.root_quat_w
+        obj_pos = _lab.data(obj).root_pos_w - origins
+        obj_quat = _lab.data(obj).root_quat_w
         obj_rot6d_wf = rot6d_from_quat(quat_mul(vw_conj, obj_quat))
 
         ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
@@ -245,8 +241,8 @@ class ObjectStateV2(ManagerTermBase):
         mass_dev = masses.reshape(N, -1).sum(dim=1, keepdim=True)
 
         # Rotate all 22 world vectors (7 scalar + 5 surface_vec + 5 nearest_nrm + 5 tip_forces) in 1 bmm.
-        obj_lin = obj.data.root_lin_vel_w
-        obj_ang = obj.data.root_ang_vel_w
+        obj_lin = _lab.data(obj).root_lin_vel_w
+        obj_ang = _lab.data(obj).root_ang_vel_w
         v7 = torch.stack(
             (
                 obj_pos - (vw_pos - origins),
@@ -292,7 +288,7 @@ class ObjectStateV2(ManagerTermBase):
         if self._fixed_layout and not self._artic_dims:
             out = torch.cat([out, torch.zeros((N, FIXED_TAIL_DIMS), device=out.device, dtype=out.dtype)], dim=-1)
         if self._artic_dims:
-            _q = obj.data.joint_pos[:, :1]  # (N,1) current angle
+            _q = _lab.data(obj).joint_pos[:, :1]  # (N,1) current angle
             # The reference joint angle is owned by the trajectory manager's reference state (the same frame as
             # ref_state above), from the same call as the object pose reference (rule D1-c). A missing key means a
             # loader without articulated references: fail loudly.
@@ -314,7 +310,7 @@ class ObjectStateV2(ManagerTermBase):
             nearest_surface_artic as _nearest_surface_artic,  # noqa: PLC0415
         )
 
-        tip_pos = hand.data.body_link_pos_w[:, self._tip_body_ids, :] - origins.unsqueeze(1)  # (N,5,3)
+        tip_pos = _lab.data(hand).body_link_pos_w[:, self._tip_body_ids, :] - origins.unsqueeze(1)  # (N,5,3)
         clip_ids = self._traj_mgr.clip_ids if self._surface_pts_multi is not None else None
         pts_local = self._surface_pts_multi if self._surface_pts_multi is not None else self._surface_pts_local
         nrm_local = self._surface_normals_multi if self._surface_pts_multi is not None else self._surface_normals_local
@@ -326,7 +322,7 @@ class ObjectStateV2(ManagerTermBase):
                 pts_local,
                 nrm_local,
                 self._artic_parts,
-                obj.data.joint_pos[:, 0],
+                _lab.data(obj).joint_pos[:, 0],
                 clip_ids=clip_ids,
             )
         else:
@@ -347,7 +343,7 @@ class ObjectStateV2(ManagerTermBase):
                         f"[ObjectStateV2:{self._side}] per-tip sensor body mismatch: {s.body_names[0]} != {expected}"
                     )
         if tip_sensors is not None:
-            tip_forces = torch.stack([s.data.net_forces_w[:, 0, :] for s in tip_sensors], dim=1)  # (N,5,3)
+            tip_forces = torch.stack([_lab.data(s).net_forces_w[:, 0, :] for s in tip_sensors], dim=1)  # (N,5,3)
         else:
             contact_sensor = env.scene[hc_key]
             if self._contact_tip_ids is None:
@@ -357,6 +353,6 @@ class ObjectStateV2(ManagerTermBase):
                     device=device,
                     dtype=torch.long,
                 )
-            tip_forces = contact_sensor.data.net_forces_w[:, self._contact_tip_ids, :]  # (N,5,3)
+            tip_forces = _lab.data(contact_sensor).net_forces_w[:, self._contact_tip_ids, :]  # (N,5,3)
         mat_props_dev = physx_props.read_device(env, self._object_key, "material", device)[:, 0, :]  # (N,3)
         return mat_props_dev, signed_distance, surface_vec, nearest_nrm, tip_forces

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 from dexengine.core import capacity
 from dexengine.core.errors import InputMissingError
@@ -35,6 +35,7 @@ from dexengine.record.render.batch_scene import (
     mirror_traj_overlays,
     validate_env_spacing,
 )
+from dexengine.rl import lab_api as _lab
 
 # Preserve imports from the original batched API used by launchers and robot setup.
 __all__ = [
@@ -57,6 +58,7 @@ __all__ = [
     "env_origins_np",
     "expand_env_roots",
     "gpu_vram_gib",
+    "anchor_render_grid",
     "install_origin_zero_hook",
     "mirror_augvis_room",
     "mirror_distractors",
@@ -162,6 +164,33 @@ def batch_envs() -> int:
     return n
 
 
+@contextmanager
+def anchor_render_grid(enabled: bool):
+    """Shift the render grid as a whole. Training and replay must keep independent layouts."""
+    if not enabled:
+        yield
+        return
+    if not _lab.LAB3:
+        install_origin_zero_hook()
+        yield
+        return
+    # InteractiveScene creates a ReplicateSession without exposing its positions.
+    # Scope the grid override to scene construction inside this render worker.
+    from isaaclab.cloner import replicate_session
+
+    original = replicate_session.grid_transforms
+
+    def anchored(*args, **kwargs):
+        positions, rotations = original(*args, **kwargs)
+        return positions - positions[0], rotations
+
+    replicate_session.grid_transforms = anchored
+    try:
+        yield
+    finally:
+        replicate_session.grid_transforms = original
+
+
 def install_origin_zero_hook() -> bool:
     """Anchor GridCloner env_0 at (0, 0, 0) when V05_BATCH_ENVS > 1 so env_0 shares the exact K=1 world frame."""
     if batch_envs() <= 1:
@@ -205,7 +234,7 @@ def sync_batched_cameras(rig, raw_env, cal: dict) -> None:
     exo_q0 = np.asarray(cal["exo"]["quat_opengl_wxyz"], dtype=np.float32)
     pos_all = torch.tensor(rel_pts + exo_0[None, :], dtype=torch.float32, device=rig.dev)
     quat_all = torch.tensor(np.repeat(exo_q0[None, :], k, axis=0), dtype=torch.float32, device=rig.dev)
-    rig.cams["collect_exo_front"].set_world_poses(pos_all, quat_all, convention="opengl", env_ids=eids_all)
+    rig.cams["collect_exo_front"].set_world_poses(pos_all, _lab.to_lab(quat_all), convention="opengl", env_ids=eids_all)
     set_heads_all(rig, rig.pinned, eids_all, pts)
 
 
@@ -223,7 +252,7 @@ def set_heads_all(rig, pinned: dict, eids_all, origins_np=None) -> None:
             loc = np.asarray(p0, dtype=np.float64) - pts[0]
             pos_all = torch.tensor(pts + loc[None, :], dtype=torch.float32, device=rig.dev)
             q_all = torch.tensor(np.repeat(np.asarray(q0, np.float32)[None, :], k, axis=0), device=rig.dev)
-            rig.cams[key].set_world_poses(pos_all, q_all, convention="ros", env_ids=eids_all)
+            rig.cams[key].set_world_poses(pos_all, _lab.to_lab(q_all), convention="ros", env_ids=eids_all)
         return
     if not pinned:
         return
@@ -296,10 +325,7 @@ class BatchedRig:
         self._origins = None
 
     def render(self, n: int = 0) -> None:
-        for _ in range(1 + int(n)):
-            self.env.sim.render()
-        for k in self.active:
-            self.cams[k].update(0.0, force_recompute=True)
+        _lab.render_cameras(self.env.sim, [self.cams[k] for k in self.active], n)
 
     def _crop_batch(self, arr, is_ego: bool):
         if not is_ego:
@@ -335,11 +361,11 @@ class BatchedRig:
             pairs.append(("exo", "collect_exo_front"))
         gpu_bufs = {}
         for out_k, cam_k in pairs:
-            fr = self.cams[cam_k].data.output["rgb"][:k_use].detach()
+            fr = _lab.data(self.cams[cam_k]).output["rgb"][:k_use].detach()
             if fr.dtype != torch.uint8:
                 fr = (fr * 255.0).clamp_(0.0, 255.0).to(torch.uint8)
             gpu_bufs[out_k] = self._crop_batch(fr[..., :3], cam_k in EGO_KEYS).contiguous()
-        dep = self.cams["collect_ego_left"].data.output["distance_to_image_plane"][:k_use].detach()
+        dep = _lab.data(self.cams["collect_ego_left"]).output["distance_to_image_plane"][:k_use].detach()
         if dep.ndim == 4 and dep.shape[-1] == 1:
             dep = dep.squeeze(-1)
         gpu_bufs["depth_m"] = self._crop_batch(dep, True).contiguous()
@@ -349,9 +375,9 @@ class BatchedRig:
         if with_meta and br is not None and br.virtual is None:
             br.robot.update(1e-6)
             li_ego = br.rel["collect_ego_left"][0]
-            hq = br.robot.data.joint_pos[:k_use, br.head_ids].detach()
-            ep = br.robot.data.body_pos_w[:k_use, li_ego].detach()
-            eq = br.robot.data.body_quat_w[:k_use, li_ego].detach()
+            hq = _lab.data(br.robot).joint_pos[:k_use, br.head_ids].detach()
+            ep = _lab.data(br.robot).body_pos_w[:k_use, li_ego].detach()
+            eq = _lab.body_quat(br.robot, li_ego, env_ids=slice(k_use), link=False).detach()
             state_c = torch.cat((hq, ep, eq), dim=-1).contiguous().to("cpu", non_blocking=True)
 
         cpu_bufs = {name: t.to("cpu", non_blocking=True) for name, t in gpu_bufs.items()}
@@ -472,6 +498,8 @@ def capture_frames_batched(
     k_envs = int(getattr(raw_env, "num_envs", 1))
     eids_all = torch.arange(k_envs, device=raw_env.device, dtype=torch.long)
     origins = env_origins_np(raw_env.scene.env_origins)
+    if not (abs(origins[0]) < 1e-6).all():
+        raise ValueError(f"{BATCH_MARK} env_0 must be anchored at the origin, got {origins[0]}")
     brig = BatchedRig(raw_env, k_envs, active_cams=list(rig.active), base_rig=rig)
     brig._origins = origins
     first_w = first_warmup_renders()

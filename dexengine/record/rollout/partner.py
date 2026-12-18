@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import re
 
+from dexengine.rl import lab_api as _lab
+
 # contact data buffer slots per (sensor row, filter) pair; overflow dies (no silent truncation)
 PER_PAIR = 16
 # |Σ classes - total| <= ABS + REL x |total| (float32, summation order over dozens of filters)
@@ -312,11 +314,9 @@ class PartnerReader:
     def _ensure_views(self) -> None:
         import torch
 
-        from isaacsim.core.simulation_manager import SimulationManager
-
         if self.views:
             return
-        sv = SimulationManager.get_physics_sim_view()
+        sv = _lab.simulation_view(self.env)
         dev = self.env.device
         fg = [d["glob"] for d in self.filt]
         for d in self.links:

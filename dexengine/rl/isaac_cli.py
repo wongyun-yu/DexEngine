@@ -23,6 +23,21 @@ from pathlib import Path
 
 from dexengine.core.repo import REPO_ROOT
 
+# Lab 3.1 imports Gymnasium while constructing its launcher, before Kit starts.
+# Record-session hooks that read Carb settings must wait for the live app.
+_after_launch = []
+
+
+def after_launch(callback):
+    _after_launch.append(callback)
+
+
+def notify_launched():
+    callbacks = _after_launch[:]
+    _after_launch.clear()
+    for callback in callbacks:
+        callback()
+
 
 def add_app_launcher_args(parser: argparse.ArgumentParser) -> None:
     """Same as ``AppLauncher.add_app_launcher_args(parser)``, except that required arguments do not break its
@@ -34,6 +49,11 @@ def add_app_launcher_args(parser: argparse.ArgumentParser) -> None:
         x.required = False
     try:
         AppLauncher.add_app_launcher_args(parser)
+        # Lab 3.1 selects a window via --viz and is headless by default.
+        if "--headless" not in parser._option_string_actions:
+            parser.add_argument("--headless", action="store_true")
+        if "--enable_cameras" not in parser._option_string_actions:
+            parser.add_argument("--enable_cameras", action="store_true")
     finally:
         for x in held:
             x.required = True

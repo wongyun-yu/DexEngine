@@ -61,6 +61,7 @@ import os
 from pathlib import Path
 
 from dexengine.core import capacity
+from dexengine.rl import lab_api as _lab
 
 MARK = "[KIT_EXT]"
 SETTING_PATH = "/app/extensions/"  # carb path of the kit file's [settings.app.extensions]
@@ -97,6 +98,14 @@ def settings() -> tuple[tuple[str, str], ...]:
 
 
 def ext_folder() -> Path:
+    if _lab.LAB3:
+        # The Sim 6.2 extscache wheels supply the offline extensions.
+        from importlib.util import find_spec
+
+        pkg = find_spec("isaacsim")
+        if not pkg or not pkg.origin:
+            raise RuntimeError("Isaac Sim 6.2 installation not found")
+        return Path(pkg.origin).parent / "extscache"
     return Path(os.environ["HOME"]) / OV_EXTS / "v2"
 
 

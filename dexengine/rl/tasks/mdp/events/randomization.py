@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from isaaclab.utils import math as math_utils
-
 from dexengine.core.physics import GRAVITY_MPS2
+from dexengine.rl import lab_api as _lab
+from dexengine.rl import lab_math as math_utils
 from dexengine.rl.tasks.mdp import physx_props
 
 if TYPE_CHECKING:
@@ -128,7 +128,7 @@ def _write_gravity_and_disturbance(
             hold_steps=hold_steps,
             warmup_steps=warmup_steps,
         )
-    q_w = obj.data.root_link_quat_w
+    q_w = _lab.data(obj).root_link_quat_w
     forces = math_utils.quat_apply_inverse(q_w, f_w).unsqueeze(1)
     torques = math_utils.quat_apply_inverse(q_w, t_w).unsqueeze(1) if t_w is not None else torch.zeros_like(forces)
     obj.permanent_wrench_composer.set_forces_and_torques(forces=forces, torques=torques, body_ids=[0], is_global=False)
@@ -189,7 +189,7 @@ def randomize_object_friction(
 
     obj = env.scene[object_name]
     num_envs = env.num_envs
-    num_shapes = obj.root_physx_view.max_shapes
+    num_shapes = _lab.view(obj).max_shapes
     mat_props = torch.zeros(num_envs, num_shapes, 3, device="cpu")
     mat_props[:, :, 0] = current_friction  # static friction
     mat_props[:, :, 1] = current_friction  # dynamic friction
@@ -277,7 +277,7 @@ def randomize_object_mass_at_reset(
     def_m_attr = f"_dr_default_mass_cpu_{object_name}"
     default_mass_cpu = getattr(env, def_m_attr, None)
     if default_mass_cpu is None:
-        default_mass_cpu = obj.data.default_mass.cpu()
+        default_mass_cpu = _lab.data(obj).default_mass.cpu().reshape_as(masses)
         setattr(env, def_m_attr, default_mass_cpu)
     masses[env_ids_cpu] = default_mass_cpu[env_ids_cpu] * scales.unsqueeze(-1)
     physx_props.write(env, object_name, "mass", masses, env_ids_cpu, env_ids_dev=env_ids)
@@ -285,19 +285,21 @@ def randomize_object_mass_at_reset(
     in_buf_attr = f"_dr_inertias_buf_{object_name}"
     inertias = getattr(env, in_buf_attr, None)
     if inertias is None:
-        inertias = obj.root_physx_view.get_inertias().clone()
+        inertias = _lab.view(obj).get_inertias().clone()
         setattr(env, in_buf_attr, inertias)
     def_i_attr = f"_dr_default_inertia_cpu_{object_name}"
     default_inertia_cpu = getattr(env, def_i_attr, None)
     if default_inertia_cpu is None:
-        default_inertia_cpu = obj.data.default_inertia.cpu()
+        # Lab 3.1 keeps the body axis (N, 1, 9) even when the raw
+        # PhysX view represents a rigid body as (N, 9).
+        default_inertia_cpu = _lab.data(obj).default_inertia.cpu().reshape_as(inertias)
         setattr(env, def_i_attr, default_inertia_cpu)
     default_idx = default_inertia_cpu[env_ids_cpu]
     if default_idx.dim() == 2:
         inertias[env_ids_cpu] = default_idx * scales.unsqueeze(-1)
     else:
         inertias[env_ids_cpu] = default_idx * scales.view(n_reset, 1, 1)
-    obj.root_physx_view.set_inertias(inertias, env_ids_cpu)
+    _lab.view(obj).set_inertias(inertias, env_ids_cpu)
 
 
 def randomize_object_friction_at_reset(
@@ -390,7 +392,7 @@ def randomize_object_com_at_reset(
     _buf_attr = f"_object_coms_buf_{object_name}"
     coms = getattr(env, _buf_attr, None)
     if coms is None:
-        coms = obj.root_physx_view.get_coms().clone()
+        coms = _lab.view(obj).get_coms().clone()
         setattr(env, _buf_attr, coms)
 
     _com_attr = f"_object_default_coms_{object_name}"
@@ -408,4 +410,4 @@ def randomize_object_com_at_reset(
         coms[env_ids_cpu] = _default_coms[env_ids_cpu]
         coms[env_ids_cpu, :, :3] += rand_samples.unsqueeze(1).expand(-1, n_bodies, -1)
 
-    obj.root_physx_view.set_coms(coms, env_ids_cpu)
+    _lab.view(obj).set_coms(coms, env_ids_cpu)

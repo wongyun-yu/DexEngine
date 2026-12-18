@@ -7,6 +7,7 @@ from isaaclab_rl.skrl import SkrlVecEnvWrapper
 
 from dexengine.core import paths as P
 from dexengine.core import stdio
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.env_setup.build import _TeeLogger
 from dexengine.rl.env_setup.robot_gains import apply_hand_friction
 from dexengine.rl.train.finger_penalty import _require_finger_penalty_marks
@@ -150,7 +151,7 @@ def _apply_initial_object_friction(raw_env, friction: float) -> None:
         if name not in keys:
             continue
         obj = raw_env.scene[name]
-        mat = torch.zeros(raw_env.num_envs, obj.root_physx_view.max_shapes, 3, device="cpu")
+        mat = torch.zeros(raw_env.num_envs, _lab.view(obj).max_shapes, 3, device="cpu")
         mat[:, :, 0] = friction
         mat[:, :, 1] = friction
         physx_props.write(raw_env, name, "material", mat, torch.arange(raw_env.num_envs, device="cpu"))

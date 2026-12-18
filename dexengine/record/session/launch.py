@@ -138,7 +138,9 @@ def isaac_cmd(module: str, args: list[str]) -> list[str]:
     return [
         "bash",
         "-c",
-        'set -euo pipefail; source scripts/_isaac_env.sh; exec "$ISAACLAB_DIR/isaaclab.sh" -p -m "$0" "$@"',
+        "set -euo pipefail; source scripts/_isaac_env.sh; "
+        'if [[ ! -f "$ISAACLAB_DIR/isaaclab.sh" && $(<"$ISAACLAB_DIR/VERSION") == 3.1.* ]]; then '
+        'exec "$ISAAC_PY" -m "$0" "$@"; fi; exec "$ISAACLAB_DIR/isaaclab.sh" -p -m "$0" "$@"',
         module,
         *args,
     ]

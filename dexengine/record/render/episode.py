@@ -188,7 +188,10 @@ def _bind(S: Session, k: int, clip: str, path: str, tm: dict, hv: bool) -> dict:
     def write_batch(step_indices: list[int], eids_t) -> None:
         idx = torch.as_tensor(step_indices, device=S.dev, dtype=torch.long)
         TR.write_states(scene, binds, T["P"][idx], eids_t)
-        raw_env.sim.physics_sim_view.update_articulations_kinematic()
+        # capture_frames_batched writes pinned joints next and updates the
+        # articulation once for both writes. Virtual eyes need the pose now.
+        if S.rig.virtual is not None or not S.rig.pinned:
+            raw_env.sim.physics_sim_view.update_articulations_kinematic()
 
     step_dt = float(tf.meta["step_dt"])
     steps = frame_steps(st.shape[0], step_dt)

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.scene import float_lower as FL
 
 MARK = "[PIN_FEASIBLE]"
@@ -406,7 +407,7 @@ def write_slots(env, env_ids: torch.Tensor, names: list, pose: torch.Tensor) -> 
         rs = torch.zeros(len(env_ids), 13, device=env.device)
         rs[:, :7] = pose[:, k]
         rs[:, :3] += env.scene.env_origins[env_ids]
-        env.scene[name].write_root_state_to_sim(rs, env_ids)
+        env.scene[name].write_root_state_to_sim(_lab.to_lab_pose(rs), env_ids)
 
 
 # ── Owner ──

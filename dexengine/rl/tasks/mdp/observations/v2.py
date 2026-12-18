@@ -25,12 +25,13 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.managers import ObservationTermCfg
-from isaaclab.utils.math import (
+
+from dexengine.rl import lab_api as _lab
+from dexengine.rl.lab_math import (
     matrix_from_quat,
     quat_conjugate,
     quat_mul,
 )
-
 from dexengine.rl.tasks.mdp.observations.hand import HandObservation
 
 if TYPE_CHECKING:
@@ -91,14 +92,14 @@ def get_virtual_wrist_cached(
     Keyed on persistent ``body_link_pose_w`` / ``body_link_vel_w`` buffers (retaining strong references so CPython
     cannot recycle ids) and cleared in ``_reset_idx`` so post-reset obs never see stale pre-reset poses.
     """
-    pose_buf = hand.data.body_link_pose_w
-    vel_buf = hand.data.body_link_vel_w
+    pose_buf, vel_buf, timestamp = _lab.link_buffers(hand)
     step = int(getattr(env, "common_step_counter", -1))
     key = (
         side,
         id(hand),
         int(palm_body_id),
         step,
+        timestamp,
         id(pose_buf),
         pose_buf._version,
         id(vel_buf),
@@ -119,7 +120,7 @@ def get_virtual_wrist_cached(
     link7_pose = pose_buf[:, palm_body_id, :]
     link7_vel = vel_buf[:, palm_body_id, :]
     link7_pos_w = link7_pose[:, :3]
-    link7_quat_w = link7_pose[:, 3:7]
+    link7_quat_w = _lab.from_lab(link7_pose[:, 3:7])
     link7_lin_vel = link7_vel[:, :3]
     link7_ang_vel = link7_vel[:, 3:6]
     vw_quat = _quat_mul_const(link7_quat_w, r_offset)
@@ -187,8 +188,8 @@ class HandObservationV2(HandObservation):
         root_rot = torch.matmul(root_vecs, self._root_rot)
         q_wrist_pos, dq_wrist_lin, dq_wrist_ang = root_rot[:, 0], root_rot[:, 1], root_rot[:, 2]
         q_wrist_rot6d = rot6d_from_quat(_quat_const_mul(self._root_conj, vw_quat))
-        q_fingers = asset.data.joint_pos[:, self._indep_joint_ids]
-        dq_fingers = asset.data.joint_vel[:, self._indep_joint_ids]
+        q_fingers = _lab.data(asset).joint_pos[:, self._indep_joint_ids]
+        dq_fingers = _lab.data(asset).joint_vel[:, self._indep_joint_ids]
 
         # Reference wrist & tip tracking
         ref_body = self._traj_mgr.get_reference_body_pos(env.episode_length_buf)
@@ -201,8 +202,8 @@ class HandObservationV2(HandObservation):
         delta_wrist_rot6d = rot6d_from_quat(quat_mul(vw_conj, ref_palm_quat))
 
         tip_ids = self._tip_body_ids
-        cur_tip_pos = asset.data.body_link_pos_w[:, tip_ids, :] - origins.unsqueeze(1)
-        cur_tip_vel = asset.data.body_link_lin_vel_w[:, tip_ids, :]
+        cur_tip_pos = _lab.data(asset).body_link_pos_w[:, tip_ids, :] - origins.unsqueeze(1)
+        cur_tip_vel = _lab.data(asset).body_link_lin_vel_w[:, tip_ids, :]
         ref_tip_pos = ref_body[f"{self._side}_body_pos"][:, self._tip_indices_t, :]
         ref_tip_vel = ref_body[f"{self._side}_body_vel"][:, self._tip_indices_t, :]
 

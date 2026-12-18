@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import isaaclab.utils.math as math_utils
+from dexengine.rl import lab_api as _lab
+from dexengine.rl import lab_math as math_utils
 
 if TYPE_CHECKING:
     pass
@@ -76,7 +77,7 @@ class ArmKinematicsMixin:
         if cached is not None and cached[0] is model:
             return cached[1]
         ee_pos_b, ee_quat_b = self._compute_ee_pose_in_root()
-        q_cur = self._asset.data.joint_pos[:, self._arm_joint_ids]
+        q_cur = _lab.data(self._asset).joint_pos[:, self._arm_joint_ids]
         origins, _, rots = model.kinematics(q_cur)
         p_chain = origins[:, 6].to(dtype=torch.float64, device=self.device)
         r_chain = rots[:, 6].to(dtype=torch.float64, device=self.device)
@@ -100,7 +101,7 @@ class ArmKinematicsMixin:
         q_base0 = mat33_to_quat_wxyz(r_base0)
         bp = tuple(float(v) for v in p_base0.detach().cpu().tolist())
         bq = tuple(float(v) for v in q_base0.detach().cpu().tolist())
-        lim = self._asset.data.soft_joint_pos_limits[0, self._arm_joint_ids]
+        lim = _lab.data(self._asset).soft_joint_pos_limits[0, self._arm_joint_ids]
         q_lo = lim[:, 0].to(dtype=torch.float32, device=self.device).contiguous()
         q_hi = lim[:, 1].to(dtype=torch.float32, device=self.device).contiguous()
         val = (bp, bq, q_lo, q_hi)
@@ -127,7 +128,7 @@ class ArmKinematicsMixin:
             bp,
             bq,
             ik.ee_pos_des,
-            ik.ee_quat_des,
+            _lab.from_lab(ik.ee_quat_des),
             q_seed,
             q_lo,
             q_hi,
@@ -136,13 +137,16 @@ class ArmKinematicsMixin:
             out=out_buf,
         )
         self._prev_arm_targets[:] = arm_joint_targets
+        # A missing all-frame seed makes this a recurrence. The next
+        # substep must solve again using this result as its new seed.
+        self._held_ik_model = arm_model if q_seed is not self._prev_arm_targets else None
         self._asset.set_joint_position_target(arm_joint_targets, joint_ids=self._arm_joint_ids)
         return arm_joint_targets
 
     def _apply_arm(self, lead_dq: torch.Tensor | None = None, kin_ik: tuple | None = None) -> torch.Tensor:
         """Arm part of ``apply_actions`` — fused Warp 6x6 Cholesky DLS IK -> arm joint position targets."""
         if self._park:
-            arm_joint_targets = self._asset.data.default_joint_pos[:, self._arm_joint_ids]
+            arm_joint_targets = _lab.data(self._asset).default_joint_pos[:, self._arm_joint_ids]
             self._asset.set_joint_position_target(arm_joint_targets, joint_ids=self._arm_joint_ids)
             return arm_joint_targets
 
@@ -173,16 +177,16 @@ class ArmKinematicsMixin:
             if out_buf is None or out_buf.shape[0] != self.num_envs:
                 out_buf = self._ik_out_buf = torch.empty((self.num_envs, 7), dtype=torch.float32, device=self.device)
             arm_joint_targets = solve_dls_ik_7dof_indexed(
-                self._asset.data.body_pos_w,
-                self._asset.data.body_quat_w,
+                _lab.data(self._asset).body_pos_w,
+                _lab.data(self._asset).body_quat_w,
                 self._ee_body_idx,
-                self._asset.data.root_pos_w,
-                self._asset.data.root_quat_w,
+                _lab.data(self._asset).root_pos_w,
+                _lab.data(self._asset).root_quat_w,
                 ik.ee_pos_des,
-                ik.ee_quat_des,
-                self._asset.root_physx_view.get_jacobians(),
+                _lab.from_lab(ik.ee_quat_des),
+                _lab.view(self._asset).get_jacobians(),
                 self._jacobi_body_idx,
-                self._asset.data.joint_pos,
+                _lab.data(self._asset).joint_pos,
                 arm_jids_i32,
                 float(ik.cfg.ik_params["lambda_val"]),
                 lead_dq=lead_dq,
@@ -192,9 +196,9 @@ class ArmKinematicsMixin:
             return arm_joint_targets
 
         ee_pos_b, ee_quat_b = self._compute_ee_pose_in_root()
-        arm_joint_pos = self._asset.data.joint_pos[:, self._arm_joint_ids]
+        arm_joint_pos = _lab.data(self._asset).joint_pos[:, self._arm_joint_ids]
         jacobian = self._compute_arm_jacobian()
-        arm_joint_targets = ik.compute(ee_pos_b, ee_quat_b, jacobian, arm_joint_pos)
+        arm_joint_targets = ik.compute(ee_pos_b, _lab.to_lab(ee_quat_b), jacobian, arm_joint_pos)
         if lead_dq is not None:
             arm_joint_targets = arm_joint_targets + lead_dq
         self._asset.set_joint_position_target(arm_joint_targets, joint_ids=self._arm_joint_ids)
@@ -212,7 +216,7 @@ class ArmKinematicsMixin:
             return
         finger_actions = self._processed_actions[:, 6:]
         finger_targets = (
-            self._asset.data.default_joint_pos[:, self._finger_joint_ids]
+            _lab.data(self._asset).default_joint_pos[:, self._finger_joint_ids]
             if self._park
             else 0.5 * (finger_actions + 1.0) * self._finger_range + self._finger_lower
         )
@@ -238,17 +242,17 @@ class ArmKinematicsMixin:
 
     def _euler_xyz_to_quat(self, euler: torch.Tensor) -> torch.Tensor:
         """Convert intrinsic XYZ euler angles (N, 3) to quaternion (N, 4) wxyz."""
-        from isaaclab.utils.math import matrix_from_euler, quat_from_matrix
+        from dexengine.rl.lab_math import matrix_from_euler, quat_from_matrix
 
         rot_mat = matrix_from_euler(euler, "XYZ")  # (N, 3, 3)
         return quat_from_matrix(rot_mat)  # (N, 4) wxyz
 
     def _compute_ee_pose_in_root(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Get current link7 pose in robot root frame."""
-        ee_pos_w = self._asset.data.body_pos_w[:, self._ee_body_idx]
-        ee_quat_w = self._asset.data.body_quat_w[:, self._ee_body_idx]
-        root_pos_w = self._asset.data.root_pos_w
-        root_quat_w = self._asset.data.root_quat_w
+        ee_pos_w = _lab.data(self._asset).body_pos_w[:, self._ee_body_idx]
+        ee_quat_w = _lab.body_quat(self._asset, self._ee_body_idx, link=False)
+        root_pos_w = _lab.data(self._asset).root_pos_w
+        root_quat_w = _lab.data(self._asset).root_quat_w
         return math_utils.subtract_frame_transforms(root_pos_w, root_quat_w, ee_pos_w, ee_quat_w)
 
     def _compute_arm_jacobian(self) -> torch.Tensor:
@@ -258,9 +262,9 @@ class ArmKinematicsMixin:
             Jacobian tensor of shape (num_envs, 6, 7).
         """
         # World-frame Jacobian from PhysX: (num_envs, 6, num_arm_joints)
-        jacobian_w = self._asset.root_physx_view.get_jacobians()[:, self._jacobi_body_idx, :, self._arm_joint_ids]
+        jacobian_w = _lab.view(self._asset).get_jacobians()[:, self._jacobi_body_idx, :, self._arm_joint_ids]
         # Rotate to root frame (same approach as DifferentialInverseKinematicsAction)
-        base_rot = self._asset.data.root_quat_w
+        base_rot = _lab.data(self._asset).root_quat_w
         base_rot_matrix = math_utils.matrix_from_quat(math_utils.quat_inv(base_rot))
         jacobian_b = jacobian_w.clone()
         jacobian_b[:, :3, :] = torch.bmm(base_rot_matrix, jacobian_w[:, :3, :])

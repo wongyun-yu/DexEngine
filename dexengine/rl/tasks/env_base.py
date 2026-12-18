@@ -23,6 +23,7 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnv
 
 from dexengine.core.desk import DESK_TOP_SURFACE_Z
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.env_setup import scene_look as _scene_look
 from dexengine.rl.swallow import note_once
 from dexengine.rl.tasks.mdp import gravity_wrench as _gravity_wrench
@@ -80,6 +81,9 @@ class EvalEnv(ManagerBasedRLEnv):
     @event_manager.setter
     def event_manager(self, manager):
         if "_event_manager" not in self.__dict__:
+            if _lab.LAB3:
+                # Scene-entity resolution runs on PHYSICS_READY before load_managers.
+                _install_scene_artic_dedup(self.scene)
             _scene_look.apply(self)
         self.__dict__["_event_manager"] = manager
 
@@ -93,7 +97,8 @@ class EvalEnv(ManagerBasedRLEnv):
         # Inject aliases: MDP terms do env.scene["right_hand"] / env.scene["left_hand"]
         # but the eval scene only has "robot". We alias both to the same articulation.
         robot = self.scene["robot"]
-        self.scene._articulations["right_hand"] = robot
+        if not _lab.LAB3:
+            self.scene._articulations["right_hand"] = robot
 
         # GATED split articulation (DEXENGINE_BI_SPLIT_ARTIC=1): the LEFT arm+hand
         # are a SEPARATE PhysX articulation `robot_left` (see cfg/residual_scene.py).
@@ -102,8 +107,9 @@ class EvalEnv(ManagerBasedRLEnv):
         # to the decoupled left articulation. UNSET -> both alias to `robot` (identical).
         _split = _split_artic.enabled()
         left_articulation = self.scene["robot_left"] if _split else robot
-        self.scene._articulations["left_hand"] = left_articulation
-        _install_scene_artic_dedup(self.scene)
+        if not _lab.LAB3:
+            self.scene._articulations["left_hand"] = left_articulation
+            _install_scene_artic_dedup(self.scene)
         if _split:
             # DOF-count sanity check: robot (right+head) ~21, robot_left (left) ~19.
             try:
@@ -138,6 +144,8 @@ class EvalEnv(ManagerBasedRLEnv):
 
     def _reset_idx(self, env_ids: Sequence[int]):
         """Reset environments with trajectory-aware initialization."""
+        if isinstance(env_ids, slice):
+            env_ids = torch.arange(self.num_envs, device=self.device)[env_ids]
         env_ids_t = (
             torch.tensor(env_ids, device=self.device, dtype=torch.long)
             if not isinstance(env_ids, torch.Tensor)
@@ -151,7 +159,7 @@ class EvalEnv(ManagerBasedRLEnv):
         # correct finger positions from the trajectory reference. If we write
         # defaults AFTER, we overwrite the trajectory-initialized fingers with zeros.
         robot = self.scene["robot"]
-        init_joint_pos = robot.data.default_joint_pos[env_ids_t].clone()
+        init_joint_pos = _lab.data(robot).default_joint_pos[env_ids_t].clone()
         robot.write_joint_state_to_sim(
             init_joint_pos,
             torch.zeros_like(init_joint_pos),
@@ -163,7 +171,7 @@ class EvalEnv(ManagerBasedRLEnv):
         # independently (the `robot` write above only covers the right+head view).
         if _split_artic.enabled():
             robot_left = self.scene["robot_left"]
-            init_left = robot_left.data.default_joint_pos[env_ids_t].clone()
+            init_left = _lab.data(robot_left).default_joint_pos[env_ids_t].clone()
             robot_left.write_joint_state_to_sim(
                 init_left,
                 torch.zeros_like(init_left),
@@ -174,6 +182,7 @@ class EvalEnv(ManagerBasedRLEnv):
         # reset_hands_to_trajectory (in the event manager) overwrites finger joints
         # with the trajectory reference, which is the correct initialization.
         super()._reset_idx(env_ids)
+        _lab.invalidate_reset_contacts(self.scene, env_ids_t)
 
     def step(self, action):
         """Step with optional debug marker visualization."""
@@ -193,7 +202,11 @@ class EvalEnv(ManagerBasedRLEnv):
         ``step``) or a gym render mode (the video wrapper renders through it). Otherwise the per-step update is skipped:
         it only reads state and writes the /Visuals point instancers (no physics prim), and costs two device-to-host
         syncs plus two USD writes per marker per step. Prints ``[MARKERS]`` once when it first skips."""
-        if self.render_mode is not None or self.sim.has_gui() or self.sim.has_rtx_sensors():
+        # Follow ManagerBasedRLEnv.step. Lab 3.1 combines GUI, RTX and XR in this property.
+        rendering = getattr(self.sim, "is_rendering", None)
+        if rendering is None:
+            rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
+        if self.render_mode is not None or rendering:
             return True
         if not getattr(self, "_markers_skip_logged", False):
             self._markers_skip_logged = True
@@ -322,7 +335,7 @@ class EvalEnv(ManagerBasedRLEnv):
 
     def _update_debug_markers_right(self):
         """RIGHT wrist + object markers (env 0)."""
-        import isaaclab.utils.math as math_utils  # noqa: F401
+        from dexengine.rl import lab_math as math_utils  # noqa: F401
 
         robot = self.scene["robot"]
 
@@ -347,8 +360,8 @@ class EvalEnv(ManagerBasedRLEnv):
         # action/obs/reward mount (the same Rz(-90)/0.0555 mount).
         from dexengine.rl.tasks.mdp.wrist_kinematics import link7_to_virtual_wrist, mount_tensors
 
-        link7_pos = robot.data.body_pos_w[0:1, self._debug_ee_idx]
-        link7_quat = robot.data.body_quat_w[0:1, self._debug_ee_idx]
+        link7_pos = _lab.data(robot).body_pos_w[0:1, self._debug_ee_idx]
+        link7_quat = _lab.data(robot).body_quat_w[0:1, self._debug_ee_idx]
         _r_fwd, _, _t_off = mount_tensors(robot, "right", self.device)
         wrist_pos, wrist_quat = link7_to_virtual_wrist(link7_pos, link7_quat, _r_fwd, _t_off)
 
@@ -383,7 +396,9 @@ class EvalEnv(ManagerBasedRLEnv):
             try:
                 _ok = "object_right" if "object_right" in self.scene.keys() else "object"  # noqa: SIM118  — InteractiveScene has no __contains__
                 obj = self.scene[_ok]
-                self._marker_obj_current_frame.visualize(obj.data.root_pos_w[0:1], obj.data.root_quat_w[0:1])
+                self._marker_obj_current_frame.visualize(
+                    _lab.data(obj).root_pos_w[0:1], _lab.data(obj).root_quat_w[0:1]
+                )
                 ref_state = self.trajectory_manager.get_reference_state(self.episode_length_buf)
                 ref_obj_pos = ref_state["right_obj_pos"][0:1] + self.scene.env_origins[0:1]
                 ref_obj_quat = ref_state["right_obj_quat"][0:1]
@@ -431,8 +446,8 @@ class EvalEnv(ManagerBasedRLEnv):
                 # two can never diverge from the action/obs/reward mount.
                 from dexengine.rl.tasks.mdp.wrist_kinematics import link7_to_virtual_wrist, mount_tensors
 
-                l_link7_pos = left_robot.data.body_pos_w[0:1, self._debug_ee_idx_left]
-                l_link7_quat = left_robot.data.body_quat_w[0:1, self._debug_ee_idx_left]
+                l_link7_pos = _lab.data(left_robot).body_pos_w[0:1, self._debug_ee_idx_left]
+                l_link7_quat = _lab.data(left_robot).body_quat_w[0:1, self._debug_ee_idx_left]
                 _lr_fwd, _, _lt_off = mount_tensors(left_robot, "left", self.device)
                 l_wrist_pos, l_wrist_quat = link7_to_virtual_wrist(l_link7_pos, l_link7_quat, _lr_fwd, _lt_off)
                 self._marker_wrist_current_frame_left.visualize(l_wrist_pos, l_wrist_quat)
@@ -460,7 +475,9 @@ class EvalEnv(ManagerBasedRLEnv):
         if getattr(self, "_marker_obj_current_frame_left", None) is not None:
             try:
                 obj_l = self.scene["object_left"]
-                self._marker_obj_current_frame_left.visualize(obj_l.data.root_pos_w[0:1], obj_l.data.root_quat_w[0:1])
+                self._marker_obj_current_frame_left.visualize(
+                    _lab.data(obj_l).root_pos_w[0:1], _lab.data(obj_l).root_quat_w[0:1]
+                )
                 ref_state_l = self.trajectory_manager.get_reference_state(self.episode_length_buf)
                 ref_obj_pos_l = ref_state_l["left_obj_pos"][0:1] + self.scene.env_origins[0:1]
                 ref_obj_quat_l = ref_state_l["left_obj_quat"][0:1]

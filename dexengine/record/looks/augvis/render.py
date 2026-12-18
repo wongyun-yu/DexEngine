@@ -32,6 +32,7 @@ from dexengine.record.looks.augvis import swept as SW
 from dexengine.record.render import body as BODY
 from dexengine.record.render import cameras as CAMS
 from dexengine.record.render import rig as RIG
+from dexengine.rl import lab_api as _lab
 
 MARK = AC.MARK
 STRIDE = 2
@@ -94,7 +95,7 @@ class _Run:
                 sw.add(pts, r)
             rig.render(2)
             exo_p = (
-                exo_cam.data.pos_w[0].detach().cpu().numpy().astype(float)
+                _lab.data(exo_cam).pos_w[0].detach().cpu().numpy().astype(float)
                 if exo_cam is not None
                 else np.asarray(rig.exo_pos_w, float)
             )
@@ -175,7 +176,7 @@ class _Run:
                 self.write(t)
                 for a in arts:
                     a.update(1e-6)
-                    B = a.data.body_pos_w[0].detach().cpu().numpy().astype(float)
+                    B = _lab.data(a).body_pos_w[0].detach().cpu().numpy().astype(float)
                     pts = [B] + [
                         B[i0]
                         + np.linspace(0, 1, max(2, int(np.linalg.norm(B[i1] - B[i0]) / SW.SEG_M) + 1))[:, None]
@@ -185,7 +186,7 @@ class _Run:
                     sw.add(np.concatenate(pts), SW.R_LINK)
                 for b, r in zip(self.objs, orad, strict=True):
                     b.asset.update(1e-6)
-                    sw.add(b.asset.data.root_pos_w[0:1].detach().cpu().numpy().astype(float), r)
+                    sw.add(_lab.data(b.asset).root_pos_w[0:1].detach().cpu().numpy().astype(float), r)
             else:
                 for b in art_binds:
                     B = poses[b.name]["body_pos"][t]

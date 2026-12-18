@@ -28,6 +28,8 @@ import json
 import numpy as np
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 TAG = "[ARM_PEN] "
 SPLIT_TAG = "[ARM_PEN_SPLIT] "  # the joint cut by the split was added as a joint pair (prefix distinct from TAG)
 PEN_EPS_MM = 0.5  # minimum depth counted as penetration, above float and hull-approximation noise
@@ -192,7 +194,7 @@ def pair_table(hulls: list[dict], joints: set) -> tuple[list[tuple[int, int, int
 def depth(va, pa, qa, pb, qb, planes_b) -> torch.Tensor:
     """Max depth (K,) [m] of hull a's samples (body coordinates va (K,P,3), pose pa (K,3), qa (K,4) wxyz) inside hull
     b (pose pb, qb, planes_b (K,F,4)): for a point inside every face, the distance to the nearest face."""
-    from isaaclab.utils.math import quat_apply, quat_apply_inverse  # wxyz in this build
+    from dexengine.rl.lab_math import quat_apply, quat_apply_inverse  # wxyz in this build
 
     v = va.shape[1]
     w = quat_apply(qa[:, None].expand(-1, v, 4), va) + pa[:, None]
@@ -239,7 +241,7 @@ class ArmPen:
         env = (~done_mask[: len(self.ctx)]).nonzero().squeeze(-1)
         if not len(env):
             return
-        from isaaclab.utils.math import quat_apply
+        from dexengine.rl.lab_math import quat_apply
 
         pos, quat = self.poses()
         p, q = pos[env][:, self.hb], quat[env][:, self.hb]  # (M, H, 3|4)
@@ -344,8 +346,8 @@ def collector_for(raw_env, clip_names: list[str] | None, num_clips: int) -> ArmP
 
     def poses():
         return (
-            torch.cat([a.data.body_link_pos_w for a in assets], 1),
-            torch.cat([a.data.body_link_quat_w for a in assets], 1),
+            torch.cat([_lab.data(a).body_link_pos_w for a in assets], 1),
+            torch.cat([_lab.data(a).body_link_quat_w for a in assets], 1),
         )
 
     names = list(clip_names) if clip_names else [f"clip_{i}" for i in range(num_clips)]

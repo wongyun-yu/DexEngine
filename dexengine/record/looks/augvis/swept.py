@@ -13,6 +13,8 @@ from pathlib import Path
 from dexengine.core.errors import InputMissingError
 from dexengine.record.looks import look_d as LOOK
 from dexengine.record.looks.augvis import catalog as AC
+from dexengine.record.looks.augvis.model_paths import deactivate_replaced_materialx, model_path
+from dexengine.rl import lab_api as _lab
 
 MARK = AC.MARK
 R_LINK, OBJ_PAD, CLEAR_M, EDGE_M, GRID_M, SEG_M = 0.07, 0.02, 0.03, 0.04, 0.01, 0.03
@@ -24,7 +26,7 @@ SIGHT_PAD_M, PAIR_GAP_M = 0.01, 0.02  # sight-line cylinder pad, distractor pair
 def joint_pairs(stage, art) -> list[tuple[int, int]]:
     from pxr import Usd, UsdPhysics
 
-    rootp = art.cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0").replace("env_.*", "env_0")
+    rootp = _lab.env_prim_path(art.cfg.prim_path)
     names = list(art.body_names)
     pairs = set()
     for p in Usd.PrimRange(stage.GetPrimAtPath(rootp)):
@@ -272,14 +274,13 @@ def rebind_model_materials(stage, root_path: str, tag: str) -> dict:
         UsdShade.MaterialBindingAPI.Apply(prim).Bind(made[key], bindingStrength=UsdShade.Tokens.strongerThanDescendants)
     if not made:
         raise InputMissingError(f"{MARK} {root_path}: model materials not found (no mesh bindings)")
+    deactivate_replaced_materialx(stage.GetPrimAtPath(root_path))
     return out
 
 
 def spawn_distractor(stage, path: str, usd: str, yaw: float) -> tuple:
     """Reference at the origin · yaw · up axis · units -> (translate op, extent lo, hi)."""
     from pxr import Gf, Usd, UsdGeom
-
-    from dexengine.record.looks.augvis.model_paths import model_path
 
     usd = model_path(Path(usd))
     ref = Usd.Stage.Open(usd, Usd.Stage.LoadNone)

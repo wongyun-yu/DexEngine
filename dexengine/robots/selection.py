@@ -48,8 +48,8 @@ from dexengine.core.floating import data_world_arm, mode_canon_path
 from dexengine.core.hands import HAND_REGISTRY, HandSpec
 from dexengine.core.mounts import MOUNT_REGISTRY
 from dexengine.core.repo import FULL_ROBOT_URDF_DIR, REPO_ROOT
-from dexengine.rl.tasks.scene.split_artic import split_urdf_pair, split_usd_pair
 from dexengine.robots import derived_usd
+from dexengine.robots.split_paths import split_urdf_pair, split_usd_pair
 
 
 def bake_meta_file(usd_path: str) -> pathlib.Path:
@@ -68,6 +68,7 @@ def baked_urdf_path(usd_path) -> pathlib.Path | None:
     except OSError:
         return None
     return None
+
 
 #: Robot USD cache root (untracked ``data/usd_cache``) — under the data root (``layout.data_root``: env
 #: DEXENGINE_MAIN_ROOT), so a code-only worktree reads the main checkout's cache; without one, under this checkout.
@@ -374,7 +375,7 @@ def required_robot_files(arm: str, kind: str, merged) -> tuple[pathlib.Path, ...
     ``kind`` = ``"usd"`` (``merged`` = the merged combo USD, ``combo_usd_path``) | ``"urdf"`` (the merged combo URDF).
     A normal arm = the merged body only (the split R/L USDs of split wiring are required separately when the cfg is
     assembled, by ``split_artic.split_usd_paths``). A floating hand (``ArmSpec.is_floating``) = the per-side split
-    pair only, it has no merged body. The pair's naming rule belongs to ``split_artic``."""
+    pair only, it has no merged body. The pair's naming rule belongs to ``robots.split_paths``."""
     if kind not in ("usd", "urdf"):
         raise ValueError(f"[robot_selection] required_robot_files: kind must be usd|urdf (got {kind!r})")
     if not getattr(ARM_REGISTRY.get(arm), "is_floating", False):

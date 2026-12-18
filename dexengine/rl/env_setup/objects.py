@@ -9,6 +9,7 @@ import os
 from dexengine.placement.coords import (
     core as _coords_hz,
 )  # home of the empty-slot hidden z (imports without Isaac; the same value as the collection form)
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.env_setup.object_mass import object_collision_props, object_rigid_props
 from dexengine.rl.tasks import env_flags
 from dexengine.rl.tasks.scene.collision_groups import require_env_groups
@@ -51,7 +52,7 @@ def build_object_entity_cfg(args_cli, ctx_label, side: str, usd_attr: str, init_
         return RigidObjectCfg(
             prim_path=prim_path,
             spawn=build_object_spawn_cfg(args_cli, ctx_label, usd_attr=usd_attr),
-            init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(init_pos), rot=(1.0, 0.0, 0.0, 0.0)),
+            init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(init_pos), rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0))),
         )
     from dexengine.rl.tasks.mdp.artic_parts import require_one_kind
 
@@ -69,10 +70,11 @@ def build_object_entity_cfg(args_cli, ctx_label, side: str, usd_attr: str, init_
         prim_path=prim_path,
         spawn=spawn,
         init_state=ArticulationCfg.InitialStateCfg(
-            pos=tuple(init_pos), rot=(1.0, 0.0, 0.0, 0.0), joint_pos={".*": 0.0}, joint_vel={".*": 0.0}
+            pos=tuple(init_pos), rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0)), joint_pos={".*": 0.0}, joint_vel={".*": 0.0}
         ),
         actuators={
-            "artic": ImplicitActuatorCfg(
+            "artic": _lab.implicit_actuator(
+                ImplicitActuatorCfg,
                 joint_names_expr=[".*"],
                 stiffness=0.0,
                 damping=ARTIC_JOINT_DAMPING,
@@ -191,7 +193,9 @@ def _stand_static_bodies(cfg, ctx_label, RigidObjectCfg, _cp, _exv, _oh, _su, se
                     visible=False,
                     rigid_props=_su.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True),
                 ),
-                init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, AERIAL_HIDDEN_Z), rot=(1.0, 0.0, 0.0, 0.0)),
+                init_state=RigidObjectCfg.InitialStateCfg(
+                    pos=(0.0, 0.0, AERIAL_HIDDEN_Z), rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0))
+                ),
             ),
         )
         rows.append({"name": r["name"], "obj_id": r["obj_id"], "source": r["source"], "usd": usd})
@@ -277,7 +281,9 @@ def _slot_entity(cfg, name: str, prim_leaf: str, assets: list, contact: bool = F
         RigidObjectCfg(
             prim_path="{ENV_REGEX_NS}/" + prim_leaf,
             spawn=MultiAssetSpawnerCfg(assets_cfg=assets, random_choice=False, activate_contact_sensors=contact),
-            init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, AERIAL_HIDDEN_Z), rot=(1.0, 0.0, 0.0, 0.0)),
+            init_state=RigidObjectCfg.InitialStateCfg(
+                pos=(0.0, 0.0, AERIAL_HIDDEN_Z), rot=_lab.to_lab((1.0, 0.0, 0.0, 0.0))
+            ),
         ),
     )
 

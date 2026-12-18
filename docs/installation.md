@@ -19,7 +19,7 @@ Two Python environments are used:
 System programs: `git-lfs`, and `zstd` and `nice` on `PATH` for recording (the depth frames are written through the
 `zstd` executable, `dexengine/record/render/writer.py`).
 
-The Isaac Lab environment as tested: Isaac Lab's pip installation with its `uv` venv. The steps follow Isaac Lab's
+The original Isaac Lab 2.3 environment as tested: Isaac Lab's pip installation with its `uv` venv. The steps follow Isaac Lab's
 `isaaclab.sh` and `docs/source/setup/installation/pip_installation.rst` at that commit (Linux x86_64); they were not
 re-run for this release.
 
@@ -59,6 +59,37 @@ export ISAACLAB_DIR=<path to IsaacLab>
   every dataset, `generation`, and three TACO inputs). Download them from the [dataset release page](https://huggingface.co/datasets/Wongyun/DexEngine)
   and unpack each with its `SHA256SUMS.<name>` file into its folder under the data root before running a reader;
   folders and digests: [`docs/datasets.md`](datasets.md#shipped-inputs).
+
+## Stage 3 and Stage 4 on Isaac Lab 3.1
+
+Prepare the robot USDs with the Lab 2.3 checkout above. Keep it for asset builds and for replaying
+existing runs. Stages 3 and 4 can also run on **PhysX with Isaac Sim 6.2** in a separate checkout.
+Select that checkout for both training and evaluation. Keep the retargeting environment unchanged.
+
+From the DexEngine checkout, create the separate environment on Linux with a CUDA 13 compatible driver.
+
+```bash
+git clone https://github.com/isaac-sim/IsaacLab.git ../IsaacLab31
+export ISAACLAB_DIR="$(cd ../IsaacLab31 && pwd)"
+(
+  cd "$ISAACLAB_DIR"
+  git checkout --detach f3d97ac395a80cede8267996b44c72df63ff5739
+  UV_PROJECT_ENVIRONMENT="$ISAACLAB_DIR/env_isaaclab" uv sync --frozen --extra isaacsim --no-dev --python 3.12
+)
+lab_python="$ISAACLAB_DIR/env_isaaclab/bin/python"
+uv pip install --python "$lab_python" skrl==1.4.3 pyarrow==23.0.1 zstandard==0.25.0 imageio-ffmpeg==0.6.0 \
+  wandb==0.25.1 protobuf==6.33.6 transforms3d coacd==1.0.7
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+"$lab_python" -c 'from importlib.metadata import version; print({p: version(p) for p in ("isaacsim", "isaaclab", "torch", "skrl", "warp-lang")})'
+```
+
+The measured environment used Python 3.12.13, Torch 2.11.0+cu130, Warp 1.20.1 and skrl 1.4.3.
+Keep the Lab 3.1 lock for MuJoCo and Warp. The `.[isaac]` extra targets Lab 2.3, and the
+upstream skrl extra selects a different major version. The pinned Lab 3.1 checkout uses
+`VERSION` and `env_isaaclab/bin/python` directly. Set `ISAACLAB_DIR` back to the original
+checkout for the legacy stack. Use separate output and cache directories for comparisons.
+Retrain and re-evaluate policies when changing stacks. First-frame shader compilation and live
+pose replay can still take longer on the newer runtime.
 
 ## Robot, hand and scene assets
 

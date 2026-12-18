@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dexengine.record.scene import extras_rules as OCC
+from dexengine.rl import lab_api as _lab
 
 if TYPE_CHECKING:  # the render session imports this module before AppLauncher: numpy inside functions only ([PRE_APP])
     import numpy as np
@@ -383,7 +384,7 @@ def spawn(rows: list[dict], pts: dict, origin: np.ndarray, shift_z: float) -> li
         path = prim_path(gen, k)
         xyz = np.asarray(r["scene_xyz"], float) + origin + np.array([0.0, 0.0, shift_z])
         cfg = su.UsdFileCfg(usd_path=u)
-        cfg.func(path, cfg, translation=tuple(float(v) for v in xyz), orientation=tuple(r["scene_wxyz"]))
+        cfg.func(path, cfg, translation=tuple(float(v) for v in xyz), orientation=_lab.to_lab(tuple(r["scene_wxyz"])))
         removed, left = LOOK._strip_physics(stage.GetPrimAtPath(path))
         if left:
             raise ExtrasError(f"{MARK} {r['name']}: {left} physics APIs left")

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.judge.snapshot_wandb import log_snapshot_to_wandb
 from dexengine.rl.swallow import note_once
 
@@ -228,7 +229,7 @@ def _body_tracking_table(
     )
 
     # Coupling constraint verification (filtered to active envs only)
-    joint_pos = hand_asset.data.joint_pos[active_mask] if n_active > 0 else hand_asset.data.joint_pos
+    joint_pos = _lab.data(hand_asset).joint_pos[active_mask] if n_active > 0 else _lab.data(hand_asset).joint_pos
     _print_coupling_check(side, hand_asset, joint_pos)
 
     record = log_snapshot_to_wandb(

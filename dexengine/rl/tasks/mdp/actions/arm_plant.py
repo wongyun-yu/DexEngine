@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 from dexengine.rl.tasks import switches as rl_switches
 from dexengine.rl.tasks.mdp.actions import arm_command_path as ACP
@@ -100,14 +101,22 @@ def _floating_hand_link_damping(linear: float, angular: float) -> tuple[float, f
     from dexengine.core.floating import BODY_ARM  # noqa: PLC0415
 
     if enabled():
-        raise ValueError(f"{MARK} {SWITCH}={mode()} on the floating hand: it has no arm plant (the hand links follow {BODY_ARM})")
+        raise ValueError(
+            f"{MARK} {SWITCH}={mode()} on the floating hand: it has no arm plant (the hand links follow {BODY_ARM})"
+        )
     hand = active_hand_name()
     path = config_path(BODY_ARM)
     if not (path.is_file() and ACP.hand_matches(load_config(path), hand)):
-        print(f"{MARK} floating hand links: {BODY_ARM} runs no identified plant with {hand} — damping {linear}/{angular}", flush=True)
+        print(
+            f"{MARK} floating hand links: {BODY_ARM} runs no identified plant with {hand} — damping {linear}/{angular}",
+            flush=True,
+        )
         return linear, angular
     d = float(load_config(path)["link_damping"])
-    print(f"{MARK} floating hand links: damping {linear}/{angular} -> {d}/{d} ({BODY_ARM} identified plant, {path.name})", flush=True)
+    print(
+        f"{MARK} floating hand links: damping {linear}/{angular} -> {d}/{d} ({BODY_ARM} identified plant, {path.name})",
+        flush=True,
+    )
     return d, d
 
 
@@ -309,12 +318,12 @@ class ArmPlant:
     def _write_distal_mass(self, robot) -> None:
         """Mass and centre of mass of the last arm link's body changed so that everything beyond the last arm joint
         has the mass and centre of mass of the robot's own description (the body's inertia tensor stays as built)."""
-        view = robot.root_physx_view
+        view = _lab.view(robot)
         masses, coms = view.get_masses().clone(), view.get_coms().clone()
         # The hand's centre of mass is taken at the default joint pose; the state the simulation is in is put back
         # afterwards (the plant is bound in the middle of a step, with the arms wherever the episode started).
-        q_now, qd_now = robot.data.joint_pos.clone(), robot.data.joint_vel.clone()
-        q0 = robot.data.default_joint_pos.clone()
+        q_now, qd_now = _lab.data(robot).joint_pos.clone(), _lab.data(robot).joint_vel.clone()
+        q0 = _lab.data(robot).default_joint_pos.clone()
         robot.write_joint_state_to_sim(q0, torch.zeros_like(q0))
         robot._physics_sim_view.update_articulations_kinematic()
         transforms = view.get_link_transforms()[0].cpu().numpy()
@@ -360,9 +369,9 @@ class ArmPlant:
         for s in self.sides if side is None else [side]:
             sel, ids_i32 = self._joint_views(s)
             q_tgt = (
-                robot.data.joint_pos_target[env_ids, sel]
+                _lab.data(robot).joint_pos_target[env_ids, sel]
                 if isinstance(sel, slice)
-                else robot.data.joint_pos_target[env_ids][:, sel]
+                else _lab.data(robot).joint_pos_target[env_ids][:, sel]
             )
             self.path[s].reset(env_ids, q_tgt)
             if self.dr_scale > 0.0 or self.dr_bias_nm > 0.0:
@@ -370,7 +379,7 @@ class ArmPlant:
 
                 _dist.reset_arm_plant_dr(self, env_ids, s)
             w = self._warp.get(s)
-            if w is not None and robot.data.joint_pos.is_cuda:
+            if w is not None and _lab.data(robot).joint_pos.is_cuda:
                 if isinstance(env_ids, slice):
                     env_i64 = torch.arange(self.num_envs, dtype=torch.int64, device=self.device)[env_ids]
                 elif isinstance(env_ids, torch.Tensor) and env_ids.dtype == torch.bool:
@@ -379,21 +388,21 @@ class ArmPlant:
                     env_i64 = torch.as_tensor(env_ids, dtype=torch.int64, device=self.device)
                 if env_i64.numel() > 0:
                     env_i64 = torch.where(env_i64 < 0, env_i64 + self.num_envs, env_i64)
-                    w.reset_subset(robot.data.joint_pos, ids_i32, env_i64, self._d[s], self.tau[s])
+                    w.reset_subset(_lab.data(robot).joint_pos, ids_i32, env_i64, self._d[s], self.tau[s])
             else:
                 self.tau[s][env_ids] = 0.0
                 if self._d[s] is not None:  # not the previous episode's D until the next recomputation
                     q_cur = (
-                        robot.data.joint_pos[env_ids, sel]
+                        _lab.data(robot).joint_pos[env_ids, sel]
                         if isinstance(sel, slice)
-                        else robot.data.joint_pos[env_ids][:, sel]
+                        else _lab.data(robot).joint_pos[env_ids][:, sel]
                     )
                     self._d[s][env_ids] = self.model[s].damping(q_cur).float()
 
     def _check_drive_is_off(self, robot) -> None:
         """The law replaces the drive: a gain written on the arm joints after ``bind`` would act on top of it."""
         for name in ("joint_stiffness", "joint_damping"):
-            gains = getattr(robot.data, name, None)
+            gains = getattr(_lab.data(robot), name, None)
             for side in self.sides:
                 if gains is not None and float(gains[:, self.joint_ids[side]].abs().max()) > 0.0:
                     raise RuntimeError(
@@ -404,24 +413,24 @@ class ArmPlant:
     def _advance(self, robot, side: str) -> None:
         sel, ids_i32 = self._joint_views(side)
         v, path = self.val[side], self.path[side]
-        cmd = robot.data.joint_pos_target[:, sel]
+        cmd = _lab.data(robot).joint_pos_target[:, sel]
         if not path.started:
             path.reset(slice(None), cmd)
         q_ref, qd_ref = path.step(cmd)
         recompute_d = self._d[side] is None or self._count % self.damping_every == 0
         w = self._warp.get(side)
         if self._backend == "warp":
-            if w is None or not (robot.data.joint_pos.is_cuda and robot.data.joint_vel.is_cuda):
+            if w is None or not (_lab.data(robot).joint_pos.is_cuda and _lab.data(robot).joint_vel.is_cuda):
                 raise RuntimeError(
                     f"{MARK} backend=warp expected CUDA tensors and Warp cache for side {side!r} "
-                    f"(warp_cache={w is not None}, pos_cuda={robot.data.joint_pos.is_cuda})"
+                    f"(warp_cache={w is not None}, pos_cuda={_lab.data(robot).joint_pos.is_cuda})"
                 )
             if self._d[side] is None:
                 self._d[side] = torch.empty(self.num_envs, N_JOINTS, N_JOINTS, dtype=torch.float32, device=self.device)
                 recompute_d = True
             w.step(
-                robot.data.joint_pos,
-                robot.data.joint_vel,
+                _lab.data(robot).joint_pos,
+                _lab.data(robot).joint_vel,
                 ids_i32,
                 q_ref,
                 qd_ref,
@@ -437,7 +446,7 @@ class ArmPlant:
 
                 self.tau[side] = _dist.apply_arm_plant_dr(self, side, self.tau[side], self.cap)
             return
-        q, qd = robot.data.joint_pos[:, sel], robot.data.joint_vel[:, sel]
+        q, qd = _lab.data(robot).joint_pos[:, sel], _lab.data(robot).joint_vel[:, sel]
         if recompute_d:
             self._d[side] = self.model[side].damping(q).float()
         dv = (qd_ref - qd) * v["sqrt_d_scale"]

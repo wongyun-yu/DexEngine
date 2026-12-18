@@ -171,6 +171,23 @@ def _reuse_app(launcher) -> None:
     )
 
 
+def _replace_stage(context, create_new_stage, app) -> tuple[int, int]:
+    """Lab 3 clears Kit's USD context at env.close and attaches the new stage on startup."""
+    from dexengine.rl import lab_api
+
+    prior = context.get_stage()
+    old = 0 if prior is None and lab_api.LAB3 else sum(1 for _ in prior.TraverseAll())
+    del prior
+    created = create_new_stage()
+    app.update()
+    # In 2.3 the factory attached directly to Kit. In 3.1 the returned USD
+    # stage is current in Lab's stage cache before Kit takes ownership.
+    current = created if lab_api.LAB3 else context.get_stage()
+    if current is None:
+        raise RuntimeError(f"{PERSIST_MARK} no new USD stage after scene transition")
+    return old, sum(1 for _ in current.TraverseAll())
+
+
 def _next_stage(app) -> str:
     """Between clips: stop the timeline -> a new USD stage (drops every prim, material, light, camera and augmentation
     of the previous clip) -> collect the previous clip's Python objects (gc, empty the torch cache). The marker carries
@@ -189,10 +206,7 @@ def _next_stage(app) -> str:
     print(LG.clear("Kit-reuse worker: next clip's stage"), flush=True)  # the token belongs to the stage being dropped
     omni.timeline.get_timeline_interface().stop()
     app.update()
-    old = sum(1 for _ in omni.usd.get_context().get_stage().TraverseAll())
-    create_new_stage()
-    app.update()
-    new = sum(1 for _ in omni.usd.get_context().get_stage().TraverseAll())
+    old, new = _replace_stage(omni.usd.get_context(), create_new_stage, app)
     gc.collect()
     torch.cuda.empty_cache()
     mib = (torch.cuda.memory_allocated() >> 20, torch.cuda.memory_reserved() >> 20)
@@ -429,7 +443,7 @@ def _end_job(i: int, j: dict, jf: Path, memory: PG.WorkerMemory) -> bool:
     if retire:
         print(
             f"{PERSIST_MARK} memory gate: RSS {rss} MiB · baseline {memory.baseline} x {memory.growth} · "
-            f"cap {memory.cap} · this worker closes here (the next job gets a new worker)",
+            f"cap {memory.cap} · reserve {memory.reserve} MiB · close worker after this job",
             flush=True,
         )
     return retire
@@ -457,7 +471,11 @@ def render_clips(queue: str, owner: int, hooks: dict) -> None:
         flush=True,
     )
     PG.watch_owner(owner)
-    memory = PG.WorkerMemory(rss_abs_max_mib(), RSS_GROW_MAX)
+    from dexengine.rl.lab_api import LAB3
+
+    # Kit 6 retained 7.2 GiB after one four-look material batch and another
+    # batch added more than 8 GiB. Leave 10 GiB free before accepting more work.
+    memory = PG.WorkerMemory(rss_abs_max_mib(), RSS_GROW_MAX, reserve=10240 if LAB3 else 0)
     PG.watch_rss(memory.cap)
     sys.meta_path.insert(0, PostImport(hooks))
     launcher = app = env0 = key0 = None

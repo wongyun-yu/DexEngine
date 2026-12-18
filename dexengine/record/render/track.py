@@ -19,6 +19,7 @@ import hashlib
 import json
 
 from dexengine.record.rollout import recorder as REC  # owner of the force channel kind (old records included)
+from dexengine.rl import lab_api as _lab
 
 MARK = "[TRACK_CACHE]"
 _MEM: dict = {}  # key -> (groups, per, sides | None, trajectory name) · insertion/use order (LRU)
@@ -31,7 +32,7 @@ def _record_step_poses(pbuf: dict, pose_binds: list) -> None:
     import numpy as np
 
     for b in pose_binds:
-        d = b.asset.data
+        d = _lab.data(b.asset)
         e = pbuf[b.name]
         if hasattr(d, "body_pos_w") and d.body_pos_w is not None:
             e["bp"].append(d.body_pos_w[0].detach().cpu().numpy().astype(np.float64))
@@ -102,7 +103,7 @@ def track_points(
             _record_step_poses(_pbuf, _pose_binds)
         hp = []
         for s in side_links:
-            P = np.concatenate([a.data.body_pos_w[0, i].detach().cpu().numpy() for a, i in idx[s] if i])
+            P = np.concatenate([_lab.data(a).body_pos_w[0, i].detach().cpu().numpy() for a, i in idx[s] if i])
             hands.append(P)
             if sides is not None:
                 sd = sides.setdefault(s, {"links": [a.body_names[j] for a, i in idx[s] for j in i], "pts": []})
@@ -110,7 +111,7 @@ def track_points(
             if s in active:
                 core.append(P.mean(0, keepdims=True))
                 hp.append(P.astype(float))
-        obj += [o.data.root_pos_w[0:1].detach().cpu().numpy() for o in objs]
+        obj += [_lab.data(o).root_pos_w[0:1].detach().cpu().numpy() for o in objs]
         per["hand"].append(np.concatenate(hp) if hp else np.zeros((0, 3)))
         per["object"].append(np.concatenate(obj[len(obj) - len(objs) :]).astype(float) if objs else np.zeros((0, 3)))
     if _pbuf is not None:

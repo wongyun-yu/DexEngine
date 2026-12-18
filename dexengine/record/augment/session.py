@@ -19,6 +19,7 @@ from pathlib import Path
 
 from dexengine.core.errors import InputMissingError
 from dexengine.core.repo import REPO_ROOT
+from dexengine.rl import lab_api as _lab
 
 HERE = Path(__file__).resolve().parent
 ROOT = REPO_ROOT  # tree root
@@ -97,7 +98,7 @@ def v4_fresh_obs(env, obs, batch: int):
     if o != new.shape[-1]:
         raise SystemExit(f"[V4_OBS_REFRESH] sum of term widths {o} != obs width {new.shape[-1]}")
     jv = " · ".join(
-        f"{k} {a.data.joint_vel.abs().max().item():.4f}"
+        f"{k} {_lab.data(a).joint_vel.abs().max().item():.4f}"
         for k, a in env.scene.articulations.items()
         if k.startswith("robot")
     )

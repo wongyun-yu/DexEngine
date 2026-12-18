@@ -36,19 +36,23 @@ from dexengine.rl.launch.process import (  # pre-Kit safe (no numpy/torch/warp/s
 # is invoked directly outside dexengine.rl.launch.process; explicit caller env still wins.
 os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", _RL_MEM_ENV["TORCHINDUCTOR_COMPILE_THREADS"])
 
+from dexengine.rl import lab_api as _lab
+
 _preapp.watch()
-
-from isaaclab.app import AppLauncher
-
 from dexengine.rl.args import build_parser
 from dexengine.rl.isaac_cli import (  # stdlib only
     SIM_DEVICE_MARK,
     add_app_launcher_args,
     exit_nonzero_on_uncaught,
+    notify_launched,
     sim_device,
 )
 
 parser = build_parser()
+# In 3.1 AppLauncher imports Torch and Gymnasium even when parsing arguments.
+_preapp.assert_clean()
+from isaaclab.app import AppLauncher
+
 add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -133,7 +137,8 @@ except ValueError as _e_look:
 print(f"{_TK.LOOK_MARK} mode check: {'train-lite' if _look_lite else 'full'} (entry={_ENTRY})", flush=True)
 
 # Kit loads its own numpy first: nothing above may have imported numpy/torch (dies naming the import chain).
-_preapp.assert_clean()
+if not _lab.LAB3:
+    _preapp.assert_clean()
 
 from dexengine.rl.cli_entry import preflight as _preflight  # stdlib only
 
@@ -158,6 +163,7 @@ if args_cli.task == "train" and (args_cli.num_envs is None or args_cli.num_envs 
     _carb_fx.settings.get_settings().set_bool("/physics/fabricEnabled", False)
     print("[FABRIC] training (no video) — /physics/fabricEnabled=false", flush=True)
 _preapp.stop()
+notify_launched()
 
 # Multi-GPU (--distributed, torchrun): AppLauncher has bound this process to cuda:LOCAL_RANK and skrl's
 # `config.torch` initializes the NCCL process group from the torchrun env at its first import (in the runner).
@@ -267,9 +273,9 @@ def _construct_env(gym_id, num_envs, data_dir, sequence, seed, extra_cfg_fn, rec
     cfg.scene.num_envs = num_envs
     # The PhysX GPU collision stack follows the env count (physx_buffers.collision_stack, the one rule; checked on the
     # stage after load by [PHYSX_BUFFERS]).
-    cfg.sim.physx.gpu_collision_stack_size = collision_stack(num_envs)
+    _lab.physx(cfg.sim).gpu_collision_stack_size = collision_stack(num_envs)
     _skip_c, _skip_p = getattr(cfg, "_physx_cap_overrides", (False, False))
-    _scaled_pb = scale_physx_buffers(cfg.sim.physx, num_envs, skip_contact=_skip_c, skip_patch=_skip_p)
+    _scaled_pb = scale_physx_buffers(_lab.physx(cfg.sim), num_envs, skip_contact=_skip_c, skip_patch=_skip_p)
     if _scaled_pb:
         print(f"[PHYSX_BUFFERS] scaled for NE={num_envs}: { {k: v[1] for k, v in _scaled_pb.items()} }", flush=True)
     # The env cfg's sim device (buffers, PhysX pipeline) follows AppLauncher's --device; multi-GPU pins it to this

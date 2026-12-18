@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.env_setup.sides import FINGERTIP_BODY_INDICES, PALM_BODY_INDEX
 from dexengine.rl.judge.snapshot_report import print_policy_std_and_rewards
 
@@ -163,7 +164,7 @@ def _current_body_positions(raw_env, traj_mgr, side, iteration, rollouts, diag, 
     """Current body positions (world -> env-local)."""
     body_ids_isaac = traj_mgr.right_body_ids_isaac if side == "right" else traj_mgr.left_body_ids_isaac
     body_ids_t = torch.tensor(body_ids_isaac, device=device, dtype=torch.long)
-    cur_pos = hand_asset.data.body_link_pos_w[:, body_ids_t, :] - raw_env.scene.env_origins.unsqueeze(1)
+    cur_pos = _lab.data(hand_asset).body_link_pos_w[:, body_ids_t, :] - raw_env.scene.env_origins.unsqueeze(1)
 
     # Per-body L2 errors: (N, 13)
     errors = torch.norm(ref_pos - cur_pos, dim=-1)

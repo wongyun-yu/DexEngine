@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
@@ -90,7 +92,7 @@ def _cached_hand_materials(env: ManagerBasedEnv, name: str, art) -> torch.Tensor
         cache = env._hand_fric_mat_cache = {}
     mat = cache.get(name)
     if mat is None:
-        mat = art.root_physx_view.get_material_properties().clone()
+        mat = _lab.view(art).get_material_properties().clone()
         cache[name] = mat
     return mat
 
@@ -129,7 +131,7 @@ def ramp_hand_friction(
         mat = _cached_hand_materials(env, name, art)
         mat[:, :, 0] = cur
         mat[:, :, 1] = cur
-        art.root_physx_view.set_material_properties(mat, all_ids)
+        _lab.view(art).set_material_properties(mat, all_ids)
     if done:
         env._hand_friction_ramp_done = True
 
@@ -164,4 +166,4 @@ def randomize_hand_friction_at_reset(
         v = vals.unsqueeze(-1).expand(-1, mat.shape[1])
         mat[env_ids_cpu, :, 0] = v
         mat[env_ids_cpu, :, 1] = v
-        art.root_physx_view.set_material_properties(mat, env_ids_cpu)
+        _lab.view(art).set_material_properties(mat, env_ids_cpu)

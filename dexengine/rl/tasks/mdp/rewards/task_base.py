@@ -8,6 +8,7 @@ import torch
 
 from isaaclab.managers import ManagerTermBase, RewardTermCfg
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.mdp.naming import resolve_palm_body_id, resolve_tip_body_names
 
 if TYPE_CHECKING:
@@ -39,7 +40,7 @@ class _TaskRewardBase(ManagerTermBase):
         self._tip_body_ids = []
         for name in tip_names:
             try:
-                self._tip_body_ids.append(hand.data.body_names.index(name))
+                self._tip_body_ids.append(_lab.data(hand).body_names.index(name))
             except ValueError:  # noqa: PERF203 — each tip body is looked up alone; a missing one maps to body 0
                 self._tip_body_ids.append(0)
         self._tip_body_ids_tensor = torch.tensor(self._tip_body_ids, device=env.device)

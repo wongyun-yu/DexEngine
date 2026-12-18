@@ -8,6 +8,7 @@ randomisation unless an ``--enable_physics_dr`` mode is asked for, reset-pose ra
 Isaac-side (imports ``dexengine.rl.env_setup.build``): import after the AppLauncher, as ``eval.run`` does.
 """
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.env_setup.build import _apply_shared_object
 from dexengine.rl.env_setup.object_mass import apply_object_mass
 from dexengine.rl.env_setup.object_rewards import add_obj_keypoint_terms
@@ -340,8 +341,8 @@ def _eval_obs_rewards_and_parity(cfg, args_cli, _eval_train_parity):
 def _eval_finger_gains(cfg, args_cli):
     """Finger actuator overrides (--finger_effort/velocity/kd/kp) on every articulation, as in training."""
     _fg = {
-        "effort_limit_sim": getattr(args_cli, "finger_effort", None),
-        "velocity_limit_sim": getattr(args_cli, "finger_velocity", None),
+        _lab.EFFORT: getattr(args_cli, "finger_effort", None),
+        _lab.VELOCITY: getattr(args_cli, "finger_velocity", None),
         "damping": getattr(args_cli, "finger_kd", None),
         "stiffness": getattr(args_cli, "finger_kp", None),
     }
@@ -369,7 +370,7 @@ def _eval_finger_gains(cfg, args_cli):
             _fg_applied = True
             print(
                 f"[eval_cfg_overrides] TRAIN_PARITY FINGER GAINS on {_nm}.{_akey}: "
-                f"effort={_fa.effort_limit_sim} vel={_fa.velocity_limit_sim} "
+                f"effort={getattr(_fa, _lab.EFFORT)} vel={getattr(_fa, _lab.VELOCITY)} "
                 f"Kd={_fa.damping} Kp={_fa.stiffness}"
             )
         if not _fg_applied:  # a finger gain was given but no finger actuator consumes it: fail
@@ -388,6 +389,7 @@ def _eval_obs_v2_and_power(cfg, args_cli):
 
     # Strip the RewardPower term (it saturates and carries no signal on the full robot), as in training.
     from dexengine.rl.tasks.mdp.actions import arm_plant as _AP
+
     if (bool(getattr(args_cli, "strip_power_reward", 0)) or _AP.enabled()) and hasattr(cfg, "rewards"):
         _stripped = []
         for _pw_name in ("power", "power_left"):

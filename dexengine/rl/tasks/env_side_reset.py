@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 
 class PerSideResetMixin:
     """Methods of :class:`ArmResidualTrainEnv` (per-side reset of the bimanual env: per-side rewards, snapping a failed
@@ -188,7 +190,7 @@ class PerSideResetMixin:
             root_state = torch.zeros(len(env_ids), 13, device=self.device)
             root_state[:, :3] = _pp + self.scene.env_origins[env_ids]
             root_state[:, 3:7] = _pq
-            obj.write_root_state_to_sim(root_state, env_ids)
+            obj.write_root_state_to_sim(_lab.to_lab_pose(root_state), env_ids)
 
     def _pss_apply_pending(self):
         """Top-of-step: execute the snaps queued by the previous step's gate fails."""

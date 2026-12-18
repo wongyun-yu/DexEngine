@@ -60,6 +60,7 @@ class, marker [COLLECT_REC]).
 from __future__ import annotations
 
 from dexengine.core.errors import InputMissingError
+from dexengine.rl import lab_api as _lab
 
 K_TOP = 1
 #: number of top ranks in the selection table meta
@@ -368,7 +369,7 @@ def collect_recorder_class(base):
                 self._ora[1] = -float("inf")
             for _k, s, ch, j in self._oracle:
                 col = obj_vals[ch].reshape(n, -1, 3)[:, j]
-                fm = s.data.force_matrix_w.reshape(n, -1, 3).sum(dim=1).float()
+                fm = _lab.data(s).force_matrix_w.reshape(n, -1, 3).sum(dim=1).float()
                 d, ex, ref = oracle_excess(col, fm)
                 self._ora[0] = torch.maximum(self._ora[0], d)
                 self._ora[1] = torch.maximum(self._ora[1], ex)

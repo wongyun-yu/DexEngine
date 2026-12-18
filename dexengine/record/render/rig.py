@@ -20,6 +20,7 @@ import math
 from dexengine.core.errors import InputMissingError
 from dexengine.record.render import cameras as CC
 from dexengine.record.render.virtual_body import MARK as VB_MARK
+from dexengine.rl import lab_api as _lab
 
 STILL_WARMUP = 16  # same count as the canonical RENDER_STILL_WARMUP default (RTX time accumulation)
 CAM_KEYS = ("head_camera", "front_camera", "collect_ego_left", "collect_ego_right", "collect_exo_front")
@@ -61,8 +62,8 @@ def virtual_parity(rig) -> dict:
         raise SystemExit(f"{VIRTUAL_MARK} parity check needs the {BODY_ARM} arm rig (it compares with PhysX)")
     rig.robot.update(1e-6)
     origin = rig.scene.env_origins[rig.e].detach().cpu().numpy().astype(float)
-    base = rig.robot.data.root_pos_w[rig.e].detach().cpu().numpy().astype(float) - origin
-    rot = rig.robot.data.root_quat_w[rig.e].detach().cpu().numpy().astype(float)
+    base = _lab.data(rig.robot).root_pos_w[rig.e].detach().cpu().numpy().astype(float) - origin
+    rot = _lab.data(rig.robot).root_quat_w[rig.e].detach().cpu().numpy().astype(float)
     vh = VB.VirtualHead(VB.VirtualBody.canonical(active_hand_name(), rot, base_pos=base), origin)
     keep = dict(zip(rig.head_names, rig.head_readback(), strict=True))
     worst = {"pos_m": 0.0, "rot_rad": 0.0, "upper_m": 0.0}
@@ -182,7 +183,7 @@ def _check_stereo(self, kz):
             f"[COLLECT_CAM] measured stereo layout mismatch: |B|={np.linalg.norm(base):.4f} "
             f"ortho={ortho:.4f} left_y-right_y={left_y:.4f}"
         )
-    K_l = self.cams["collect_ego_left"].data.intrinsic_matrices[self.e].detach().cpu().numpy().tolist()
+    K_l = _lab.data(self.cams["collect_ego_left"]).intrinsic_matrices[self.e].detach().cpu().numpy().tolist()
     print(
         f"[COLLECT_CAM] measured stereo |B|={np.linalg.norm(base) * 1000:.2f} mm · optical axes orthogonal "
         f"{ortho:+.2e} · left y - right y = {left_y * 1000:+.1f} mm",
@@ -196,14 +197,14 @@ def _exo_dolly(self, pl, pr, d, kz):
     import numpy as np
     import torch
 
-    import isaaclab.utils.math as mu
+    from dexengine.rl import lab_math as mu
 
     fc = self.cams["front_camera"]
-    c0 = fc.data.pos_w[self.e].detach().cpu().numpy().astype(float)
-    q0 = fc.data.quat_w_opengl[self.e].detach().cpu().numpy().astype(float)
+    c0 = _lab.data(fc).pos_w[self.e].detach().cpu().numpy().astype(float)
+    q0 = _lab.data(fc).quat_w_opengl[self.e].detach().cpu().numpy().astype(float)
     R0 = mu.matrix_from_quat(torch.tensor(q0).unsqueeze(0))[0].numpy()
     fwd0 = -R0[:, 2]
-    Kf = fc.data.intrinsic_matrices[self.e].detach().cpu().numpy()
+    Kf = _lab.data(fc).intrinsic_matrices[self.e].detach().cpu().numpy()
     W, H = fc.cfg.width, fc.cfg.height
     names, P_up = self._upper_points()
     pads = np.array([CC.EXO_PAD_HEAD_M if ("head" in n or "camera" in n) else CC.EXO_PAD_BODY_M for n in names])
@@ -213,7 +214,7 @@ def _exo_dolly(self, pl, pr, d, kz):
     c1 = c0 - delta * fwd0
     self.cams["collect_exo_front"].set_world_poses(
         torch.tensor(c1, dtype=torch.float32, device=self.dev).unsqueeze(0),
-        torch.tensor(q0, dtype=torch.float32, device=self.dev).unsqueeze(0),
+        _lab.to_lab(torch.tensor(q0, dtype=torch.float32, device=self.dev).unsqueeze(0)),
         convention="opengl",
         env_ids=self.eids,
     )
@@ -244,7 +245,7 @@ class Rig:
         import omni.usd
         from pxr import Usd, UsdGeom
 
-        from isaaclab.assets import Articulation
+        articulation = _lab.articulation_type()
 
         from dexengine.core.arms import active_arm_spec
         from dexengine.rl.env_setup.objects import AERIAL_HIDDEN_Z  # owner of how far aerial scenes sink the desk
@@ -272,13 +273,13 @@ class Rig:
         self.robot = self.jidx = None
         for k in self.scene.keys():  # noqa: SIM118  # InteractiveScene is not a dict: iteration needs keys()
             a = self.scene[k]
-            if isinstance(a, Articulation) and pj in a.joint_names:
+            if isinstance(a, articulation) and pj in a.joint_names:
                 self.robot, self.jidx = a, a.joint_names.index(pj)
                 break
         if self.robot is None:
             raise InputMissingError(f"[COLLECT_CAM] no articulation has head pitch joint {pj}")
         self.head_joint = pj
-        self.default_deg = math.degrees(float(self.robot.data.default_joint_pos[env_id, self.jidx]))
+        self.default_deg = math.degrees(float(_lab.data(self.robot).default_joint_pos[env_id, self.jidx]))
         self.auto_deg = None
         # every head joint (measured) · pinned joints {name: rad} (set by calibrate; the others take trajectory values)
         self.head_names = tuple(active_arm_spec().head_joint_names)
@@ -288,7 +289,7 @@ class Rig:
             raise SystemExit(f"[COLLECT_CAM] head joints {self.head_names}: must be two (yaw, pitch) (render.framing)")
         self.yaw_joint = self.head_names[0]
         self.canon = {
-            n: float(self.robot.data.default_joint_pos[env_id, i])
+            n: float(_lab.data(self.robot).default_joint_pos[env_id, i])
             for n, i in zip(self.head_names, self.head_ids, strict=True)
         }
         self.framing = None
@@ -304,8 +305,7 @@ class Rig:
         # joints written without a physics step (measured).
         self.rel = {}
         for key in ("collect_ego_left", "collect_ego_right", "head_camera"):
-            cp = self.cams[key].cfg.prim_path.replace("{ENV_REGEX_NS}", f"/World/envs/env_{env_id}")
-            cp = cp.replace("env_.*", f"env_{env_id}")
+            cp = _lab.env_prim_path(self.cams[key].cfg.prim_path, env_id)
             segs = cp.split("/")
             cand = [s for s in segs if s in self.robot.body_names]
             if not cand:
@@ -386,7 +386,7 @@ class Rig:
                 q = HC.mat_to_quat_wxyz(Rc)
                 self.cams[key].set_world_poses(
                     torch.tensor(T[:3, 3], dtype=torch.float32, device=self.dev).unsqueeze(0),
-                    torch.tensor(q, dtype=torch.float32, device=self.dev).unsqueeze(0),
+                    _lab.to_lab(torch.tensor(q, dtype=torch.float32, device=self.dev).unsqueeze(0)),
                     convention="opengl",
                     env_ids=self.eids,
                 )
@@ -430,10 +430,7 @@ class Rig:
 
     def render(self, n: int = STILL_WARMUP) -> None:
         self._clear_fresh_cache()
-        for _ in range(1 + n):
-            self.env.sim.render()
-        for k in self.active:
-            self.cams[k].update(0.0, force_recompute=True)
+        _lab.render_cameras(self.env.sim, [self.cams[k] for k in self.active], n)
 
     @staticmethod
     def quat_to_mat(q):  # exact wxyz -> 3x3 rotation matrix (float64)
@@ -501,7 +498,7 @@ class Rig:
         else:
             self.robot.update(1e-6)
             pq = (
-                torch.cat((self.robot.data.body_pos_w[self.e, li], self.robot.data.body_quat_w[self.e, li]))
+                torch.cat((_lab.data(self.robot).body_pos_w[self.e, li], _lab.data(self.robot).body_quat_w[self.e, li]))
                 .detach()
                 .cpu()
                 .numpy()
@@ -521,14 +518,14 @@ class Rig:
         LG.require(f"render.rig.Rig.rgb({key})")  # every record frame read passes here
         if key not in self.active:
             raise InputMissingError(f"[COLLECT_CAM] {key} is a camera that is off: it cannot be read")
-        fr = self.cams[key].data.output["rgb"][self.e].detach().cpu().numpy()
+        fr = _lab.data(self.cams[key]).output["rgb"][self.e].detach().cpu().numpy()
         if fr.dtype != np.uint8:
             fr = (fr * 255).clip(0, 255).astype(np.uint8)
         return CC.crop_ego(fr[..., :3]) if key in EGO_KEYS else fr[..., :3]
 
     def depth(self, key="collect_ego_left"):
         return CC.crop_ego(
-            self.cams[key].data.output["distance_to_image_plane"][self.e].detach().cpu().numpy().squeeze()
+            _lab.data(self.cams[key]).output["distance_to_image_plane"][self.e].detach().cpu().numpy().squeeze()
         )
 
     def desk(self, raw: bool = False) -> dict:
@@ -689,7 +686,7 @@ class Rig:
         q0 = snap["exo_q0"]
         self.cams["collect_exo_front"].set_world_poses(
             torch.tensor(c1, dtype=torch.float32, device=self.dev).unsqueeze(0),
-            torch.tensor(q0, dtype=torch.float32, device=self.dev).unsqueeze(0),
+            _lab.to_lab(torch.tensor(q0, dtype=torch.float32, device=self.dev).unsqueeze(0)),
             convention="opengl",
             env_ids=self.eids,
         )
@@ -700,7 +697,7 @@ class Rig:
         EXO_UPPER_BODY_KEYS entry. Floating hand: the virtual body's (the same key rule on the bodies of its URDF)."""
         import numpy as np
 
-        from isaaclab.assets import Articulation
+        articulation = _lab.articulation_type()
 
         if self.virtual is not None:
             return self.virtual.upper_points()
@@ -708,14 +705,14 @@ class Rig:
         arts = [
             self.scene[k]
             for k in self.scene.keys()  # noqa: SIM118  # InteractiveScene is not a dict: iteration needs keys()
-            if isinstance(self.scene[k], Articulation) and not k.startswith("object")
+            if isinstance(self.scene[k], articulation) and not k.startswith("object")
         ]
         names, pts = [], []
         for a in arts:
             a.update(1e-6)
             ids = [i for i, n in enumerate(a.body_names) if any(k in n for k in CC.EXO_UPPER_BODY_KEYS)]
             names += [a.body_names[i] for i in ids]
-            pts.append(a.data.body_pos_w[self.e, ids].detach().cpu().numpy().astype(float))
+            pts.append(_lab.data(a).body_pos_w[self.e, ids].detach().cpu().numpy().astype(float))
         if not names:
             raise SystemExit(f"[COLLECT_CAM] upper-body links not found (keys {CC.EXO_UPPER_BODY_KEYS})")
         return names, np.vstack(pts)
@@ -730,7 +727,7 @@ class Rig:
             self._fresh_head = None
             return fh
         self.robot.update(1e-6)
-        q = self.robot.data.joint_pos[self.e, self.head_ids].detach().cpu().tolist()
+        q = _lab.data(self.robot).joint_pos[self.e, self.head_ids].detach().cpu().tolist()
         return [float(v) for v in q]
 
     def head_meta(self, frames: list) -> dict:
@@ -752,7 +749,7 @@ class Rig:
         LG.require(f"render.rig.Rig.rgb_gpu({key})")
         if key not in self.active:
             raise InputMissingError(f"[COLLECT_CAM] {key} is a camera that is off: it cannot be read")
-        fr = self.cams[key].data.output["rgb"][self.e].detach()
+        fr = _lab.data(self.cams[key]).output["rgb"][self.e].detach()
         if fr.dtype != torch.uint8:
             fr = (fr * 255.0).clamp_(0.0, 255.0).to(torch.uint8)
         fr = fr[..., :3]
@@ -778,16 +775,16 @@ class Rig:
         if CC.exo_on():
             cam_keys.append(("exo", "collect_exo_front"))
         gpu_bufs = {name: self.rgb_gpu(key, clone=False) for name, key in cam_keys}
-        dep = self.cams["collect_ego_left"].data.output["distance_to_image_plane"][self.e].detach().squeeze()
+        dep = _lab.data(self.cams["collect_ego_left"]).output["distance_to_image_plane"][self.e].detach().squeeze()
         gpu_bufs["depth_m"] = CC.crop_ego(dep).contiguous()
 
         state_c = None
         if self.virtual is None:
             self.robot.update(1e-6)
             li_ego = self.rel["collect_ego_left"][0]
-            head_q_g = self.robot.data.joint_pos[self.e, self.head_ids].detach()
+            head_q_g = _lab.data(self.robot).joint_pos[self.e, self.head_ids].detach()
             ego_pq_g = torch.cat(
-                (self.robot.data.body_pos_w[self.e, li_ego], self.robot.data.body_quat_w[self.e, li_ego])
+                (_lab.data(self.robot).body_pos_w[self.e, li_ego], _lab.data(self.robot).body_quat_w[self.e, li_ego])
             ).detach()
             state_c = torch.cat((head_q_g, ego_pq_g)).contiguous().to("cpu", non_blocking=True)
 

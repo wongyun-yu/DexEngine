@@ -39,6 +39,8 @@ from typing import NamedTuple
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 _ENV = re.compile(r"/env_(\d+)/")
 MAX_CONTACT_DATA_PER_PRIM = (
     4  # the contact buffer size of Isaac Lab's ContactSensorCfg default (only the force matrix is read)
@@ -130,7 +132,7 @@ def link_globs(names, link_paths, n_envs: int, rx: str) -> list[tuple[str, str]]
 
 def object_globs(obj) -> list[str]:
     """Body globs of an object asset: one for a rigid body, one per link for an articulation. Any other view fails."""
-    v = obj.root_physx_view
+    v = _lab.view(obj)
     if hasattr(v, "link_paths"):
         rows = nested(v.link_paths, int(v.count))
         return [env_glob([r[j] for r in rows]) for j in range(len(rows[0]))]
@@ -168,9 +170,7 @@ class HandObjectContact:
         rules = hand_rules(active_hand_name())
         for hand, rx in rules.items():
             art = self._robot(hand)
-            self.links[hand] = link_globs(
-                list(art.body_names), art.root_physx_view.link_paths, int(self.env.num_envs), rx
-            )
+            self.links[hand] = link_globs(list(art.body_names), _lab.view(art).link_paths, int(self.env.num_envs), rx)
         if not any(self.links.values()):
             raise RuntimeError(f"[HAND_OBJ_CONTACT] no robot body matches the hand link rules {rules}")
 
@@ -180,13 +180,12 @@ class HandObjectContact:
             return self.views[key]
         if not self.links:
             self._build_links()
-        from isaacsim.core.simulation_manager import SimulationManager
 
         flt = [(h, g) for h, lst in self.links.items() for _, g in lst]
         sens = object_globs(obj)
         pats = [g for _, g in flt]
         n_env = int(self.env.num_envs)
-        view = SimulationManager.get_physics_sim_view().create_rigid_contact_view(
+        view = _lab.simulation_view(self.env).create_rigid_contact_view(
             sens if len(sens) > 1 else sens[0],
             filter_patterns=[pats] * len(sens) if len(sens) > 1 else pats,
             max_contact_data_count=MAX_CONTACT_DATA_PER_PRIM * len(sens) * n_env,
@@ -213,7 +212,7 @@ class HandObjectContact:
             return self.tips[side]
         sens = [self.env.scene[n] for n in names]
         want = set(object_globs(obj))
-        got = {str(e).replace(".*", "*") for s in sens for e in s.cfg.filter_prim_paths_expr}
+        got = {_lab.contact_glob(e) for s in sens for e in s.cfg.filter_prim_paths_expr}
         if not got <= want:
             self.tips[side] = (None, "the fingertip sensors' filter is not this object")
             return self.tips[side]
@@ -261,7 +260,7 @@ class HandObjectContact:
         if sens is not None:
             tip = torch.zeros(n_env, dtype=torch.bool, device=m.device)
             for s in sens:
-                tip |= s.data.force_matrix_w.reshape(n_env, -1, 3).norm(dim=-1).amax(dim=1) > 0.0
+                tip |= _lab.data(s).force_matrix_w.reshape(n_env, -1, 3).norm(dim=-1).amax(dim=1) > 0.0
         return StartContact(force, tip, {h: len(v) for h, v in self.links.items()}, note)
 
 

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import isaaclab.utils.math as math_utils
+from dexengine.rl import lab_math as math_utils
 
 if TYPE_CHECKING:
     pass
@@ -159,6 +159,7 @@ class ResidualProcessMixin:
         (setting _base_computed_this_step=True), the base computation is skipped
         here and the same sample stored in _base_action_buffer is reused.
         """
+        self._inner._held_ik_model = None
         self._raw_actions[:] = residual_actions
         if self._eff_anneal is not None:
             self._effort_anneal_step()

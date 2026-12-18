@@ -8,6 +8,8 @@ import torch
 
 from isaaclab.managers import RewardTermCfg
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 from dexengine.rl.tasks.mdp.naming import resolve_wrist_joints
@@ -27,7 +29,7 @@ class RewardEefVel(_BimanualRewardBase):
         def _side_vel(s: str) -> torch.Tensor:
             hand = env.scene[f"{s}_hand"]
             pid = self._rh_palm_body_id if s == "right" else self._lh_palm_body_id
-            cur = hand.data.body_link_lin_vel_w[:, pid, :]
+            cur = _lab.data(hand).body_link_lin_vel_w[:, pid, :]
             return torch.exp(-k * torch.norm(ref_body[f"{s}_body_vel"][:, _PALM_IDX, :] - cur, dim=-1))
 
         if self._side == "right":
@@ -58,7 +60,7 @@ class RewardJointsVel(_BimanualRewardBase):
             indep_ids = self._rh_indep_ids if s == "right" else self._lh_indep_ids
             key = f"{s}_hand_qpos"
             ref_dq = (ref_t1[key][:, traj_ids] - ref_t[key][:, traj_ids]) * self._fps
-            cur_dq = hand.data.joint_vel[:, indep_ids]
+            cur_dq = _lab.data(hand).joint_vel[:, indep_ids]
             m = min(ref_dq.shape[-1], cur_dq.shape[-1])
             return torch.exp(-k * torch.abs(ref_dq[:, :m] - cur_dq[:, :m]).mean(dim=-1))
 
@@ -87,7 +89,7 @@ class RewardFingerPose(_BimanualRewardBase):
             if indep_ids is None or len(indep_ids) == 0:
                 return torch.ones(env.num_envs, device=env.device)  # no indep joints -> inert (1.0)
             ref_q = ref[ref_key][:, traj_ids]
-            cur_q = asset.data.joint_pos[:, indep_ids]
+            cur_q = _lab.data(asset).joint_pos[:, indep_ids]
             m = min(ref_q.shape[-1], cur_q.shape[-1])
             err = torch.abs(ref_q[:, :m] - cur_q[:, :m]).mean(dim=-1)
             return torch.exp(-k * err)
@@ -121,7 +123,9 @@ class RewardPower(_BimanualRewardBase):
     def __call__(self, env: ManagerBasedEnv, k: float = 10.0, side: str = "both") -> torch.Tensor:
         def _side_power(s: str) -> torch.Tensor:
             hand = env.scene[f"{s}_hand"]
-            return torch.exp(-k * torch.sum(torch.abs(hand.data.joint_vel * hand.data.applied_torque), dim=-1))
+            return torch.exp(
+                -k * torch.sum(torch.abs(_lab.data(hand).joint_vel * _lab.data(hand).applied_torque), dim=-1)
+            )
 
         if self._side == "right":
             return _side_power("right")
@@ -150,7 +154,7 @@ class RewardWristPower(_BimanualRewardBase):
             if ids is None:
                 return torch.ones(N, device=env.device)
             hand = env.scene[f"{s}_hand"]
-            p = torch.sum(torch.abs(hand.data.joint_vel[:, ids] * hand.data.applied_torque[:, ids]), dim=-1)
+            p = torch.sum(torch.abs(_lab.data(hand).joint_vel[:, ids] * _lab.data(hand).applied_torque[:, ids]), dim=-1)
             return torch.exp(-k * p)
 
         if self._side == "right":

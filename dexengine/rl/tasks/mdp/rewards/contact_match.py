@@ -9,6 +9,7 @@ import torch
 from isaaclab.managers import ManagerTermBase, RewardTermCfg
 
 from dexengine.core.physics import GRAVITY_MPS2
+from dexengine.rl import lab_api as _lab
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -216,7 +217,7 @@ class ContactMatchBase(ManagerTermBase):
         sensors = self._ensure_obj_sensors(env)
         step = int(getattr(env, "common_step_counter", 0))
         vers = tuple(
-            (id(fm), fm._version) if (fm := s.data.force_matrix_w) is not None else None for s in sensors
+            (id(fm), fm._version) if (fm := _lab.data(s).force_matrix_w) is not None else None for s in sensors
         )
         key = (step, vers)
         attr = f"_obj_force_bundle_{self._side}"
@@ -225,7 +226,7 @@ class ContactMatchBase(ManagerTermBase):
             return cached[1]
         vecs = []
         for s in sensors:
-            fm = s.data.force_matrix_w
+            fm = _lab.data(s).force_matrix_w
             vecs.append(torch.zeros((env.num_envs, 3), device=env.device) if fm is None else fm.sum(dim=(1, 2)))
         per_tip = torch.stack(vecs, dim=1)  # (N, 5, 3) object-on-finger
         mag = per_tip.norm(dim=-1)  # (N, 5)
@@ -329,14 +330,14 @@ class ContactMatchBase(ManagerTermBase):
         region-correct (the actual grasp point), unlike nearest-surface. ``tips_w``
         is an internal override used only by the one-shot before/after sanity prints.
         """
-        from isaaclab.utils.math import quat_apply
+        from dexengine.rl.lab_math import quat_apply
 
         self._ensure_grasp_targets(env)
         obj = env.scene[self._object_key]
         c_local = self._grasp_targets[self._traj_mgr.clip_ids]  # (N,5,3) object-local
         N = c_local.shape[0]
-        q = obj.data.root_quat_w.unsqueeze(1).expand(N, 5, 4).reshape(-1, 4)
-        t_world = quat_apply(q, c_local.reshape(-1, 3)).reshape(N, 5, 3) + obj.data.root_pos_w.unsqueeze(
+        q = _lab.data(obj).root_quat_w.unsqueeze(1).expand(N, 5, 4).reshape(-1, 4)
+        t_world = quat_apply(q, c_local.reshape(-1, 3)).reshape(N, 5, 3) + _lab.data(obj).root_pos_w.unsqueeze(
             1
         )  # (N,5,3) WORLD
         if tips_w is None:

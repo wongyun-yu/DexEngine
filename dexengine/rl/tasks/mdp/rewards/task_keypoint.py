@@ -9,6 +9,7 @@ import torch
 from isaaclab.managers import RewardTermCfg
 
 from dexengine.core.desk import DESK_TOP_SURFACE_Z
+from dexengine.rl import lab_api as _lab
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
@@ -79,7 +80,7 @@ def _precomputed_p_ref(traj_mgr, side: str, kps_multi, kps: torch.Tensor | None)
     hit = cache.get(ckey)
     if hit is not None:
         return hit
-    from isaaclab.utils.math import quat_apply  # noqa: PLC0415
+    from dexengine.rl.lab_math import quat_apply  # noqa: PLC0415
 
     t_len = int(tbl["T"])
     rpos = st[pos_key].view(-1, t_len, 3)  # (C, T, 3)
@@ -93,9 +94,9 @@ def _precomputed_p_ref(traj_mgr, side: str, kps_multi, kps: torch.Tensor | None)
         k_cnt = kps.shape[0]
         kp_exp = kps.view(1, 1, k_cnt, 3).expand(c_cnt, t_len, k_cnt, 3)
     rq_exp = rquat.unsqueeze(2).expand(c_cnt, t_len, k_cnt, 4)
-    p_ref_tbl = rpos.unsqueeze(2) + quat_apply(
-        rq_exp.contiguous().view(-1, 4), kp_exp.contiguous().view(-1, 3)
-    ).view(c_cnt, t_len, k_cnt, 3)
+    p_ref_tbl = rpos.unsqueeze(2) + quat_apply(rq_exp.contiguous().view(-1, 4), kp_exp.contiguous().view(-1, 3)).view(
+        c_cnt, t_len, k_cnt, 3
+    )
     cache[ckey] = p_ref_tbl
     return p_ref_tbl
 
@@ -111,10 +112,10 @@ def _kp_world_poses(
     kps: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Per-step cached (p_sim, p_ref, kp_valid) world keypoint poses shared by RewardObjKeypoint and its diags."""
-    from isaaclab.utils.math import quat_apply
+    from dexengine.rl.lab_math import quat_apply
 
     obj = env.scene[object_key]
-    root_state = obj.data.root_state_w
+    root_state, timestamp = _lab.root_state_buffer(obj)
     elen = env.episode_length_buf
     cids = traj_mgr.clip_ids
     step = int(getattr(env, "common_step_counter", 0))
@@ -124,6 +125,7 @@ def _kp_world_poses(
         int(kp_index),
         int(kp_farthest),
         step,
+        timestamp,
         id(root_state),
         root_state._version,
         id(elen),
@@ -139,7 +141,7 @@ def _kp_world_poses(
     if hit is not None:
         return hit[0]
     obj_pos = root_state[:, :3] - env.scene.env_origins
-    obj_quat = root_state[:, 3:7]
+    obj_quat = _lab.from_lab(root_state[:, 3:7])
     if kps_multi is not None:
         kp_exp, kp_valid = _kp_for_envs(kps_multi, traj_mgr, kp_index, kp_farthest)
     else:

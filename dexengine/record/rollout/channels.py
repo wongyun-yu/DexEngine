@@ -20,6 +20,7 @@ from dexengine.record.rollout.recorder import (
     WRIST_DIMS,
     object_force_rows,
 )
+from dexengine.rl import lab_api as _lab
 
 #: leading dimensions of the wrist IK action term (ArmIKFingersPositionAction and its wrapper ResidualArmIKAction): that
 #: term's action_dim statement (action[0:3] = wrist position Δ · [3:6] = wrist rotation Δ intrinsic XYZ Euler · [6:] =
@@ -137,7 +138,7 @@ def extra_slot_sensors(env) -> set[str]:
 
 def _policy_channels(out, am, ents, scene):
     """The policy action channel and one joint-target channel per robot articulation."""
-    from isaaclab.assets import Articulation
+    articulation = _lab.articulation_type()
 
     out.append(
         {
@@ -154,7 +155,7 @@ def _policy_channels(out, am, ents, scene):
     for e in ents:
         k = e["name"]
         a = scene.articulations[k] if e["kind"] == "artic" else None
-        if k.startswith("object") or not isinstance(a, Articulation):
+        if k.startswith("object") or not isinstance(a, articulation):
             continue
         out.append(
             {
@@ -162,7 +163,7 @@ def _policy_channels(out, am, ents, scene):
                 "kind": "joint_target",
                 "width": len(a.joint_names),
                 "names": list(a.joint_names),
-                "read": lambda a=a: a.data.joint_pos_target.float(),
+                "read": lambda a=a: _lab.data(a).joint_pos_target.float(),
             }
         )
 
@@ -220,7 +221,7 @@ def wrist_channels(env, floating: bool) -> list[dict]:
             raise RuntimeError(f"{MARK} floating hand {side}: hand root {root!r} matches {len(ids)} bodies of {key}")
 
         def pose(a=asset, i=int(ids[0])):
-            p = a.data.body_link_pose_w[:, i]
+            p = _lab.data(a).body_link_pose_w[:, i]
             return torch.cat([p[:, :3] - org, p[:, 3:7]], dim=-1).float()
 
         def target(t=inner):
@@ -292,7 +293,7 @@ def channels(env, ents: list[dict]) -> tuple[list[dict], list]:
     sensors [(sensor name, sensor, object channel name, link column)].
     The joint target articulations = the canonical recorder's entities (traj_record.scene_entities; alias keys of the
     same asset are already folded) that are not objects (no second copy of the entity rule)."""
-    from isaaclab.sensors import ContactSensor
+    contact_sensor = _lab.contact_sensor_type()
 
     scene, out = env.scene, []
     am = env.action_manager
@@ -304,14 +305,14 @@ def channels(env, ents: list[dict]) -> tuple[list[dict], list]:
     filtered = []
     extras = extra_slot_sensors(env)
     for k, s in scene.sensors.items():
-        if not isinstance(s, ContactSensor):
+        if not isinstance(s, contact_sensor):
             continue
         if s.cfg.filter_prim_paths_expr:
             filtered.append((k, s))
             continue
         if k in extras:  # sensor of an extra slot body: not a hand sensor (module doc force_total)
             continue
-        h = s.data.net_forces_w_history
+        h = _lab.data(s).net_forces_w_history
         n_hist = min(dec, int(h.shape[1])) if h is not None else 1
         if n_hist != 1:
             raise RuntimeError(
@@ -321,8 +322,8 @@ def channels(env, ents: list[dict]) -> tuple[list[dict], list]:
         nb = int(s.num_bodies)
 
         def rd(s=s, n_hist=n_hist):
-            hh = s.data.net_forces_w_history
-            x = hh[:, :n_hist] if hh is not None else s.data.net_forces_w.unsqueeze(1)
+            hh = _lab.data(s).net_forces_w_history
+            x = hh[:, :n_hist] if hh is not None else _lab.data(s).net_forces_w.unsqueeze(1)
             return x.reshape(x.shape[0], -1).float()
 
         out.append(
@@ -371,7 +372,7 @@ def oracle_pairs(filtered: list, objs: list[dict]) -> tuple[list, list[str]]:
     channel; printed even with 0 pairs)."""
     oracle, lines = [], []
     for k, s in filtered:
-        flt = {str(e).replace(".*", "*") for e in s.cfg.filter_prim_paths_expr}
+        flt = {_lab.contact_glob(e) for e in s.cfg.filter_prim_paths_expr}
         for c in objs:
             if flt == set(c["object_bodies"]):
                 lines.append(

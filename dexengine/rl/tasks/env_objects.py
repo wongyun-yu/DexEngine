@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.swallow import note_once
 
 
@@ -100,7 +101,7 @@ class ObjectPinMixin:
             rs = torch.zeros(len(ids), 13, device=self.device)
             rs[:, :3] = pos + origins
             rs[:, 3:7] = quat
-            obj.write_root_state_to_sim(rs, ids)
+            obj.write_root_state_to_sim(_lab.to_lab_pose(rs), ids)
             if joints:
                 wrote[side] = self.object_pin_joints(ids, side, obj, ref)
         return wrote

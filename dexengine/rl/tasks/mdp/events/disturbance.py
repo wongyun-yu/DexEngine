@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
@@ -152,8 +154,8 @@ def randomize_finger_plant_at_reset(
             continue
         if tag not in cache:
             cache[tag] = (
-                art.data.default_joint_stiffness[0, j_ids].clone(),
-                art.data.default_joint_damping[0, j_ids].clone(),
+                _lab.data(art).default_joint_stiffness[0, j_ids].clone(),
+                _lab.data(art).default_joint_damping[0, j_ids].clone(),
             )
         nom_k, nom_d = cache[tag]
         if identity:

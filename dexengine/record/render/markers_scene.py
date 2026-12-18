@@ -25,6 +25,7 @@ from dexengine.record.render.markers_shapes import (
     pad_plate,
     x_tape,
 )
+from dexengine.rl import lab_api as _lab
 
 COLOR = (0.0, 0.78, 0.95)  # cyan: a hue unlike the desk (birch, warm brown) and most objects
 # OmniPBR emissive_intensity: the colour stays visible in shade (under objects and hands) (trial: 5 · 20 · 80, chose 20)
@@ -115,7 +116,7 @@ def _env_mapper(tm, dz: float, dev, shift_z: float):
     import numpy as np
     import torch
 
-    from isaaclab.utils.math import quat_from_matrix
+    from dexengine.rl.lab_math import quat_from_matrix
 
     def to_env(p, R):
         pp = torch.tensor(np.asarray(p, float) + [0.0, 0.0, dz], dtype=torch.float32, device=dev)[None]
@@ -250,7 +251,7 @@ def _author_marker(raw_env, stage, tree_dir, n, v, *, s, shape, xcol, mat, objs,
 
     err, bn, b = _match_start(tree_dir, n, v, objs, P0, to_env)
     pe, qe, Re = _end_pose(PR, v, to_env)
-    rp = b.asset.cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0").replace("env_.*", "env_0")
+    rp = _lab.env_prim_path(b.asset.cfg.prim_path)
     meshes = object_meshes(stage, rp)
     # end-pose object points (env rotation, origin = object root)
     allp = np.concatenate([m[1] for m in meshes]) @ Re.T

@@ -432,9 +432,9 @@ def _worker_env(
         / f"mps_g{g_tag}_r{rank}"
     )
     ind_dir = cache_root / "inductor"
-    wp_dir = cache_root / "warp"
     ind_dir.mkdir(parents=True, exist_ok=True)
-    wp_dir.mkdir(parents=True, exist_ok=True)
+    # Keep Warp's versioned user cache or the caller's WARP_CACHE_PATH.
+    # Cluster slots use scratch that can disappear after a single job.
     env = dict(base_env)
     env.update(
         CUDA_MPS_PIPE_DIRECTORY=pipe_dir,
@@ -454,7 +454,6 @@ def _worker_env(
             "TORCHINDUCTOR_COMPILE_THREADS",
             _rl_memory_defaults()["TORCHINDUCTOR_COMPILE_THREADS"],
         ),
-        WARP_CACHE_DIR=str(wp_dir),
     )
     return env
 
@@ -546,7 +545,7 @@ def start_mps_workers(launch, root: Path) -> int:
     aff_cpus = aff[0] if aff else None
     cpu_budget = CA.gpu_cpu_budget(gpu, _available_cpus(), affinity_cpus=aff_cpus)
     base_env = P.child_environ(launch, root)
-    isaac_sh = str(P.isaaclab_dir(root) / "isaaclab.sh")
+    launcher = P.launcher_args(P.isaaclab_dir(root))
     pipe_dir = log_dir = None
     owned = False
     procs, tmps = [], []
@@ -575,7 +574,7 @@ def start_mps_workers(launch, root: Path) -> int:
                 fh = stack.enter_context(open(lp, "wb"))
                 print(f"{MARK} [{time.strftime('%T')}] rank {rank}/{w} GPU{gpu} -> {lp}", flush=True)
                 p = subprocess.Popen(
-                    [isaac_sh, "-p", *r_argv],
+                    [*launcher, *r_argv],
                     cwd=root,
                     env=env,
                     stdout=fh,

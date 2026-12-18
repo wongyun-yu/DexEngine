@@ -68,12 +68,13 @@ def _hook_gym(mod):
     _make = mod.make
 
     def _make_with_cameras(gym_id, *args, cfg=None, **kw):
+        batched = cfg is not None and BR.batch_envs() > 1 and hasattr(cfg, "scene")
+        if batched:
+            cfg.scene.env_spacing = max(float(getattr(cfg.scene, "env_spacing", 2.0)), BR.BATCH_ENV_SPACING_M)
         if cfg is not None:
-            if BR.batch_envs() > 1 and hasattr(cfg, "scene"):
-                cfg.scene.env_spacing = max(float(getattr(cfg.scene, "env_spacing", 2.0)), BR.BATCH_ENV_SPACING_M)
-                BR.install_origin_zero_hook()
             print(CC.add_collect_cameras(cfg), flush=True)
-        return _make(gym_id, *args, cfg=cfg, **kw)
+        with BR.anchor_render_grid(batched):
+            return _make(gym_id, *args, cfg=cfg, **kw)
 
     mod.make = _make_with_cameras
     line = f"{HOOK} gymnasium.make → add_collect_cameras, then the original make"

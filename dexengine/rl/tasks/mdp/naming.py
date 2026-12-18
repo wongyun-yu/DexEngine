@@ -13,6 +13,7 @@ from dexengine.core.hands import HAND_REGISTRY as _HAND_REGISTRY
 from dexengine.core.hands import SHARPA_WAVE_RIGHT as _SHARPA
 from dexengine.core.hands import fingertip_site_offsets_for as _fingertip_site_offsets_for
 from dexengine.core.mounts import mount_for as _mount_for
+from dexengine.rl import lab_api as _lab
 
 # ==========================================================================
 # Joint / body name tables
@@ -160,7 +161,7 @@ def _asset_has_known_hand(asset) -> bool:
     resolvers handle by their own fallbacks. Only genuinely unknown hardware
     should trip the gate.
     """
-    joint_set = set(asset.data.joint_names)
+    joint_set = set(_lab.data(asset).joint_names)
     for spec in _KNOWN_HAND_SPECS:
         for side in ("right", "left"):
             names = _hand_joints(spec, side)
@@ -179,7 +180,7 @@ def _require_known_hand(asset, side: str, what: str) -> None:
     raise ValueError(
         f"naming.{what}: no known hand found on this asset (side='{side}'). "
         f"Known: {[s.name for s in _KNOWN_HAND_SPECS]}. Joints seen: "
-        f"{sorted(set(asset.data.joint_names))[:6]}...\n"
+        f"{sorted(set(_lab.data(asset).joint_names))[:6]}...\n"
         "Porting a hand? Fill a HandSpec (dexengine/core/hands) and register it in "
         "HAND_REGISTRY. This raises ON PURPOSE: falling back to another hand's "
         "joint names and mount offset here would give silently wrong "
@@ -195,7 +196,7 @@ def _spec_on_side(asset, side: str):
     hand SharpA's geometry. Returning None here lets each caller apply its own
     documented default for "this side carries no hand I recognise".
     """
-    joint_set = set(asset.data.joint_names)
+    joint_set = set(_lab.data(asset).joint_names)
     for spec in _KNOWN_HAND_SPECS:  # most specific first
         names = _hand_joints(spec, side)
         if names and names[0] in joint_set:
@@ -280,6 +281,22 @@ def resolve_link7_to_wrist_offset(asset, side: str) -> tuple[float, float, float
     )
 
 
+def wrist_mount_tensors(env, asset, side, translation=None):
+    """Share immutable mount constants across reward and observation terms in one environment."""
+    import torch
+
+    rotation = resolve_ee_to_wrist_rot(asset, side)
+    if translation is None:
+        translation = resolve_link7_to_wrist_offset(asset, side)
+    key = (side, tuple(rotation), tuple(translation), env.device, torch.get_default_dtype())
+    mounts = getattr(env, "_wrist_mount_tensors", None)
+    if mounts is None:
+        mounts = env._wrist_mount_tensors = {}
+    if key not in mounts:
+        mounts[key] = (torch.tensor(rotation, device=env.device), torch.tensor(translation, device=env.device))
+    return mounts[key]
+
+
 def resolve_ee_to_wrist_rot(asset, side: str) -> tuple[float, float, float, float]:
     """EE (flange) -> wrist (rig palm) mounting **rotation** (wxyz) of the active (arm, hand) pair.
 
@@ -341,8 +358,7 @@ def _quat_conj_rotate(q_wxyz, v):
 def fh_palm_point_offset(asset, side: str):
     """The palm-point offset of ``DEXENGINE_FH_PALM_POINT`` (palm body frame · m) — None when off.
     The mode comes from the floating-hand plugin (``palm_point_mode()``: '' | 'arm_ee', it dies on any other value and
-    on
-    the arm body); without the plugin it is off. The mount is the body arm's registered one (floating.body_arm · MOUNT_REGISTRY)."""
+    on the arm body). Without the plugin it is off. The mount comes from the body arm in MOUNT_REGISTRY."""
     from dexengine.core import floating as _fl
     from dexengine.rl.tasks import hooks
 
@@ -370,7 +386,7 @@ def resolve_palm_body_id(asset, side: str) -> int:
     """
     from dexengine.core.arms import ARM_REGISTRY as _ARM_REGISTRY
 
-    body_names = asset.data.body_names
+    body_names = _lab.data(asset).body_names
     _arm = _ARM_REGISTRY.get(_active_arm_name())
     _ee = [_arm.ee_body_name(side), _arm.ee_body_name("right")] if _arm else []
     for candidate in [
@@ -393,7 +409,7 @@ def resolve_independent_joints(asset, side: str) -> list[str]:
     Returns:
         List of 6 or 12 joint name strings in canonical order.
     """
-    joint_set = set(asset.data.joint_names)
+    joint_set = set(_lab.data(asset).joint_names)
 
     # Requested side first; then the right_* tables again, which is how a
     # PLACEHOLDER LEFT hand (a right-hand USD mounted on the left) resolves.
@@ -429,7 +445,7 @@ def resolve_wrist_joints(asset, side: str, rot_only: bool = False) -> list[str]:
     Returns:
         List of 0, 3, or 6 wrist joint name strings.
     """
-    joint_set = set(asset.data.joint_names)
+    joint_set = set(_lab.data(asset).joint_names)
     if rot_only:
         primary = [f"{side}_rot_x", f"{side}_rot_y", f"{side}_rot_z"]
         fallback = ["right_rot_x", "right_rot_y", "right_rot_z"]
@@ -471,7 +487,7 @@ def resolve_tip_body_names(asset, side: str) -> list[str]:
     Returns:
         List of 5 fingertip body name strings in TIP_FINGERS order.
     """
-    body_set = set(asset.data.body_names)
+    body_set = set(_lab.data(asset).body_names)
 
     # Requested side, then right_* again for a PLACEHOLDER LEFT hand.
     # all five present (a thumb name alone can match another family — wuji2 vs dataset)
@@ -488,5 +504,5 @@ def resolve_tip_body_names(asset, side: str) -> list[str]:
         f"Cannot resolve fingertip body names for side='{side}'. "
         f"Tried {len(_TIP_SUFFIX_PROBES)} naming families "
         f"({[s.name for s in _KNOWN_HAND_SPECS]} + dataset) on both sides. "
-        f"Available bodies: {asset.data.body_names}"
+        f"Available bodies: {_lab.data(asset).body_names}"
     )

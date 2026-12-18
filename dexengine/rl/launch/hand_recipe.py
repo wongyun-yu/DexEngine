@@ -23,6 +23,7 @@ import re
 import sys
 
 from dexengine.core import hands as _hs
+from dexengine.rl import lab_version as _lab
 
 HAND_REGISTRY = _hs.HAND_REGISTRY
 HAND_RL_RECIPES = _hs.HAND_RL_RECIPES
@@ -342,7 +343,7 @@ def _check_finger_terms(cfg, hand, declared, finger_actuator_key, build_cap, n_a
         want_set = _value_set({k: float(v) * scale for k, v in hw_caps.items()})
         want_txt = f"applied cap x{scale:g}"
     for nm, a in acts:
-        got = _value_set(a.effort_limit_sim)
+        got = _value_set(getattr(a, _lab.EFFORT))
         if got != want_set:
             problems.append(f"{nm}.{finger_actuator_key}.effort_limit_sim {got} != expected {want_txt} {want_set}")
         else:

@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import torch
 
-import isaaclab.utils.math as math_utils
+from dexengine.rl import lab_api as _lab
+from dexengine.rl import lab_math as math_utils
 
 #: Oracle period (reads). Each cache re-reads PhysX about once every 250 steps; the cost is negligible.
 ORACLE_EVERY = 500
@@ -76,7 +77,7 @@ def _slot(env, asset_name: str, kind: str) -> dict:
     key = (asset_name, kind)
     slot = store.get(key)
     if slot is None:
-        view = env.scene[asset_name].root_physx_view
+        view = _lab.view(env.scene[asset_name])
         cpu = getattr(view, _GET[kind])().clone()
         # The material table is padded to max_shapes cells because envs have different shape counts. PhysX drops what is
         # written to a cell without a shape and returns 0, so the first read records every all-zero shape cell as
@@ -99,7 +100,7 @@ def _count_read(env, asset_name: str, kind: str, slot: dict) -> None:
     slot["reads"] += 1
     if slot["reads"] % ORACLE_EVERY:
         return
-    fresh = getattr(env.scene[asset_name].root_physx_view, _GET[kind])()
+    fresh = getattr(_lab.view(env.scene[asset_name]), _GET[kind])()
     if not torch.equal(fresh, slot["cpu"]):
         if kind == "material" and _adopt_key_aliases(asset_name, slot, fresh):
             return  # alias adopted: not counted as a match (slot["ok"]); MARK_ALIAS is logged separately
@@ -189,7 +190,7 @@ def write(
 ) -> None:
     """Write the ``env_ids_cpu`` rows of ``values`` to PhysX and update the same rows of the cache and device mirror."""
     slot = _slot(env, asset_name, kind)
-    view = env.scene[asset_name].root_physx_view
+    view = _lab.view(env.scene[asset_name])
     getattr(view, _SET[kind])(values, env_ids_cpu)
     if not _ROUNDTRIP_EXACT[kind]:
         slot["cpu"] = getattr(view, _GET[kind])().clone()
@@ -224,6 +225,9 @@ def install_articulation_com_cache(env, robots) -> None:
     (articulated ones included) are left out: COM randomisation changes the object COMs at every reset. ``robots`` =
     the robot articulation objects (each once).
     """
+    if _lab.LAB3:
+        # Lab 3.1 caches the COM in a Warp buffer until explicitly invalidated.
+        return
     seen = set()
     for art in robots:
         data = art.data

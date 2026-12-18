@@ -437,7 +437,7 @@ class WristPoseMixin:
         Returns:
             (N, 4) quaternions in wxyz format, +X forward frame.
         """
-        from isaaclab.utils.math import quat_mul
+        from dexengine.rl.lab_math import quat_mul
 
         rz_expanded = self._rz_quat.unsqueeze(0).expand(quat.shape[0], -1)
         return quat_mul(rz_expanded, quat)

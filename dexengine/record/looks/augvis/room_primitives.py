@@ -409,7 +409,7 @@ def add_model_prop(stage, ml: MatLib, path: str, model_name: str, pos, yaw: floa
     min_z = MODEL_MIN_Z.get(model_name, 0.0)
     xf = UsdGeom.Xform.Define(stage, path)
     prim = xf.GetPrim()
-    from dexengine.record.looks.augvis.model_paths import model_path
+    from dexengine.record.looks.augvis.model_paths import deactivate_replaced_materialx, model_path
 
     prim.GetReferences().AddReference(model_path(src))
     xf.AddTranslateOp().Set(Gf.Vec3d(float(pos[0]), float(pos[1]), float(pos[2]) - min_z * float(scale)))
@@ -419,6 +419,7 @@ def add_model_prop(stage, ml: MatLib, path: str, model_name: str, pos, yaw: floa
         xf.AddScaleOp().Set(Gf.Vec3f(float(scale), float(scale), float(scale)))
     strip_physics_tree(prim)
     bind_mat(stage, path, mat if mat is not None else ml.model_mat(model_name))
+    deactivate_replaced_materialx(prim)
     return prim
 
 

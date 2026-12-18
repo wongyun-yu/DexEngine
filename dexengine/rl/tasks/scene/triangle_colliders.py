@@ -21,6 +21,7 @@ oracle (marker `[TRI_COLL] offsets …`) and flags a triangles body whose shapes
 from __future__ import annotations
 
 from dexengine.data.objects.collider_shape import TRIANGLES
+from dexengine.rl import lab_api as _lab
 
 TAG = "[TRI_COLL]"
 #: Flag of the offsets oracle: a triangles body whose shapes (its triangle mesh, the convex parts it replaces) differ
@@ -218,7 +219,7 @@ def offsets_line(scene) -> dict:
     stage = scene.stage
     tri, other, flagged, rest = [], [], [], []
     for _name, obj in sorted(scene.rigid_objects.items()):
-        v = obj.root_physx_view
+        v = _lab.view(obj)
         c, r = _array(v.get_contact_offsets()), _array(v.get_rest_offsets())
         for i, path in enumerate(v.prim_paths):
             body = stage.GetPrimAtPath(path)
@@ -233,7 +234,7 @@ def offsets_line(scene) -> dict:
                     flagged.append((path, row.min(), row.max()))
             else:
                 other.append(row)
-    robot = [_array(a.root_physx_view.get_contact_offsets()) for _n, a in sorted(scene.articulations.items())]
+    robot = [_array(_lab.view(a).get_contact_offsets()) for _n, a in sorted(scene.articulations.items())]
 
     def mm(rows) -> str:
         v = np.concatenate([np.ravel(x) for x in rows]) if rows else np.zeros(0)

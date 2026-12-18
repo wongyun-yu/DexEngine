@@ -8,6 +8,8 @@ import torch
 
 from isaaclab.managers import RewardTermCfg
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 from dexengine.rl.tasks.mdp.rewards.contact_match import ContactMatchBase
@@ -56,7 +58,7 @@ class RewardGraspTargetSoft(ContactMatchBase):
             if self._tip_offsets is not None:  # tip-site fix: show pre-fix DP-origin d for comparison
                 hand = env.scene[self._hand_key]
                 d_o = self._robot_tip_to_grasp_target_dist(
-                    env, tips_w=hand.data.body_link_pos_w[:, self._tip_body_ids, :]
+                    env, tips_w=_lab.data(hand).body_link_pos_w[:, self._tip_body_ids, :]
                 )
                 print(
                     f"  [tip-site fix] DP-origin d_cm={[round(x * 100, 2) for x in d_o[0].cpu().tolist()]} "
@@ -110,7 +112,7 @@ class RewardApproachSoft(ContactMatchBase):
             if self._tip_offsets is not None:  # tip-site fix: show pre-fix DP-origin d for comparison
                 hand = env.scene[self._hand_key]
                 d_o = self._robot_tip_to_grasp_target_dist(
-                    env, tips_w=hand.data.body_link_pos_w[:, self._tip_body_ids, :]
+                    env, tips_w=_lab.data(hand).body_link_pos_w[:, self._tip_body_ids, :]
                 )
                 print(
                     f"  [tip-site fix] DP-origin d_cm={[round(x * 100, 2) for x in d_o[0].cpu().tolist()]} "
@@ -183,8 +185,7 @@ def _palm_point_w(term, hand) -> torch.Tensor:
     """The point (N,3) the palm rewards measure: the palm body origin, or on the floating hand with
     DEXENGINE_FH_PALM_POINT=arm_ee the same physical point as the arm body (offset from the plugin). Prints
     [FH_PALM_POINT] once when the offset is on."""
-    from isaaclab.utils.math import quat_apply
-
+    from dexengine.rl.lab_math import quat_apply
     from dexengine.rl.tasks import hooks
     from dexengine.rl.tasks.mdp.naming import resolve_palm_body_id
 
@@ -192,18 +193,21 @@ def _palm_point_w(term, hand) -> torch.Tensor:
         term._palm_id = resolve_palm_body_id(hand, term._side)
         off = hooks.floating_palm_point(hand, term._side)
         term._palm_off = (
-            None if off is None else torch.tensor(off, dtype=torch.float32, device=hand.data.body_link_pos_w.device)
+            None
+            if off is None
+            else torch.tensor(off, dtype=torch.float32, device=_lab.data(hand).body_link_pos_w.device)
         )
         if off is not None:
             print(
-                f"[FH_PALM_POINT] {type(term).__name__} side={term._side} body={hand.data.body_names[term._palm_id]} "
+                f"[FH_PALM_POINT] {type(term).__name__} side={term._side} "
+                f"body={_lab.data(hand).body_names[term._palm_id]} "
                 f"mode=arm_ee offset_palm_frame=({off[0]:.5f},{off[1]:.5f},{off[2]:.5f}) m",
                 flush=True,
             )
-    p = hand.data.body_link_pos_w[:, term._palm_id, :]
+    p = _lab.data(hand).body_link_pos_w[:, term._palm_id, :]
     if getattr(term, "_palm_off", None) is None:
         return p
-    q = hand.data.body_link_quat_w[:, term._palm_id, :]
+    q = _lab.body_quat(hand, term._palm_id)
     return p + quat_apply(q, term._palm_off.expand(p.shape[0], 3))
 
 
@@ -226,7 +230,7 @@ class RewardDiagPalmDist(ContactMatchBase):
         d_threshold: float = 0.01,
         object_key: str = "object_right",
     ) -> torch.Tensor:
-        from isaaclab.utils.math import quat_apply
+        from dexengine.rl.lab_math import quat_apply
 
         self._ensure_grasp_targets(env)
         hand = env.scene[self._hand_key]
@@ -235,8 +239,8 @@ class RewardDiagPalmDist(ContactMatchBase):
         c_local = self._grasp_targets[clip]
         mask = self._will_contact[clip].float()
         N = c_local.shape[0]
-        q = obj.data.root_quat_w.unsqueeze(1).expand(N, 5, 4).reshape(-1, 4)
-        t_world = quat_apply(q, c_local.reshape(-1, 3)).reshape(N, 5, 3) + obj.data.root_pos_w.unsqueeze(1)
+        q = _lab.data(obj).root_quat_w.unsqueeze(1).expand(N, 5, 4).reshape(-1, 4)
+        t_world = quat_apply(q, c_local.reshape(-1, 3)).reshape(N, 5, 3) + _lab.data(obj).root_pos_w.unsqueeze(1)
         denom = mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
         centroid = (t_world * mask.unsqueeze(-1)).sum(dim=1) / denom
         return torch.norm(_palm_point_w(self, hand) - centroid, dim=-1)
@@ -245,7 +249,7 @@ class RewardDiagPalmDist(ContactMatchBase):
 def grasp_centroid_world(term: ContactMatchBase, env) -> torch.Tensor:
     """(N,3) world centroid of the will-contact witness GT targets on the LIVE
     object (same anchoring as RewardPreGraspPalm._grasp_centroid_w)."""
-    from isaaclab.utils.math import quat_apply
+    from dexengine.rl.lab_math import quat_apply
 
     term._ensure_grasp_targets(env)
     obj = env.scene[term._object_key]
@@ -253,8 +257,8 @@ def grasp_centroid_world(term: ContactMatchBase, env) -> torch.Tensor:
     c_local = term._grasp_targets[clip]  # (N,5,3) object-local
     mask = term._will_contact[clip].float()  # (N,5)
     N = c_local.shape[0]
-    q = obj.data.root_quat_w.unsqueeze(1).expand(N, 5, 4).reshape(-1, 4)
-    t_world = quat_apply(q, c_local.reshape(-1, 3)).reshape(N, 5, 3) + obj.data.root_pos_w.unsqueeze(1)
+    q = _lab.data(obj).root_quat_w.unsqueeze(1).expand(N, 5, 4).reshape(-1, 4)
+    t_world = quat_apply(q, c_local.reshape(-1, 3)).reshape(N, 5, 3) + _lab.data(obj).root_pos_w.unsqueeze(1)
     denom = mask.sum(dim=-1, keepdim=True).clamp(min=1.0)
     return (t_world * mask.unsqueeze(-1)).sum(dim=1) / denom  # (N,3)
 
@@ -305,8 +309,8 @@ class RewardSlipPenalty(ContactMatchBase):
         obj = env.scene[self._object_key]
         F = self._robot_obj_force_mag(env)  # (N,5) Newtons
         holding = (float(slip_f_gate) <= F).sum(dim=-1) >= int(slip_min_fingers)  # (N,)
-        v_palm = hand.data.body_link_lin_vel_w[:, self._palm_id, :]  # (N,3)
-        v_obj = obj.data.root_lin_vel_w  # (N,3)
+        v_palm = _lab.data(hand).body_link_lin_vel_w[:, self._palm_id, :]  # (N,3)
+        v_obj = _lab.data(obj).root_lin_vel_w  # (N,3)
         slip = torch.norm(v_obj - v_palm, dim=-1)  # (N,)
         pen = -torch.clamp(slip, max=float(slip_cap)) / float(slip_cap)
         out = torch.where(holding, pen, torch.zeros_like(pen))

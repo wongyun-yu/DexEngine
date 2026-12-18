@@ -39,10 +39,12 @@ per-side URDF places are :func:`split_urdf_pair`.
 
 from __future__ import annotations
 
-import pathlib
-
 from dexengine.core.hands import mirror_right_to_left as _to_left
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
+from dexengine.robots.split_paths import SPLIT_SIDE_TAGS as SPLIT_SIDE_TAGS
+from dexengine.robots.split_paths import split_urdf_pair as split_urdf_pair
+from dexengine.robots.split_paths import split_usd_pair as split_usd_pair
 
 #: Master switch (combo path). Default 0.
 BI_ENV = "DEXENGINE_BI_SPLIT_ARTIC"
@@ -79,38 +81,7 @@ def left_robot_ns() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Asset paths: the home of the split name rule. **Derivation** (pure, never looks at existence) and **requirement**
-# (fails when missing) are separate: readiness checks (robots.selection.combo_ready and the reference check, through
-# robots.selection.missing_robot_files) take the derivation only and report what is missing in their own words, while
-# the spawn (split_usd_paths) fails when missing. The floating hand bakes no merged version, so the merged path these
-# functions receive is only a **place** that does not exist.
-# ---------------------------------------------------------------------------
-#: Side tags: the right articulation R (with the torso) · left L. The split USD pair and the floating hand's per-side
-# URDFs share them.
-SPLIT_SIDE_TAGS = (("right", "R"), ("left", "L"))
-
-
-def split_usd_pair(canon_usd) -> tuple[pathlib.Path, pathlib.Path]:
-    """Canonical combo USD place -> ``(R usd, L usd)`` places; pure derivation.
-
-    Rule (one copy with the generator): ``<dir>/<combo>.usd`` ->
-    ``<dir>/../<combo>_split/<combo>_split_{R,L}.usd``.
-    """
-    src = pathlib.Path(canon_usd)
-    stem = src.stem
-    d = src.parent.parent / f"{stem}_split"
-    right, left = (d / f"{stem}_split_{t}.usd" for _side, t in SPLIT_SIDE_TAGS)
-    return right, left
-
-
-def split_urdf_pair(combo_urdf) -> tuple[pathlib.Path, pathlib.Path]:
-    """Combo URDF place -> the floating hand's per-side URDF ``(R, L)`` places; pure derivation. The URDFs live in **the
-    same folder** (``<dir>/<combo>.urdf`` -> ``<dir>/<combo>_split_{R,L}.urdf``, keeping the depth of the relative mesh
-    paths ``../../…``).
-    The generator dexengine/rl/assets/make_floating_urdf.py writes through this function."""
-    src = pathlib.Path(combo_urdf)
-    right, left = (src.parent / f"{src.stem}_split_{t}.urdf" for _side, t in SPLIT_SIDE_TAGS)
-    return right, left
+# Check the derived paths only when a simulation requires them.
 
 
 def split_usd_paths(canon_usd: str) -> tuple[str, str]:
@@ -189,8 +160,8 @@ def restrict_actuators_to_side(art_cfg, view_side: str) -> list[str]:
             "stiffness",
             "damping",
             "armature",
-            "effort_limit_sim",
-            "velocity_limit_sim",
+            _lab.EFFORT,
+            _lab.VELOCITY,
             "effort_limit",
             "velocity_limit",
             "friction",
@@ -258,7 +229,7 @@ def mirror_root_pose(env, root_pose, env_ids) -> bool:
         return False
     import torch
 
-    left.write_root_pose_to_sim(root_pose, env_ids)
+    left.write_root_pose_to_sim(_lab.to_lab_pose(root_pose), env_ids)
     left.write_root_velocity_to_sim(torch.zeros(len(env_ids), 6, device=env.device), env_ids)
     if not getattr(env, "_split_root_sync_logged", False):
         env._split_root_sync_logged = True

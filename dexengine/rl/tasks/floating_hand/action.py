@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from dexengine.core.arms import active_hand_name
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks.floating_hand import body as _fh
 from dexengine.rl.tasks.mdp.actions.arm_ik import ArmIKFingersPositionAction
 
@@ -67,7 +68,7 @@ class FloatingWristFingersAction(ArmIKFingersPositionAction):
             )
         # spawned virtual joint limits = the rule (body.VJ_*) — the source URDF check
         # (dexengine.rl.tasks.scene.asset_checks) has no virtual joints
-        lim = self._asset.data.joint_pos_limits[0, self._vj_ids].cpu()
+        lim = _lab.data(self._asset).joint_pos_limits[0, self._vj_ids].cpu()
         want = torch.tensor(
             [[-_fh.VJ_LIN_LIMIT_M, _fh.VJ_LIN_LIMIT_M]] * 3
             + [
@@ -81,7 +82,7 @@ class FloatingWristFingersAction(ArmIKFingersPositionAction):
                 f"{_fh.MARK} {self._side}: spawned virtual joint limits {lim.tolist()} ≠ rule {want.tolist()}"
             )
         # spawned virtual joint armature = the rule (body.vj_armature) — without it the light-link defect returns
-        arm_s = self._asset.data.joint_armature[0, self._vj_ids].cpu()
+        arm_s = _lab.data(self._asset).joint_armature[0, self._vj_ids].cpu()
         arm_w = torch.tensor([_fh.vj_armature((self._side,))[n] for n in _fh.vj_joint_names(self._side)])
         if float((arm_s - arm_w).abs().max()) > 1e-6:
             raise RuntimeError(
@@ -99,7 +100,7 @@ class FloatingWristFingersAction(ArmIKFingersPositionAction):
             n_env = self._asset.num_instances
             lims = torch.tensor([-self._lin_lim, self._lin_lim], device=self.device).repeat(n_env, 3, 1)
             self._asset.write_joint_position_limit_to_sim(lims, joint_ids=list(self._vj_ids[:3]))
-            got = self._asset.data.joint_pos_limits[:, self._vj_ids[:3]]
+            got = _lab.data(self._asset).joint_pos_limits[:, self._vj_ids[:3]]
             if float((got - lims).abs().max()) > 1e-5:
                 raise RuntimeError(
                     f"{_fh.MARK} {self._side}: prismatic limit write failed — read {got[0].tolist()} ≠ ±{self._lin_lim}"
@@ -127,7 +128,7 @@ class FloatingWristFingersAction(ArmIKFingersPositionAction):
 
     def _init_wrench_state(self, env):
         """Controller state: masses, inertia, targets, root ids, load observer."""
-        d = self._asset.data
+        d = _lab.data(self._asset)
         self._mass = d.default_mass.to(self.device)  # (N,B)
         self._inertia_b = d.default_inertia.to(self.device).view(self.num_envs, -1, 3, 3)
         self._dt = float(env.physics_dt)
@@ -198,7 +199,7 @@ class FloatingWristFingersAction(ArmIKFingersPositionAction):
     def _apply_arm(self) -> torch.Tensor:
         if self._joint:
             return self._apply_arm_joint()
-        d = self._asset.data
+        d = _lab.data(self._asset)
         pos = d.body_link_pos_w[:, 0]
         quat = d.body_link_quat_w[:, 0]
         # linear mass · rotational inertia = the root body's own (MASS_RULE · DAMP_INERTIA_RULE) — the whole inertia
@@ -245,7 +246,7 @@ class FloatingWristFingersAction(ArmIKFingersPositionAction):
         """Joint drive: hand-root world target → virtual joint targets (anchor frame) — PhysX solves the implicit PD
         in
         the same step with the true inertia."""
-        d = self._asset.data
+        d = _lab.data(self._asset)
         q_cur = d.joint_pos[:, self._vj_ids]
         tgt = _fh.vj_targets(
             d.body_link_pos_w[:, 0], d.body_link_quat_w[:, 0], self._tgt_pos_w, self._tgt_quat_w, q_cur, self._lin_lim
@@ -271,5 +272,5 @@ class FloatingWristFingersAction(ArmIKFingersPositionAction):
         self._obs.reset(ids)  # the reset wrote the velocity — no load from the last step's record
         # until the next process_actions the target is where the reset put the root, so the physics steps right after a
         # reset do not pull toward a stale target. With the joint drive the anchor (body 0) = the reset pose (joints 0).
-        self._tgt_pos_w[ids] = self._asset.data.body_link_pos_w[ids, 0]
-        self._tgt_quat_w[ids] = self._asset.data.body_link_quat_w[ids, 0]
+        self._tgt_pos_w[ids] = _lab.data(self._asset).body_link_pos_w[ids, 0]
+        self._tgt_quat_w[ids] = _lab.data(self._asset).body_link_quat_w[ids, 0]

@@ -23,7 +23,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.managers import ManagerTermBase, ObservationTermCfg
-from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_conjugate, quat_mul
+
+from dexengine.rl import lab_api as _lab
+from dexengine.rl.lab_math import matrix_from_quat, quat_apply, quat_conjugate, quat_mul
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
@@ -32,8 +34,8 @@ if TYPE_CHECKING:
 # Import shared naming resolution utilities (dataset vs robot + placeholder left hand)
 from dexengine.rl.tasks.mdp.naming import (
     resolve_independent_joints,
-    resolve_link7_to_wrist_offset,
     resolve_palm_body_id,
+    wrist_mount_tensors,
 )
 
 
@@ -103,7 +105,7 @@ class HandObservation(ManagerTermBase):
         placeholder left hand.
         """
         independent_joint_names = resolve_independent_joints(asset, self._side)
-        indep_ids = [asset.data.joint_names.index(n) for n in independent_joint_names]
+        indep_ids = [_lab.data(asset).joint_names.index(n) for n in independent_joint_names]
         self._indep_joint_ids = torch.tensor(indep_ids, device=env.device)
 
         # Full independent dimension = 6 virtual-wrist + n finger joints.
@@ -132,7 +134,7 @@ class HandObservation(ManagerTermBase):
         # Detect full-robot mode: palm body is link7 instead of wrist_rot_z.
         # In this mode we compute a virtual wrist pose from link7 + fixed offset
         # so that observations match the floating-hand training distribution.
-        palm_body_name = asset.data.body_names[self._palm_body_id]
+        palm_body_name = _lab.data(asset).body_names[self._palm_body_id]
         # Full-robot mode means the palm **is the arm's EE link** (merged by the importer). A hard-coded EE link name
         # only fits one arm (RB-Y1's is link_right_arm_6) and made obs V2 refuse at once, so the arm registry is asked.
         from dexengine.rl.tasks.mdp.naming import is_arm_ee_body as _is_ee
@@ -145,16 +147,9 @@ class HandObservation(ManagerTermBase):
             # Rz(+90°) (measured against the bimanual URDF). The prior
             # single Rz(-90°) gave the LEFT hand a 180°-wrong virtual-wrist orientation
             # in the obs. MUST match the action term's _r_offset_fwd_wxyz.
-            from dexengine.rl.tasks.mdp.naming import resolve_ee_to_wrist_rot as _rot_pair  # side-aware pair
-
-            self._link7_to_wrist_rot = torch.tensor(list(_rot_pair(asset, self._side)), device=env.device)
-            # Translation: explicit cfg param wins; otherwise resolved from the
-            # hand naming (RH56F1 0.0555, SharpA 0.0655). MUST match the action
-            # term's link7_to_wrist_offset.
-            _t_off = cfg.params.get("link7_to_wrist_offset", None)
-            if _t_off is None:
-                _t_off = resolve_link7_to_wrist_offset(asset, self._side)
-            self._link7_to_wrist_trans = torch.tensor(list(_t_off), device=env.device)
+            self._link7_to_wrist_rot, self._link7_to_wrist_trans = wrist_mount_tensors(
+                env, asset, self._side, cfg.params.get("link7_to_wrist_offset")
+            )
             # Floating hand root pose (used for q_12 decomposition).
             # In training, the floating hand root is at env_origins + (0,0,desk_height)
             # with orientation Rz(-90°). We need this to compute virtual wrist joint
@@ -199,10 +194,10 @@ class HandObservation(ManagerTermBase):
         # We compute the virtual wrist body pose/velocity so all downstream
         # observations match the floating-hand training distribution.
         if self._is_fullrobot:
-            link7_pos_w = asset.data.body_link_pos_w[:, self._palm_body_id, :]
-            link7_quat_w = asset.data.body_link_quat_w[:, self._palm_body_id, :]
-            link7_lin_vel = asset.data.body_link_lin_vel_w[:, self._palm_body_id, :]
-            link7_ang_vel = asset.data.body_link_ang_vel_w[:, self._palm_body_id, :]
+            link7_pos_w = _lab.data(asset).body_link_pos_w[:, self._palm_body_id, :]
+            link7_quat_w = _lab.body_quat(asset, self._palm_body_id)
+            link7_lin_vel = _lab.data(asset).body_link_lin_vel_w[:, self._palm_body_id, :]
+            link7_ang_vel = _lab.data(asset).body_link_ang_vel_w[:, self._palm_body_id, :]
 
             _vw_ang_vel, _vw_lin_vel, _vw_pos_w, _vw_quat_w = self._wrist_quat_from_link7(
                 N, link7_ang_vel, link7_lin_vel, link7_pos_w, link7_quat_w
@@ -214,7 +209,7 @@ class HandObservation(ManagerTermBase):
         # ================================================================
         # Proprioception (49)
         # ================================================================
-        joint_pos = asset.data.joint_pos  # (N, 18) or (N, 40+) for full robot
+        joint_pos = _lab.data(asset).joint_pos  # (N, 18) or (N, 40+) for full robot
         q_raw = joint_pos[:, self._indep_joint_ids]  # (N, n_fingers or n_indep)
         # Pad to n_indep dims if finger-only (full robot, no virtual wrist joints)
         if q_raw.shape[-1] < self._n_indep:
@@ -256,9 +251,9 @@ class HandObservation(ManagerTermBase):
             palm_lin_vel = _vw_lin_vel
             palm_ang_vel = _vw_ang_vel
         else:
-            palm_quat = asset.data.body_link_quat_w[:, self._palm_body_id, :]  # (N, 4) wxyz
-            palm_lin_vel = asset.data.body_link_lin_vel_w[:, self._palm_body_id, :]  # (N, 3)
-            palm_ang_vel = asset.data.body_link_ang_vel_w[:, self._palm_body_id, :]  # (N, 3)
+            palm_quat = _lab.body_quat(asset, self._palm_body_id)  # (N, 4) wxyz
+            palm_lin_vel = _lab.data(asset).body_link_lin_vel_w[:, self._palm_body_id, :]  # (N, 3)
+            palm_ang_vel = _lab.data(asset).body_link_ang_vel_w[:, self._palm_body_id, :]  # (N, 3)
         palm_state = torch.cat([palm_pos, palm_quat, palm_lin_vel, palm_ang_vel], dim=-1)  # (N, 13)
 
         proprioception = torch.cat([q_12, cos_q, sin_q, palm_state], dim=-1)  # (N, 49)
@@ -266,15 +261,15 @@ class HandObservation(ManagerTermBase):
         # ================================================================
         # Privileged (12)
         # ================================================================
-        joint_vel = asset.data.joint_vel  # (N, 18) or (N, 40+)
+        joint_vel = _lab.data(asset).joint_vel  # (N, 18) or (N, 40+)
         dq_raw = joint_vel[:, self._indep_joint_ids]  # (N, n_fingers or n_indep)
         if dq_raw.shape[-1] < self._n_indep:
             if self._is_fullrobot:
                 # Use offset-corrected virtual wrist body velocity
                 wrist_vel_equiv = torch.cat([_vw_lin_vel, _vw_ang_vel], dim=-1)  # (N, 6)
             else:
-                palm_lin_vel_for_joints = asset.data.body_link_lin_vel_w[:, self._palm_body_id, :]
-                palm_ang_vel_for_joints = asset.data.body_link_ang_vel_w[:, self._palm_body_id, :]
+                palm_lin_vel_for_joints = _lab.data(asset).body_link_lin_vel_w[:, self._palm_body_id, :]
+                palm_ang_vel_for_joints = _lab.data(asset).body_link_ang_vel_w[:, self._palm_body_id, :]
                 wrist_vel_equiv = torch.cat([palm_lin_vel_for_joints, palm_ang_vel_for_joints], dim=-1)
             dq_12 = torch.cat([wrist_vel_equiv, dq_raw], dim=-1)
         else:
@@ -289,7 +284,7 @@ class HandObservation(ManagerTermBase):
         if self._is_fullrobot:
             cur_palm_pos = _vw_pos_w - env.scene.env_origins  # (N, 3)
         else:
-            cur_palm_pos = asset.data.body_link_pos_w[:, self._palm_body_id, :] - env.scene.env_origins  # (N, 3)
+            cur_palm_pos = _lab.data(asset).body_link_pos_w[:, self._palm_body_id, :] - env.scene.env_origins  # (N, 3)
         cur_palm_quat = palm_quat  # (N, 4) wxyz
         cur_palm_lin_vel = palm_lin_vel  # (N, 3)
         cur_palm_ang_vel = palm_ang_vel  # (N, 3)
@@ -382,14 +377,14 @@ class HandObservation(ManagerTermBase):
             delta_wrist_ang_vel = ref_wrist_ang_vel - cur_palm_ang_vel
 
         # --- Body position tracking ---
-        cur_body_pos = asset.data.body_link_pos_w[:, self._body_ids_tensor, :]  # (N, n_bodies, 3)
+        cur_body_pos = _lab.data(asset).body_link_pos_w[:, self._body_ids_tensor, :]  # (N, n_bodies, 3)
         cur_body_pos_local = cur_body_pos - env.scene.env_origins.unsqueeze(1)  # (N, n_bodies, 3)
 
         ref_body_pos = ref_body[f"{self._side}_body_pos"]  # (N, n_bodies, 3) env-local
         delta_body_pos = ref_body_pos - cur_body_pos_local  # (N, n_bodies, 3)
 
         # Body velocities
-        cur_body_vel = asset.data.body_link_lin_vel_w[:, self._body_ids_tensor, :]  # (N, n_bodies, 3)
+        cur_body_vel = _lab.data(asset).body_link_lin_vel_w[:, self._body_ids_tensor, :]  # (N, n_bodies, 3)
         ref_body_vel = ref_body[f"{self._side}_body_vel"]  # (N, n_bodies, 3)
         delta_body_vel = ref_body_vel - cur_body_vel  # (N, n_bodies, 3)
 

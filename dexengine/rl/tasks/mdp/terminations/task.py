@@ -16,6 +16,7 @@ import torch
 from isaaclab.managers import ManagerTermBase, TerminationTermCfg
 
 from dexengine.core.desk import DESK_TOP_SURFACE_Z
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 
 if TYPE_CHECKING:
@@ -125,8 +126,8 @@ class ObjectTrackingExceeded(ManagerTermBase):
         origins,
     ):
         """Current object state."""
-        obj_pos = obj.data.root_pos_w - origins
-        obj_quat = obj.data.root_quat_w
+        obj_pos = _lab.data(obj).root_pos_w - origins
+        obj_quat = _lab.data(obj).root_quat_w
         _lag_w = int(lag_window)
         need_inst = (
             (_lag_w <= 0)
@@ -272,7 +273,7 @@ class ObjectTrackingExceeded(ManagerTermBase):
                     self._tip_kp_t = torch.tensor(
                         [float(x) for x in self._tip_kp_local], dtype=torch.float32, device=el.device
                     )
-                from isaaclab.utils.math import quat_apply
+                from dexengine.rl.lab_math import quat_apply
 
                 _kpe = self._tip_kp_t.unsqueeze(0).expand(el.shape[0], 3)
                 _tip_sim_z = (obj_pos + quat_apply(obj_quat, _kpe))[:, 2]
@@ -347,8 +348,8 @@ class ObjectTrackingSplitDiag(ManagerTermBase):
     ) -> torch.Tensor:
         obj = env.scene[self._object_key]
         origins = env.scene.env_origins
-        obj_pos = obj.data.root_pos_w - origins
-        obj_quat = obj.data.root_quat_w
+        obj_pos = _lab.data(obj).root_pos_w - origins
+        obj_quat = _lab.data(obj).root_quat_w
         ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
         ref_pos = ref_state[f"{self._side}_obj_pos"]
         ref_quat = ref_state[f"{self._side}_obj_quat"]

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from dexengine.core.errors import InputMissingError
 from dexengine.core.repo import REPO_ROOT
+from dexengine.rl import lab_api as _lab
 
 HERE = Path(__file__).resolve().parent
 ROOT = REPO_ROOT  # tree root
@@ -84,7 +85,16 @@ class PostImport:
 
         def exec_module(module):
             orig(module)
-            _FIRED[name] = hook(module) or "fired"
+
+            def apply_hook():
+                _FIRED[name] = hook(module) or "fired"
+
+            if name == "gymnasium" and _lab.LAB3:
+                from dexengine.rl.isaac_cli import after_launch
+
+                after_launch(apply_hook)
+            else:
+                apply_hook()
 
         spec.loader.exec_module = exec_module
         return spec

@@ -34,12 +34,6 @@ def free_joints(model: mujoco.MjModel) -> list[tuple[int, int, str]]:
     return out
 
 
-def _diff(model: mujoco.MjModel, q1: np.ndarray, q2: np.ndarray, dt: float) -> np.ndarray:
-    v = np.zeros(model.nv)
-    mujoco.mj_differentiatePos(model, v, dt, q1, q2)
-    return v
-
-
 def smooth(model: mujoco.MjModel, raw: np.ndarray, limits: LimitSets, dt: float) -> Smoothed:
     """Unwrap the wrapping hinges, average each forward window of `WINDOW` frames in the tangent space, re-project,
     and difference successive rows into velocities (the first smoothed row is dropped)."""
@@ -47,15 +41,14 @@ def smooth(model: mujoco.MjModel, raw: np.ndarray, limits: LimitSets, dt: float)
     if limits.wrap_adr.size:
         q[:, limits.wrap_adr] = np.unwrap(q[:, limits.wrap_adr], axis=0)
     T = q.shape[0]
-    rows = []
+    s = q[: max(0, T - WINDOW + 1)].copy()
+    delta = np.empty((WINDOW, model.nv))
     free = [a for a, _, _ in free_joints(model)]
-    for k in range(T - WINDOW + 1):
-        mean = np.mean([_diff(model, q[k], q[i], 1.0) for i in range(k, k + WINDOW)], axis=0)
-        out = q[k].copy()
-        mujoco.mj_integratePos(model, out, mean, 1.0)
+    for k, out in enumerate(s):
+        for i, row in enumerate(delta):
+            mujoco.mj_differentiatePos(model, row, 1.0, q[k], q[k + i])
+        mujoco.mj_integratePos(model, out, delta.mean(axis=0), 1.0)
         mujoco.mj_normalizeQuat(model, out)
-        rows.append(out)
-    s = np.array(rows)
     if limits.wrap_adr.size:
         s[:, limits.wrap_adr] = limits.wrap_lo + np.mod(s[:, limits.wrap_adr] - limits.wrap_lo, limits.wrap_w)
     for a in free:
@@ -63,7 +56,9 @@ def smooth(model: mujoco.MjModel, raw: np.ndarray, limits: LimitSets, dt: float)
         s[:, a + 3 : a + 7] = quat / np.maximum(np.linalg.norm(quat, axis=1, keepdims=True), 1e-12)
     if limits.clip_adr.size:
         s[:, limits.clip_adr] = np.clip(s[:, limits.clip_adr], limits.clip_lo, limits.clip_hi)
-    qvel = np.array([_diff(model, s[i - 1], s[i], dt) for i in range(1, s.shape[0])])
+    qvel = np.empty((max(0, len(s) - 1), model.nv))
+    for i, row in enumerate(qvel):
+        mujoco.mj_differentiatePos(model, row, dt, s[i], s[i + 1])
     return Smoothed(qpos=s[1:], qvel=qvel)
 
 

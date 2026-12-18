@@ -58,6 +58,10 @@ class Tracker:
     ):
         self.m, self.scene = ik, scene
         self.tracked, self.mocap = tracked, mocap
+        if len(tracked) != len(mocap):
+            raise ValueError("Each tracked site needs one mocap target")
+        self._target_cols = np.array([tr.col for tr in tracked], dtype=np.intp)
+        self._target_ids = slice(None) if np.array_equal(mocap, np.arange(ik.nmocap)) else mocap
         self.kp, self.limits, self.prior, self.hinges, self.sides = kp, limits, prior, hinges, sides
         self.site_ids = [mujoco.mj_name2id(ik, mujoco.mjtObj.mjOBJ_SITE, tr.site) for tr in tracked]
         self.track_hand = [
@@ -69,31 +73,35 @@ class Tracker:
     # --- one physics step and its pieces -------------------------------------------------------------------------
     def set_targets(self, d: mujoco.MjData, t: int) -> None:
         """Move every target mocap body to its entity's frame-t reference pose (quaternion as stored)."""
-        ref = self.kp.ref[t]
-        for tr, mid in zip(self.tracked, self.mocap, strict=True):
-            d.mocap_pos[mid] = ref[tr.col, :3]
-            d.mocap_quat[mid] = ref[tr.col, 3:7]
+        ref = self.kp.ref[t, self._target_cols]
+        d.mocap_pos[self._target_ids] = ref[:, :3]
+        d.mocap_quat[self._target_ids] = ref[:, 3:7]
 
     def impose_hinges(self, d: mujoco.MjData, t: int) -> None:
         """Overwrite each articulated-object hinge angle with its frame-t reference."""
         for adr, angles in self.hinges:
             d.qpos[adr] = angles[t]
 
-    def physics_step(self, d: mujoco.MjData, t: int, q_prev: np.ndarray | None) -> None:
-        """Prior forces of frame `t` → one `mj_step` on the IK model → hinge angles back to the frame-t reference."""
-        if self.prior is not None:
-            self.prior.write(d, t, q_prev)
-        mujoco.mj_step(self.m, d)
-        self.impose_hinges(d, t)
-
     def settle(self, d: mujoco.MjData, t: int, steps: int, q_prev: np.ndarray | None) -> None:
         """Up to `steps` physics steps toward the frame-t targets, stopping early once `qpos` converges."""
-        prev = d.qpos.copy()
-        for step_i in range(steps):
-            self.physics_step(d, t, q_prev)
-            if step_i + 1 >= SETTLE_MIN_STEPS and float(np.max(np.abs(d.qpos - prev))) < SETTLE_TOL_Q:
+        q, model, prior = d.qpos, self.m, self.prior
+        first = min(SETTLE_MIN_STEPS - 1, steps)
+        if first and prior is None and not self.hinges:
+            # These unobserved steps have no per-step callbacks or convergence check.
+            mujoco.mj_step(model, d, nstep=first)
+        else:
+            first = 0
+        prev = q.copy()
+        for step_i in range(first, steps):
+            if step_i + 1 >= SETTLE_MIN_STEPS:
+                prev[:] = q
+            if prior is not None:
+                prior.write(d, t, q_prev)
+            mujoco.mj_step(model, d)
+            if self.hinges:
+                self.impose_hinges(d, t)
+            if step_i + 1 >= SETTLE_MIN_STEPS and np.abs(q - prev).max() < SETTLE_TOL_Q:
                 break
-            prev[:] = d.qpos
 
     # --- frame-0 start ---------------------------------------------------------------------------------------------
     def _init_palm_slides(self, q: np.ndarray, ref0: np.ndarray) -> None:
@@ -208,6 +216,13 @@ class Tracker:
         cpos = np.zeros((T, 10, 3))
         palm = {s: np.full(T, np.nan) for s in ("right", "left")}
         tips = np.full((T, 10), np.nan)
+        # The site errors are diagnostics. Keep the physics and convergence
+        # tests sequential, but compute all the distances after the solve.
+        site_ids = np.asarray(self.site_ids, dtype=np.intp)
+        site_pos = np.empty((T, len(site_ids), 3))
+        hand_ids = np.asarray(self.track_hand, dtype=np.intp)
+        present = np.flatnonzero(hand_ids >= 0)
+        hand_ids = hand_ids[present]
         v_pre, v_fin = np.zeros(T), np.zeros(T)
         q_prev = None
         for t in range(T):
@@ -224,19 +239,19 @@ class Tracker:
                     self.prior.slew(d.qpos, q_prev)
                 self.limits.project(d.qpos)
             mujoco.mj_kinematics(m, d)
-            if self.prior is not None:
-                q_prev = d.qpos.copy()
-            for tr, sid in zip(self.tracked, self.site_ids, strict=True):
-                err = float(np.linalg.norm(d.site_xpos[sid] - self.kp.ref[t, tr.col, :3]))
-                if tr.kind == "palm":
-                    palm[tr.side][t] = err
-                elif tr.kind == "tip":
-                    tips[t, (0 if tr.side == "right" else 5) + tr.finger] = err
+            site_pos[t] = d.site_xpos[site_ids]
             v_fin[t] = self.limits.violation(d.qpos)
             qpos[t] = d.qpos
-            ds.qpos[:] = d.qpos
-            mujoco.mj_kinematics(self.scene, ds)
-            for k, sid in enumerate(self.track_hand):
-                if sid >= 0:
-                    cpos[t, k] = ds.site_xpos[sid]
+            if self.prior is not None:
+                q_prev = qpos[t]
+            if present.size:
+                ds.qpos[:] = d.qpos
+                mujoco.mj_kinematics(self.scene, ds)
+                cpos[t, present] = ds.site_xpos[hand_ids]
+        errors = np.linalg.norm(site_pos - self.kp.ref[:, self._target_cols, :3], axis=-1)
+        for i, tr in enumerate(self.tracked):
+            if tr.kind == "palm":
+                palm[tr.side][:] = errors[:, i]
+            elif tr.kind == "tip":
+                tips[:, (0 if tr.side == "right" else 5) + tr.finger] = errors[:, i]
         return RawSolve(qpos, cpos, palm, tips, v_pre, v_fin, choice)

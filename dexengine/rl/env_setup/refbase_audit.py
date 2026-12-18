@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.env_setup.refbase_report import report_tracking_bands
 from dexengine.rl.env_setup.robot_gains import arm_joint_expr
 from dexengine.rl.env_setup.sides import FINGERTIP_BODY_INDICES
@@ -14,8 +15,7 @@ def refbase_pd_audit(raw_env, args_cli):
 
     import numpy as _np
 
-    import isaaclab.utils.math as _mu
-
+    from dexengine.rl import lab_math as _mu
     from dexengine.rl.tasks.mdp.rewards.contact_base import OBJ_SENSOR_NAMES
 
     # SIDE: resolved from the live action terms. It used to be hardcoded "right",
@@ -60,7 +60,7 @@ def _audit_reference_base_pd(
     def objforce():  # (N,5) per-fingertip object-filtered force magnitude
         cols = []
         for s in obj_sensors:
-            fm = s.data.force_matrix_w
+            fm = _lab.data(s).force_matrix_w
             cols.append(torch.zeros(raw_env.num_envs, device=device) if fm is None else fm.sum(dim=(1, 2)).norm(dim=-1))
         return torch.stack(cols, dim=1) if cols else torch.zeros((raw_env.num_envs, 5), device=device)
 
@@ -70,8 +70,8 @@ def _audit_reference_base_pd(
     try:
         _aid, _ = inner._asset.find_joints([arm_joint_expr()(side)])
         _aidt = torch.tensor(_aid, device=device, dtype=torch.long)
-        arm_kp_used = float(inner._asset.data.joint_stiffness[0, _aidt].mean().item())
-        arm_kd_used = float(inner._asset.data.joint_damping[0, _aidt].mean().item())
+        arm_kp_used = float(_lab.data(inner._asset).joint_stiffness[0, _aidt].mean().item())
+        arm_kd_used = float(_lab.data(inner._asset).joint_damping[0, _aidt].mean().item())
         print(f"  ARM PD gains (effective): Kp={arm_kp_used:.0f} Kd={arm_kd_used:.1f}")
     except (AttributeError, IndexError, RuntimeError, ValueError) as _exc:
         print(f"  [REFBASE_PD_AUDIT] arm PD gains not read: {_exc!r}")
@@ -419,8 +419,8 @@ def _record_tracking_step(
 ):
     """Record one step's wrist (link7 to virtual wrist, env-local) and fingertip tracking errors."""
     # --- wrist (robot link7 -> virtual wrist, env-local) vs reference wrist ---
-    link7_pos = hand.data.body_pos_w[:, inner._ee_body_idx]
-    link7_quat = hand.data.body_quat_w[:, inner._ee_body_idx]
+    link7_pos = _lab.data(hand).body_pos_w[:, inner._ee_body_idx]
+    link7_quat = _lab.data(hand).body_quat_w[:, inner._ee_body_idx]
     r_off = inner._r_offset_fwd_wxyz.unsqueeze(0).expand(link7_pos.shape[0], -1)
     wq = _mu.quat_mul(link7_quat, r_off)
     l7r = _mu.matrix_from_quat(wq)
@@ -433,8 +433,8 @@ def _record_tracking_step(
     wre[f_eff] = float(_mu.quat_error_magnitude(wq[:1], ref_wq[:1])[0].item() * 180.0 / 3.14159265)
     # --- LEFT wrist (same construction, side-aware reference + Rz(+90) mount) ---
     if _bimanual and inner_l is not None:
-        l7p_l = hand_l.data.body_pos_w[:, inner_l._ee_body_idx]
-        l7q_l = hand_l.data.body_quat_w[:, inner_l._ee_body_idx]
+        l7p_l = _lab.data(hand_l).body_pos_w[:, inner_l._ee_body_idx]
+        l7q_l = _lab.data(hand_l).body_quat_w[:, inner_l._ee_body_idx]
         r_off_l = inner_l._r_offset_fwd_wxyz.unsqueeze(0).expand(l7p_l.shape[0], -1)
         wq_l = _mu.quat_mul(l7q_l, r_off_l)
         t_col_l = inner_l._link7_to_wrist_trans.view(1, 3, 1).expand(l7p_l.shape[0], -1, -1)
@@ -446,14 +446,14 @@ def _record_tracking_step(
         wre_l[f_eff] = float(_mu.quat_error_magnitude(wq_l[:1], ref_wq_l[:1])[0].item() * 180.0 / 3.14159265)
     # --- finger qpos (robot vs reference) ---
     ref = tm.get_reference_state(elen_t)
-    q_robot = hand.data.joint_pos[0, fids]
+    q_robot = _lab.data(hand).joint_pos[0, fids]
     q_ref = ref[f"{side}_hand_qpos"][0, fih]
     qe[f_eff] = (q_robot - q_ref).abs().detach().cpu().numpy()
     q_robot_arr[f_eff] = q_robot.detach().cpu().numpy()
     q_ref_arr[f_eff] = q_ref.detach().cpu().numpy()
     # --- fingertip world->env-local vs reference body pos ---
     ref_body = tm.get_reference_body_pos(elen_t)[f"{side}_body_pos"][0]  # (13,3) env-local
-    cur_body = hand.data.body_link_pos_w[0, body_ids_t] - raw_env.scene.env_origins[0]
+    cur_body = _lab.data(hand).body_link_pos_w[0, body_ids_t] - raw_env.scene.env_origins[0]
     fte[f_eff] = (cur_body[tip_body_idx] - ref_body[tip_body_idx]).norm(dim=-1).detach().cpu().numpy()
     # --- object-filtered force ---
     if obj_sensors:

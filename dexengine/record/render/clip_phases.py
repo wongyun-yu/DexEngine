@@ -15,6 +15,7 @@ from dexengine.core.errors import InputMissingError
 from dexengine.record.looks import look_run as LRN
 from dexengine.record.looks import rev as LREV
 from dexengine.record.render.clip_session import (
+    FUSED_PHASES,
     HEAD_PHASES,
     LOAD_METHOD,
     MARK,
@@ -79,7 +80,7 @@ def _draw_episodes(todo, skip, T, summ, raw_env, S, loaded, traj_of, LR, out, pl
                 apply=info,
                 **(
                     {"allow_early_abort": True}
-                    if plan.get("per_look") == "fixed" and not plan.get("brightness_force_full")
+                    if plan.get("per_look") in ("fixed", "cached_orig") and not plan.get("brightness_force_full")
                     else {}
                 ),
                 **({"redraw": ep_rq} if ep_rq else {}),
@@ -115,14 +116,28 @@ def _loaded_trees(plan, clip_names):
 
 
 def _plan_todo_for_phase(ph: str | None, plan: dict, LR, summ: dict) -> list[dict]:
-    if ph == "choose_and_d":
-        if LR is not None and not getattr(LR, "_loaded_allow_cache", False):
+    if ph == "cached_orig":
+        if not getattr(LR, "_loaded_allow_cache", False) or not plan["episodes"]:
+            return []
+        summ["drawn_looks"] = "all"
+        return [dict(ep, index=i) for i, ep in enumerate(plan["episodes"])]
+    if ph in FUSED_PHASES:
+        # The cache can change between planning and rendering. A measurement
+        # render leaves temporal history in the camera, so draw D separately.
+        if (ph == "measure_and_d" or LR is not None) and not getattr(LR, "_loaded_allow_cache", False):
             return []
         d_eps = [dict(e, index=idx) for idx, e in enumerate(plan["episodes"] or []) if e["look"] == "D"]
         if d_eps:
             summ["drawn_looks"] = "D"
         return d_eps
     return [] if ph in HEAD_PHASES else plan["episodes"]
+
+
+def _measure_original(S, T, out, plan, summ):
+    lr = LRN.look_run_cls()(S, out / "_look")
+    summ["looks"] = lr.measure(T, plan)
+    LRN.save_allow(lr, plan, summ["looks"])
+    return lr
 
 
 def render_clip(
@@ -170,14 +185,13 @@ def render_clip(
         jpath.write_text(json.dumps(summ, indent=1, ensure_ascii=False, default=float))
 
     ph = plan.get("per_look")
-    if ph == "measure" and T is not None and any(e["look"] != "D" for e in plan["episodes"]):  # orig head: allow
-        LR = LRN.look_run_cls()(S, out / "_look")
-        summ["looks"] = LR.measure(T, plan)
-        LRN.save_allow(LR, plan, summ["looks"])
+    needs_measurement = T is not None and any(e["look"] != "D" for e in plan["episodes"])
+    if ph in ("measure", "measure_and_d", "cached_orig") and needs_measurement:
+        LR = _measure_original(S, T, out, plan, summ)
     todo, skip = PK.resume(jpath, summ, _plan_todo_for_phase(ph, plan, LR, summ))  # worker retry
     if any(e["look"] != "D" for e in todo):  # random look in a drawing session = head session allow file only
-        if ph != "fixed":
-            raise SystemExit(f"{MARK} random look drawn in a per_look={ph!r} session: fixed only")
+        if ph not in ("fixed", "cached_orig"):
+            raise SystemExit(f"{MARK} random look drawn in a per_look={ph!r} session without a saved calibration")
         LR = LRN.look_run_cls()(S, out / "_look")
         summ["looks"] = LRN.adopt(LR, plan)
     print(f"{MARK} this session draws {len(todo)}/{len(plan['episodes'])} · per_look {ph}", flush=True)
@@ -186,6 +200,14 @@ def render_clip(
     )
     if prev is not None:
         record(*prev, "overlap depth 1 · last")  # join the last write before the DONE line and the session end
+    if skip:
+        # A retry can retain any subset. Redraw and merge expect plan order.
+        summ["episodes"].sort(key=lambda ep: ep["index"])
+    if ph == "draw_then_measure" and needs_measurement:
+        # D is finished. Restore the calibration exposure before rendering
+        # segmentation masks, which leave history in the RTX camera.
+        LREV.set_exposure(0.0)
+        _measure_original(S, T, out, plan, summ)
     if T is not None:
         summ["prim_oracle"].append(restore(raw_env, T, S.prims0))
     n, m = sum(1 for e in summ["episodes"] if e["ok"]), len(todo)

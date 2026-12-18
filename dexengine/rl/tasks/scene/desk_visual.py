@@ -17,6 +17,7 @@ from isaaclab.assets import AssetBaseCfg
 from dexengine.core import desk as DK
 from dexengine.core.config import ConfigError
 from dexengine.record.looks import look_assets as LA
+from dexengine.rl import lab_api as _lab
 
 DESK_PRIM_PATH = "{ENV_REGEX_NS}/Desk"
 WILLOW_ROT = (0.707, 0.0, 0.0, 0.707)  # 90° about z, the same rotation as the collision top cuboid
@@ -31,7 +32,7 @@ def desk_cfg(x: float, environ=None) -> AssetBaseCfg:
     usd = LA.willow_usd()
     ent = AssetBaseCfg(
         prim_path=DESK_PRIM_PATH,
-        init_state=AssetBaseCfg.InitialStateCfg(pos=(x, 0.0, 0.0), rot=WILLOW_ROT),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(x, 0.0, 0.0), rot=_lab.to_lab(WILLOW_ROT)),
         spawn=sim_utils.UsdFileCfg(usd_path=usd, scale=(DK.DESK_VISUAL_UNIT,) * 3),
     )
     print(f"{MARK} desk=willow usd={usd} · visual only (collision = the desk cuboids)", flush=True)

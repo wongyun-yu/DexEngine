@@ -12,6 +12,8 @@ import torch
 
 from isaaclab.managers import ManagerTermBase, RewardTermCfg
 
+from dexengine.rl import lab_api as _lab
+
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 from dexengine.rl.tasks.mdp.rewards.task_artic import ObjArtiThetaJudge, _arti_theta_ref, _require_joint  # noqa: F401
@@ -150,9 +152,7 @@ class ResidualFingerContactSmooth(ManagerTermBase):
         if self._anneal_start_step < 0 or (
             self._anneal_start_step > 0 and self._anneal_end_step <= self._anneal_start_step
         ):
-            raise ValueError(
-                f"invalid anneal steps: start={self._anneal_start_step}, end={self._anneal_end_step}"
-            )
+            raise ValueError(f"invalid anneal steps: start={self._anneal_start_step}, end={self._anneal_end_step}")
         group_idx = tuple(int(g) for g in cfg.params["group_idx"])
         self._group_idx_t = torch.tensor(group_idx, dtype=torch.long, device=env.device)
 
@@ -190,19 +190,15 @@ class ResidualFingerContactSmooth(ManagerTermBase):
         sensors = self._obj_sensors
         step = int(getattr(env, "common_step_counter", 0))
         vers = tuple(
-            (id(fm), fm._version) if (fm := s.data.force_matrix_w) is not None else None for s in sensors
+            (id(fm), fm._version) if (fm := _lab.data(s).force_matrix_w) is not None else None for s in sensors
         )
         cached = getattr(env, f"_obj_force_bundle_{self._side}", None)
         if cached is not None and cached[0] == (step, vers):
             return cached[1][1]
         vecs = []
         for s in sensors:
-            fm = s.data.force_matrix_w
-            vecs.append(
-                torch.zeros((env.num_envs, 3), device=env.device)
-                if fm is None
-                else fm.sum(dim=(1, 2))
-            )
+            fm = _lab.data(s).force_matrix_w
+            vecs.append(torch.zeros((env.num_envs, 3), device=env.device) if fm is None else fm.sum(dim=(1, 2)))
         return torch.stack(vecs, dim=1).norm(dim=-1)  # (N, 5)
 
     def _anneal_scale(self, env: ManagerBasedEnv) -> float:
@@ -292,7 +288,7 @@ class RewardObjPos(_TaskRewardBase):
     ) -> torch.Tensor:
         obj = env.scene[self._object_key]
         origins = env.scene.env_origins
-        obj_pos = obj.data.root_pos_w - origins
+        obj_pos = _lab.data(obj).root_pos_w - origins
 
         ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
         ref_pos = ref_state[f"{self._side}_obj_pos"]
@@ -311,7 +307,7 @@ class RewardObjRot(_TaskRewardBase):
         self, env: ManagerBasedEnv, k: float = 3.0, side: str = "right", object_key: str = "object_right"
     ) -> torch.Tensor:
         obj = env.scene[self._object_key]
-        obj_quat = obj.data.root_quat_w  # (N, 4) wxyz
+        obj_quat = _lab.data(obj).root_quat_w  # (N, 4) wxyz
 
         ref_state = self._traj_mgr.get_reference_state(env.episode_length_buf)
         ref_quat = ref_state[f"{self._side}_obj_quat"]  # (N, 4) wxyz
@@ -329,7 +325,7 @@ class RewardObjVel(_TaskRewardBase):
         self, env: ManagerBasedEnv, k: float = 1.0, side: str = "right", object_key: str = "object_right"
     ) -> torch.Tensor:
         obj = env.scene[self._object_key]
-        obj_vel = obj.data.root_lin_vel_w
+        obj_vel = _lab.data(obj).root_lin_vel_w
 
         pre = self._traj_mgr.get_reference_obj_derivs(env.episode_length_buf, self._side)
         if pre is not None:
@@ -355,7 +351,7 @@ class RewardObjAngVel(_TaskRewardBase):
         self, env: ManagerBasedEnv, k: float = 1.0, side: str = "right", object_key: str = "object_right"
     ) -> torch.Tensor:
         obj = env.scene[self._object_key]
-        obj_ang_vel = obj.data.root_ang_vel_w  # (N, 3)
+        obj_ang_vel = _lab.data(obj).root_ang_vel_w  # (N, 3)
 
         frame_ids = env.episode_length_buf
         fps = getattr(self._traj_mgr, "_fps", 50.0)
@@ -363,7 +359,7 @@ class RewardObjAngVel(_TaskRewardBase):
         if pre is not None:
             ref_ang_vel = pre[2]
         else:
-            from isaaclab.utils.math import quat_conjugate, quat_mul
+            from dexengine.rl.lab_math import quat_conjugate, quat_mul
 
             ref_t = self._traj_mgr.get_reference_state(frame_ids)
             ref_t1 = self._traj_mgr.get_reference_state(frame_ids, frame_offset=1)
@@ -417,7 +413,7 @@ class RewardObjArtic(_TaskRewardBase):
         joint value. USD expresses the joint as a local rotation with the axis turned to Z, while the merged surface
         points and the judge use the MuJoCo convention R(axis, θ), so this checks that the signs agree: they do when
         the relative rotation axis points along the tree's `articulation.axis` (arctic: (0,0,−1)) and the angle is θ."""
-        from isaaclab.utils.math import quat_conjugate, quat_mul
+        from dexengine.rl.lab_math import quat_conjugate, quat_mul
 
         names = list(getattr(obj, "body_names", []) or [])
         if "base_link" not in names or "moving_link" not in names:
@@ -427,17 +423,17 @@ class RewardObjArtic(_TaskRewardBase):
             )
             return
         ib, im = names.index("base_link"), names.index("moving_link")
-        qb = obj.data.body_link_quat_w[:, ib]  # (N,4) wxyz
-        qm = obj.data.body_link_quat_w[:, im]
-        pb = obj.data.body_link_pos_w[:, ib]
-        pm = obj.data.body_link_pos_w[:, im]
+        qb = _lab.body_quat(obj, ib)  # (N,4) wxyz
+        qm = _lab.body_quat(obj, im)
+        pb = _lab.data(obj).body_link_pos_w[:, ib]
+        pm = _lab.data(obj).body_link_pos_w[:, im]
         q_rel = quat_mul(quat_conjugate(qb), qm)  # moving rotation in the base frame
         sgn = torch.sign(q_rel[:, :1])
         sgn[sgn == 0] = 1.0
         q_rel = q_rel * sgn
         ang = 2.0 * torch.acos(torch.clamp(q_rel[:, 0], max=1.0))
         ax = q_rel[:, 1:4] / torch.clamp(q_rel[:, 1:4].norm(dim=-1, keepdim=True), min=1e-9)
-        th = obj.data.joint_pos[:, 0]
+        th = _lab.data(obj).joint_pos[:, 0]
         d_rel = pm - pb
         i = int(torch.argmax(th.abs()))
         print(
@@ -462,13 +458,13 @@ class RewardObjArtic(_TaskRewardBase):
             self._fk_check(obj)
         if self._n_calls % max(self._log_every, 1) == 0:
             # Physics sanity (diagnosis of a PhysX aggregate-pair blow-up): joint speed, root speed, link distance.
-            _jv = obj.data.joint_vel[:, 0].abs()
-            _rv = obj.data.root_lin_vel_w.norm(dim=-1)
+            _jv = _lab.data(obj).joint_vel[:, 0].abs()
+            _rv = _lab.data(obj).root_lin_vel_w.norm(dim=-1)
             _names = list(getattr(obj, "body_names", []) or [])
             _dl = float("nan")
             if "base_link" in _names and "moving_link" in _names:
-                _pb = obj.data.body_link_pos_w[:, _names.index("base_link")]
-                _pm = obj.data.body_link_pos_w[:, _names.index("moving_link")]
+                _pb = _lab.data(obj).body_link_pos_w[:, _names.index("base_link")]
+                _pm = _lab.data(obj).body_link_pos_w[:, _names.index("moving_link")]
                 _dl = (_pm - _pb).norm(dim=-1).max().item()
             # Whether kicks (|v_root|>5 m/s) come from envs started at frame 0 or from RSI (mid-frame) starts: separates
             # causes.

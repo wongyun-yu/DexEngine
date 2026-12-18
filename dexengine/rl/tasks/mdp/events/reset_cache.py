@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from dexengine.rl import lab_api as _lab
 from dexengine.rl.tasks import env_flags
 
 if TYPE_CHECKING:
@@ -407,10 +408,10 @@ def _envz_apply_root_z(env, robot, traj_mgr, env_ids) -> None:
     if getattr(env, "_envz_all_applied_ver", None) == clip_ver:
         return
     _cid_z = traj_mgr.clip_ids[env_ids]
-    _rz7 = robot.data.default_root_state[env_ids, :7].clone()
+    _rz7 = _lab.data(robot).default_root_state[env_ids, :7].clone()
     _rz7[:, :3] += env.scene.env_origins[env_ids]
     _rz7[:, 2] += _dzt[_cid_z]
-    robot.write_root_pose_to_sim(_rz7, env_ids)
+    robot.write_root_pose_to_sim(_lab.to_lab_pose(_rz7), env_ids)
     robot.write_root_velocity_to_sim(torch.zeros(len(env_ids), 6, device=env.device), env_ids)
     # Split articulation: the left has **its own fixed base**; writing one side only would stand the two sides at
     # different heights. Without the split it is a no-op (byte-identical).

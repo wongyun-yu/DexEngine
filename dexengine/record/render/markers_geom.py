@@ -9,6 +9,7 @@ import sys
 
 from dexengine.core.errors import InputMissingError
 from dexengine.record.render.markers import MARK, ref_file
+from dexengine.rl import lab_api as _lab
 
 REF_MD5 = "5ea78940bb9ec9fccbe97531b8990a9b"
 REF_MODULE = "e5_place_ref"  # module name of the frozen copy (the name the old sys.path import used)
@@ -201,7 +202,7 @@ def support_top(raw_env, stage, wz: float, cw, skip, want_z: bool = False) -> tu
     from dexengine.rl.eval.traj_record import all_obj_body
 
     for name, ast in raw_env.scene.rigid_objects.items():
-        path = ast.cfg.prim_path.replace("{ENV_REGEX_NS}", "/World/envs/env_0").replace("env_.*", "env_0")
+        path = _lab.env_prim_path(ast.cfg.prim_path)
         # static bodies are not support candidates (off = always false)
         if path in skip or "/Robot" in path or all_obj_body(name):
             continue
@@ -213,8 +214,8 @@ def support_top(raw_env, stage, wz: float, cw, skip, want_z: bool = False) -> tu
             continue
         M = UsdGeom.Xformable(root).GetLocalTransformation()
         sc = np.array([np.linalg.norm([M[i][0], M[i][1], M[i][2]]) for i in range(3)])
-        pos = ast.data.root_pos_w[0].detach().cpu().numpy().astype(float)
-        Rq = PR.quat_R(ast.data.root_quat_w[0].detach().cpu().numpy().astype(float))
+        pos = _lab.data(ast).root_pos_w[0].detach().cpu().numpy().astype(float)
+        Rq = PR.quat_R(_lab.data(ast).root_quat_w[0].detach().cpu().numpy().astype(float))
         W = (np.concatenate(pts) * sc) @ Rq.T + pos
         near = (np.abs(W[:, 2] - wz) <= X_SUPPORT_ZTOL) & (np.linalg.norm(W[:, :2] - cw, axis=1) <= X_SUPPORT_REACH)
         seen.append((round(float(np.abs(W[:, 2] - wz).min()), 4), int(near.sum()), name))

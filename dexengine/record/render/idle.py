@@ -16,6 +16,7 @@ Idle hand = bodies of the robot articulation whose names start with '<side>_' (a
 from __future__ import annotations
 
 from dexengine.core.errors import InputMissingError
+from dexengine.rl import lab_api as _lab
 
 MARK = "[COLLECT_IDLE]"
 IDLE_SAMPLE = 4000  # idle hand vertices checked for base penetration (lowest first)
@@ -82,9 +83,8 @@ def _step_rows(steps, write, sel, org, trees, boxes, base, bare, aerial, dbox):
     """Per step of the trajectory: the idle hand's mesh points against the robot bodies, the desk and the base mesh."""
     import numpy as np
 
-    import isaaclab.utils.math as mu
-
     from dexengine.record.render import body_geom as BG
+    from dexengine.rl import lab_math as mu
 
     rows = []
     for t in steps:
@@ -92,8 +92,8 @@ def _step_rows(steps, write, sel, org, trees, boxes, base, bare, aerial, dbox):
         H = []
         for b, ids, pts, _nb in sel:
             b.asset.update(1e-6)
-            pos = (b.asset.data.body_pos_w[0, ids] - org).detach().cpu().numpy().astype(float)
-            rot = mu.matrix_from_quat(b.asset.data.body_quat_w[0, ids]).detach().cpu().numpy().astype(float)
+            pos = (_lab.data(b.asset).body_pos_w[0, ids] - org).detach().cpu().numpy().astype(float)
+            rot = mu.matrix_from_quat(_lab.data(b.asset).body_quat_w[0, ids]).detach().cpu().numpy().astype(float)
             H += [P @ rot[k].T + pos[k] for k, P in enumerate(pts)]
         H = np.concatenate(H)
         n_b, d_b = nearest_body_mesh(trees, H)

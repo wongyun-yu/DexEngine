@@ -15,11 +15,13 @@ Marker [COLLECT_PERSIST].
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import errno
 import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -213,6 +215,31 @@ def _start_off(q: Path, n: int, off0: int) -> int:
     return json.loads(st.read_text()).get("off", off0) if st.exists() else off0
 
 
+def _shader_progress(q: Path, offset: int, since: float) -> float:
+    """Count only fresh RTX compiler heartbeats in this job's Kit log.
+
+    During a cold launch the driver compiles shaders before Kit forwards
+    application output. Check a bounded tail only on a would-be stall.
+    """
+    try:
+        text = _slice(q, offset, offset + 512 * 1024)
+        files = re.findall(r"\[carb\] Logging to file: (/[^\r\n]+/kit_\d+_\d+\.log)", text)
+        if not files:
+            return since
+        with Path(files[-1]).open("rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+            lines = f.read().decode(errors="replace").splitlines()
+        for line in reversed(lines):
+            if not any(x in line for x in ("Waiting for RtPso async group", "Waiting for compilation of ray tracing")):
+                continue
+            stamp = dt.datetime.strptime(line[:20], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.UTC).timestamp()
+            if since < stamp <= time.time():
+                return stamp
+    except (OSError, ValueError):
+        pass
+    return since
+
+
 def run(
     tree: Path,
     gpu: str,
@@ -265,6 +292,11 @@ def run(
         z = (q / "server.log").stat().st_size
         if z != size:
             size, t_grow = z, time.time()
+        if time.time() - t_grow > stall_s and time.time() - t0 < timeout_s:
+            progress = _shader_progress(q, _start_off(q, n, off0), t_grow)
+            if progress > t_grow:
+                print(f"{PERSIST_MARK} job {n} · RTX shader compilation in progress", flush=True)
+                t_grow = progress
         if time.time() - t_grow > stall_s or time.time() - t0 > timeout_s:
             if time.time() - t_grow > stall_s:
                 from dexengine.record.session import (

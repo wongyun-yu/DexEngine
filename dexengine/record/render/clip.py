@@ -30,7 +30,7 @@ from dexengine.core.errors import InputMissingError
 from dexengine.core.hashing import sha256_file
 from dexengine.record import episodes as EPI
 from dexengine.record import tree_ref as TR
-from dexengine.record.cache import render_fingerprint
+from dexengine.record.cache import render_fingerprint, session_enabled
 from dexengine.record.looks import rev as RD  # re-render of brightness-gate listed episodes
 from dexengine.record.render import episode as CRN  # render output names (media_files); cache reuse only when complete
 from dexengine.record.render import fov as FOW  # owner of the original off-screen verdict
@@ -287,11 +287,9 @@ def _group_random_per_traj(r_eps: list[tuple[int, dict]]) -> list[tuple[str, str
 
 def _group_episodes(todo: list[dict], d_drawn_in_head: bool) -> list[tuple[str, str | None, list[tuple[int, dict]]]]:
     """Group remaining episodes into Look-D ('same_look_d') and random ('all_random' / 'per_traj_random') sessions."""
-    import os as _os
-
-    grp_d = _os.environ.get("V05_GROUP_LOOK_D", "1") == "1"
-    grp_r = _os.environ.get("V05_GROUP_RANDOM_PER_TRAJ", "1") == "1"
-    grp_r_all = _os.environ.get("V05_GROUP_ALL_RANDOM", "1") == "1"
+    grp_d = session_enabled("V05_GROUP_LOOK_D")
+    grp_r = session_enabled("V05_GROUP_RANDOM_PER_TRAJ")
+    grp_r_all = session_enabled("V05_GROUP_ALL_RANDOM")
     if not (grp_d or grp_r or grp_r_all):
         return [
             (f"part{i}", None, [(i, ep)]) for i, ep in enumerate(todo) if not (d_drawn_in_head and ep["look"] == "D")
@@ -317,7 +315,7 @@ def _group_episodes(todo: list[dict], d_drawn_in_head: bool) -> list[tuple[str, 
     return groups
 
 
-def _redraw_grouped_look_d(run, out: Path, plan: dict, gep_list: list, g: dict) -> dict:
+def _redraw_grouped(run, out: Path, plan: dict, gep_list: list, g: dict) -> dict:
     # Batch spare-card redraws across listed random episodes (1 session/wave), then handle remaining individually
     g, handled = RD.redraw_grouped_random(run, out, plan, gep_list, g)
     _new_eps = list(g["episodes"])
@@ -340,25 +338,41 @@ def _redraw_grouped_look_d(run, out: Path, plan: dict, gep_list: list, g: dict) 
     return dict(g, episodes=_new_eps, redraw=_redraws, redraw_sessions=_redraw_sess)
 
 
+def _head_phase_name(plan: dict, head: str) -> str:
+    """The worker confirms a calibration hit before drawing from it."""
+    from dexengine.record.looks.look_run import allow_cache_hit
+    from dexengine.record.render.clip_session import can_draw_original
+
+    if head == "choose":
+        return "choose_and_d" if session_enabled("V05_FUSE_CHOOSE_D") and allow_cache_hit(plan) else head
+    if not session_enabled("V05_FUSE_MEASURE_D") or not any(ep["look"] == "D" for ep in plan["episodes"]):
+        return head
+    if not allow_cache_hit(plan):
+        return "draw_then_measure" if session_enabled("V05_DRAW_BEFORE_MEASURE") and can_draw_original(plan) else head
+    group = session_enabled("V05_GROUP_ALL_RANDOM") or session_enabled("V05_GROUP_RANDOM_PER_TRAJ")
+    if group and session_enabled("V05_CACHE_SINGLE_SESSION") and can_draw_original(plan):
+        return "cached_orig"
+    return "measure_and_d"
+
+
 def _run_head_session(run, out: Path, plan: dict, head: str) -> tuple[dict, list[dict], bool]:
-    import os as _os
-
-    from dexengine.record.looks import look_run as _LRN
-
-    head_ph = (
-        "choose_and_d"
-        if head == "choose" and _os.environ.get("V05_FUSE_CHOOSE_D", "1") == "1" and _LRN.allow_cache_hit(plan)
-        else head
-    )
+    head_ph = _head_phase_name(plan, head)
     g = run("head", dict(plan, per_look=head_ph))
     todo = g.get("episodes_plan") or []
-    d_drawn = head_ph == "choose_and_d" and g.get("drawn_looks") == "D" and bool(g.get("episodes"))
+    all_drawn = g.get("drawn_looks") == "all"
+    if all_drawn:
+        expected = [(e["traj"], e["look"]) for e in plan["episodes"]]
+        actual = [(e["traj"], e["look"]) for e in g.get("episodes", [])]
+        if head_ph != "cached_orig" or actual != expected or [(e["traj"], e["look"]) for e in todo] != expected:
+            raise InputMissingError(f"{PER_LOOK_MARK} incomplete or reordered result for a fused original")
+    d_drawn = head_ph != head and (all_drawn or g.get("drawn_looks") == "D") and bool(g.get("episodes"))
     if d_drawn:
-        d_gep = [(idx, ep) for idx, ep in enumerate(todo) if ep["look"] == "D"]
-        g = _redraw_grouped_look_d(run, out, plan, d_gep, g)
+        drawn = [(idx, ep) for idx, ep in enumerate(todo) if all_drawn or ep["look"] == "D"]
+        g = _redraw_grouped(run, out, plan, drawn, g)
+    label = "all looks" if all_drawn else "Look-D"
     print(
         f"{PER_LOOK_MARK} {plan['clip']} head {head_ph} · plan {len(todo)}"
-        + (f" · fused Look-D drawn {g.get('n')}/{g.get('m')}" if d_drawn else ""),
+        + (f" · fused {label} drawn {g.get('n')}/{g.get('m')}" if d_drawn else ""),
         flush=True,
     )
     return g, todo, d_drawn
@@ -375,18 +389,19 @@ def _group_label(grule: str | None, gep_list: list) -> str:
 
 
 def per_look(a, args: list, out: Path, plan: dict) -> dict:
-    """Run clip render sessions (fused choose_and_d + grouped Look-D / random sessions -> merged render_clip.json)."""
+    """Run the head, any remaining default looks, then random looks. Merge in plan order."""
 
     def run(tag: str, pp: dict) -> dict:
         return _part(a, args, out, tag, pp)
 
     parts, todo = [], plan["episodes"]
     head = "choose" if plan.get("choose") else ("measure" if any(e["look"] != "D" for e in todo or []) else None)
-    d_drawn = False
+    d_drawn = all_drawn = False
     if head:
         g, todo, d_drawn = _run_head_session(run, out, plan, head)
         parts.append(("head", g))
-    _groups = _group_episodes(todo or [], d_drawn)
+        all_drawn = g.get("drawn_looks") == "all"
+    _groups = [] if all_drawn else _group_episodes(todo or [], d_drawn)
     for gi, (gtag, grule, gep_list) in enumerate(_groups):
         pp = dict(plan, episodes=[dict(ep, index=idx) for idx, ep in gep_list], per_look="fixed")
         if grule is not None:
@@ -396,7 +411,7 @@ def per_look(a, args: list, out: Path, plan: dict) -> dict:
         if len(gep_list) == 1:
             g = RD.redraw_after(run, out, pp, gtag, g)
         elif g.get("episodes"):
-            g = _redraw_grouped_look_d(run, out, plan, gep_list, g)
+            g = _redraw_grouped(run, out, plan, gep_list, g)
         print(
             f"{PER_LOOK_MARK} {plan['clip']} session {gi + 1}/{len(_groups)} · {_group_label(grule, gep_list)} · "
             f"per_look fixed · drawn {g.get('n')}/{g.get('m')}",

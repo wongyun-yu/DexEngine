@@ -6,10 +6,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import isaaclab.utils.math as math_utils
 from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
 from isaaclab.managers import SceneEntityCfg
 
+from dexengine.rl import lab_api as _lab
+from dexengine.rl import lab_math as math_utils
 from dexengine.rl.tasks import env_flags
 
 if TYPE_CHECKING:
@@ -122,10 +123,12 @@ def _pin_head_joints(env, env_ids, arm_joint_names, ee_body_name, ik_lambda_val,
         _head_ids = robot.find_joints(_names)[0] if _names else []
         env._head_jids_t = _head_ids
         if _head_ids:
-            _deg = [round(float(robot.data.default_joint_pos[0, j]) * 180.0 / 3.141592653589793, 1) for j in _head_ids]
+            _deg = [
+                round(float(_lab.data(robot).default_joint_pos[0, j]) * 180.0 / 3.141592653589793, 1) for j in _head_ids
+            ]
             print(f"[reset_arm_to_trajectory] head joints PD-pinned {_names} -> {_deg}deg", flush=True)
     if _head_ids:
-        _hd = robot.data.default_joint_pos[env_ids][:, _head_ids]
+        _hd = _lab.data(robot).default_joint_pos[env_ids][:, _head_ids]
         _add_joint_batch(batch, robot, _hd, _head_ids, write_state=False)
 
     traj_mgr = env.trajectory_manager
@@ -144,7 +147,17 @@ def _pin_head_joints(env, env_ids, arm_joint_names, ee_body_name, ik_lambda_val,
     left_jids = env._left_arm_jids_cache
     _bimanual = "left_hand_joint_pos" in env.action_manager._terms
     return _reset_arm_right_park_and_ik(
-        env, env_ids, arm_joint_names, ee_body_name, ik_lambda_val, _bimanual, left_jids, left_robot, robot, traj_mgr, batch
+        env,
+        env_ids,
+        arm_joint_names,
+        ee_body_name,
+        ik_lambda_val,
+        _bimanual,
+        left_jids,
+        left_robot,
+        robot,
+        traj_mgr,
+        batch,
     )
 
 
@@ -169,7 +182,7 @@ def _reset_arm_right_park_and_ik(
                 left_jpos = lc[clip_ids]  # (N,7) frame-0
             _add_joint_batch(batch, left_robot, left_jpos, left_jids, write_state=True)
         else:
-            left_defaults = left_robot.data.default_joint_pos[env_ids][:, left_jids]
+            left_defaults = _lab.data(left_robot).default_joint_pos[env_ids][:, left_jids]
             _add_joint_batch(batch, left_robot, left_defaults, left_jids, write_state=False)
             if not getattr(env, "_left_cache_warned", False):
                 env._left_cache_warned = True
@@ -179,7 +192,7 @@ def _reset_arm_right_park_and_ik(
                     "the arm IK stage (scripts/stage2_ground.sh) for the left side, all frames."
                 )
     elif left_jids:
-        left_defaults = left_robot.data.default_joint_pos[env_ids][:, left_jids]
+        left_defaults = _lab.data(left_robot).default_joint_pos[env_ids][:, left_jids]
         _add_joint_batch(batch, left_robot, left_defaults, left_jids, write_state=False)
 
     _ret = _park_right_arm(env, env_ids, arm_joint_names, robot, traj_mgr, batch)
@@ -204,7 +217,7 @@ def _park_right_arm(env, env_ids, arm_joint_names, robot, traj_mgr, batch):
                 "default pose (symmetric with the left arm's park; both hang straight down)"
             )
         rj = env._right_park_jids
-        r_def = robot.data.default_joint_pos[env_ids][:, rj]
+        r_def = _lab.data(robot).default_joint_pos[env_ids][:, rj]
         _add_joint_batch(batch, robot, r_def, rj, write_state=True)
         _envz_apply_root_z(env, robot, traj_mgr, env_ids)
         return None
@@ -242,11 +255,11 @@ def _reset_arm_ik_from_wrist(env, env_ids, arm_joint_names, ee_body_name, ik_lam
         jacobian = jacobian[env_ids]
 
     # Current arm joint positions as starting point
-    arm_joint_pos = robot.data.joint_pos[env_ids][:, arm_joint_ids].clone()
+    arm_joint_pos = _lab.data(robot).joint_pos[env_ids][:, arm_joint_ids].clone()
 
     # Single IK step: compute joint position delta toward target
-    ik_controller.set_command(ik_command, ee_pos_b, ee_quat_b)
-    arm_joint_pos = ik_controller.compute(ee_pos_b, ee_quat_b, jacobian, arm_joint_pos)
+    _lab.set_pose_command(ik_controller, ik_command, ee_pos_b, ee_quat_b)
+    arm_joint_pos = ik_controller.compute(ee_pos_b, _lab.to_lab(ee_quat_b), jacobian, arm_joint_pos)
 
     # Teleport arm joints and set PD target
     robot.write_joint_state_to_sim(
@@ -297,8 +310,8 @@ def _frame0_wrist_pose_world(env, env_ids, arm_joint_names, ee_body_name, ik_lam
     link7_pos_w, link7_quat_w = virtual_wrist_to_link7(wrist_pos_w, wrist_quat_w, _r_inv, _t_off)
 
     # Convert link7 world pose to robot root frame
-    root_pos_w = robot.data.root_pos_w[env_ids]
-    root_quat_w = robot.data.root_quat_w[env_ids]
+    root_pos_w = _lab.data(robot).root_pos_w[env_ids]
+    root_quat_w = _lab.data(robot).root_quat_w[env_ids]
     link7_pos_b, link7_quat_b = math_utils.subtract_frame_transforms(root_pos_w, root_quat_w, link7_pos_w, link7_quat_w)
 
     # Resolve arm joint IDs
@@ -327,10 +340,10 @@ def _frame0_wrist_pose_world(env, env_ids, arm_joint_names, ee_body_name, ik_lam
     ik_command = torch.cat([link7_pos_b, link7_quat_b], dim=-1)  # (N, 7)
 
     # Current EE pose in root frame (from last sim step / default pose)
-    ee_pos_w = robot.data.body_pos_w[env_ids, ee_body_idx]
-    ee_quat_w = robot.data.body_quat_w[env_ids, ee_body_idx]
+    ee_pos_w = _lab.data(robot).body_pos_w[env_ids, ee_body_idx]
+    ee_quat_w = _lab.body_quat(robot, ee_body_idx, env_ids=env_ids, link=False)
     ee_pos_b, ee_quat_b = math_utils.subtract_frame_transforms(root_pos_w, root_quat_w, ee_pos_w, ee_quat_w)
 
     # Get Jacobian for arm joints only
-    jacobian = robot.root_physx_view.get_jacobians()[:, jacobi_body_idx, :, arm_joint_ids]
+    jacobian = _lab.view(robot).get_jacobians()[:, jacobi_body_idx, :, arm_joint_ids]
     return arm_joint_ids, ee_pos_b, ee_quat_b, ik_command, ik_controller, jacobian

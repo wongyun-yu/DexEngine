@@ -3,6 +3,8 @@
 import os
 import sys
 
+from dexengine.rl import lab_api as _lab
+
 
 def _refbase_smoke(raw_env, args_cli, *, _residual_act_name, _active_side):
     """Verify-before-train boot check (env-var-gated DEXENGINE_REFBASE_SMOKE=1).
@@ -178,7 +180,7 @@ def _smoke_frame_parity(
         _rh(raw_env, eids)
         _ra(raw_env, eids)
         _ro_s(raw_env, eids)
-        q_gt = hand.data.joint_pos[0, fids].detach().cpu().numpy()  # post-reset reference (ground truth)
+        q_gt = _lab.data(hand).joint_pos[0, fids].detach().cpu().numpy()  # post-reset reference (ground truth)
         ok = _check_reference_mapping(raw_env, _np, _side, fih, lower, nenv, rng, tm, torch, f, q_gt, ok)
     # wrist reference + sensor populate (step once at a contact frame, re-pinned)
     _smk_pin(53)
@@ -199,7 +201,7 @@ def _smoke_frame_parity(
             _ro_s(raw_env, eids)
             raw_env.sim.step(render=False)
             scene.update(dt)
-        fm = scene[present[0]].data.force_matrix_w
+        fm = _lab.data(scene[present[0]]).force_matrix_w
         fm_ok = fm is not None
     print(
         f"  object-filtered fingertip sensors present: {len(present)}/{len(sn)} missing={missing}  "

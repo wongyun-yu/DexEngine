@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 from dexengine.core.errors import InputMissingError
+from dexengine.rl import lab_api as _lab
 
 # Camera directions from the robot (unnormalized). The robot looks along +x towards the desk (base x < 0, desk top
 # x ≈ 0.03), so "front" looks at the robot from the desk side.
@@ -85,8 +86,7 @@ def _ref_fingertips_world(raw_env, sequence: str, frame: int = 0):
     if getattr(tm, "root_quat_rotated", None) is None:
         return None, "trajectory_manager.root_quat_rotated is None (no-rotation mode)"
 
-    import isaaclab.utils.math as math_utils
-
+    from dexengine.rl import lab_math as math_utils
     from dexengine.rl.tasks.env_base import active_viz_sides
 
     sides = active_viz_sides(raw_env.scene)
@@ -126,7 +126,7 @@ def _report_tip_error(raw_env, tips_w, sides) -> None:
         rob = tip_sites_w(hand, ids, offs)[0]  # (5,3) pad sites
         # Body origins are measured too: if the site-offset error is the larger one, retargeting matched the body
         # origins (not the sites) to the MANO tips, which is an offset-convention issue of the spec, not the hand.
-        rob0 = hand.data.body_pos_w[0][ids]  # (5,3) body origins
+        rob0 = _lab.data(hand).body_pos_w[0][ids]  # (5,3) body origins
         # RH56F1 tips are the *_2 / thumb_4 body origins (PIP / IP link origins) while the reference points are the
         # true fingertips, so a perfect pose would read ~3.5 cm. This diagnostic adds the URDF *_tip frame offsets
         # (offline FK values, hand-local, per side); the training reward's tip sites are unchanged.
@@ -146,15 +146,15 @@ def _report_tip_error(raw_env, tips_w, sides) -> None:
                 [+0.00512, +0.03254, +0.00599],
             ],
         }
-        _nchk = [hand.data.body_names[i] for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
+        _nchk = [_lab.data(hand).body_names[i] for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
         if any("_hand_thumb_4" in n or "_hand_index_2" in n for n in _nchk):
-            import isaaclab.utils.math as _mu
+            from dexengine.rl import lab_math as _mu
 
             _offt = torch.tensor(_RH_TIP_OFF[side], dtype=rob0.dtype, device=rob0.device)
-            rob = rob0 + _mu.quat_apply(hand.data.body_quat_w[0][ids], _offt)
+            rob = rob0 + _mu.quat_apply(_lab.data(hand).body_quat_w[0][ids], _offt)
             print(f"  [pose_render] {side} RH56F1 tip offsets applied (URDF *_tip)", flush=True)
         ref = tips_w[5 * k : 5 * (k + 1)]  # (5,3)
-        names = [hand.data.body_names[i] for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
+        names = [_lab.data(hand).body_names[i] for i in (ids.tolist() if hasattr(ids, "tolist") else ids)]
         paired = torch.norm(rob - ref, dim=-1)  # error per finger pair
         nearest = torch.cdist(ref, rob).min(dim=1).values  # error to the nearest robot tip
         per = " ".join(
@@ -212,7 +212,7 @@ def _still(raw_env, vname: str, center, dist: float, out_dir: str, tag: str) -> 
         raw_env.sim.render()
         cam.update(0.0, force_recompute=True)
     LG.require("rl.render.pose_check frame read")
-    rgb = cam.data.output["rgb"][0, ..., :3].cpu().numpy().astype(np.uint8)
+    rgb = _lab.data(cam).output["rgb"][0, ..., :3].cpu().numpy().astype(np.uint8)
     name = f"{tag}_{vname}.png"
     _save(rgb, os.path.join(out_dir, name))
     return name
@@ -274,7 +274,7 @@ def run_pose_render(raw_env, args_cli, out_dir: str, tag: str) -> None:
         _report_tip_error(raw_env, tips_w, sides)
 
     # Auto framing on the robot's body bounds: robot sizes differ a lot between combos.
-    p = robot.data.body_pos_w[0]
+    p = _lab.data(robot).body_pos_w[0]
     lo, hi = p.min(dim=0).values, p.max(dim=0).values
     center = (lo + hi) * 0.5
     radius = float(torch.norm(hi - lo)) * 0.5
@@ -283,5 +283,5 @@ def run_pose_render(raw_env, args_cli, out_dir: str, tag: str) -> None:
     want = [v.strip() for v in str(getattr(args_cli, "pose_render_views", "iso")).split(",") if v.strip()]
     saved = [_still(raw_env, vname, center, dist, out_dir, tag) for vname in want]
 
-    z_min = float(robot.data.body_pos_w[0, :, 2].min())
+    z_min = float(_lab.data(robot).body_pos_w[0, :, 2].min())
     print(f"  [pose_render] {tag}: lowest body z={z_min:.3f}m — {len(saved)} saved: {', '.join(saved)}", flush=True)
