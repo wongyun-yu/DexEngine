@@ -21,9 +21,13 @@ def provenance(folder: Path, tree: Path) -> dict:
     from dexengine.record.cache import code_fingerprint
 
     record = Path(folder) / SWITCHES_RECORD
-    if not record.is_file() or not switches.read(record)[0].free_finger_control:
+    if not record.is_file():
         return {}
-    return {FIELD: code_fingerprint(tree, _FILES)}
+    settings, _ = switches.read(record)
+    if not settings.free_finger_control:
+        return {}
+    mode = "coupled" if settings.free_finger_coupling else "independent"
+    return {FIELD: f"{mode}-{code_fingerprint(tree, _FILES)}"}
 
 
 def rollout_code(code_fp: str, control: dict) -> str:

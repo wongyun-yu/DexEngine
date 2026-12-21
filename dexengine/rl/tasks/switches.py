@@ -125,6 +125,12 @@ class RLSwitches:
         "Wuji 2 at 50 Hz: moderate isolated free-finger motion during a grasp",
         before=False,
     )
+    free_finger_coupling: bool = _sw(
+        True,
+        "DEXENGINE_FREE_FINGER_COUPLING",
+        "Share bend increments when both fingers are free. Only active with free_finger_control.",
+        before=True,
+    )
     zero_residual: bool = _sw(False, "DEXENGINE_ZERO_RESIDUAL", "eval/render: force the learned residual to 0")
     arm_ik_reset_suffix: str = _sw(
         "", "DEXENGINE_ARM_IK_RESET_SUFFIX", "ablation: reset from an arm IK cache solved per frame (directory suffix)"

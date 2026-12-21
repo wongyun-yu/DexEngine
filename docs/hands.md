@@ -137,10 +137,19 @@ a source has changed. The render-body generator itself writes no record.
 
 ## Wuji 2 free fingers during a grasp
 
-For a new 50 Hz arm run with a reference-based residual policy, add
-`--set free_finger_control=1` to the Stage 3 launch. The switch defaults to
-off, including when reading an older run. It applies separately to each hand.
-Check grasp success on each task before changing a data collection recipe.
+For a new 50 Hz arm run with a reference-based residual policy, choose a Stage 3
+setting for the task. Control is off by default. Each hand has its own state.
+
+| Mode | Launch arguments | Effect |
+| --- | --- | --- |
+| Original | No extra arguments | Apply the original targets. |
+| Independent | `--set free_finger_control=1 --set free_finger_coupling=0` | Moderate each free finger separately. |
+| Coupled | `--set free_finger_control=1` | Also share part of the bend motion between free fingers. |
+
+Start with independent control for tasks that require the fingers to move in
+different directions, such as pouring. Check success per clip before collection.
+A run that predates both settings uses original control. Older runs that enabled
+control without a coupling field keep their coupled behavior.
 
 The controller reads forces from the preceding physics step. It moderates a ring or little
 finger after four samples without task-object contact on that finger
@@ -151,7 +160,8 @@ returning to direct control. The thumb, index, middle finger and wrist keep thei
 commands throughout. Desk contact alone does not count.
 
 Each affected joint moves its target by 14% of the remaining gap to the composed
-reference and residual command, capped at 0.03 rad per step. When both are free, each finger blends 35% of the
+reference and residual command, capped at 0.03 rad per step. In coupled mode, when both are free,
+each finger blends 35% of the
 other finger’s proposed bend increment into its own. The pair keeps its mean
 change and controls lateral spread independently. A reset clears that
 hand's history for the affected environments. Drive gains, physical limits and
@@ -170,7 +180,7 @@ from dexengine.rl.tasks import switches
 
 switches.derive(
     "original/switches.json",
-    {"free_finger_control": True},
+    {"free_finger_control": True, "free_finger_coupling": False},
     "trial/switches.json",
 )
 ```

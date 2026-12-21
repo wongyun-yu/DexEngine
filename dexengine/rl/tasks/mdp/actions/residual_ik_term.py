@@ -75,7 +75,9 @@ class ResidualArmIKAction(
 
             if self._action_abs or self._zero_residual or not self._reference_base:
                 raise ValueError("free_finger_control requires a reference-based arm residual policy")
-            self._free_fingers = FreeFingerControl(env, self._side_rb, self._inner)
+            self._free_fingers = FreeFingerControl(
+                env, self._side_rb, self._inner, coupled=env_flags.get("DEXENGINE_FREE_FINGER_COUPLING") == "1"
+            )
 
     def _init_base_action_term(self, cfg, env):
         """Initialize the base ActionTerm (sets self._asset, self.device, etc.)."""
