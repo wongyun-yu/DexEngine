@@ -135,8 +135,9 @@ def cell_of(src: dict, clip: str) -> dict:
 
 
 def cell_key(c: dict) -> tuple:
-    """Same spec base and same policy = (campaign, bundle, ckpt_sha256)."""
-    return c.get("campaign"), c.get("bundle"), c.get("ckpt_sha256")
+    """A changed finger controller changes the trajectory even if the policy weights are identical."""
+    key = (c.get("campaign"), c.get("bundle"), c.get("ckpt_sha256"))
+    return (*key, c["free_finger_control"]) if "free_finger_control" in c else key
 
 
 def orig_same_input_clips(cur_eps, rows, gone: set, piece_eps, src: dict, keys: set) -> tuple[set, list]:

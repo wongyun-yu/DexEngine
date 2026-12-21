@@ -119,6 +119,12 @@ class RLSwitches:
     )
     arm_joint_residual_rad: float = _sw(0.15, "DEXENGINE_ARM_JOINT_RESIDUAL_RAD", "ablation: arm-joint residual cap")
     action_abs: bool = _sw(False, "DEXENGINE_ACTION_ABS", "ablation: absolute wrist and finger targets, no residuals")
+    free_finger_control: bool = _sw(
+        False,
+        "DEXENGINE_FREE_FINGER_CONTROL",
+        "Wuji 2 at 50 Hz: moderate isolated free-finger motion during a grasp",
+        before=False,
+    )
     zero_residual: bool = _sw(False, "DEXENGINE_ZERO_RESIDUAL", "eval/render: force the learned residual to 0")
     arm_ik_reset_suffix: str = _sw(
         "", "DEXENGINE_ARM_IK_RESET_SUFFIX", "ablation: reset from an arm IK cache solved per frame (directory suffix)"

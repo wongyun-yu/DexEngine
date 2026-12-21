@@ -39,17 +39,57 @@ class RewardEefVel(_BimanualRewardBase):
         return 0.5 * (_side_vel("right") + _side_vel("left"))
 
 
-class RewardJointsVel(_BimanualRewardBase):
+def _matched_columns(env, side: str, independent_ids: torch.Tensor) -> torch.Tensor:
+    """Map articulation IDs in canonical order into the compact PhysX columns of get_reference_state.
+
+    Resolve once at construction. The left placeholder can share the right permutation even with a
+    different arm/head prefix length, so its reference columns are named on the source articulation.
+    """
+    tm = env.trajectory_manager
+    source = "right" if side == "left" and tm._left_hand_ids is tm._right_hand_ids else side
+    source_names = _lab.data(env.scene[f"{source}_hand"]).joint_names
+    physical = getattr(tm, f"_{side}_hand_ids").tolist()
+    if len(physical) != len(getattr(tm, f"_{side}_perm")) or any(i < 0 or i >= len(source_names) for i in physical):
+        raise ValueError(f"Invalid {side} reference hand IDs: {physical}")
+    column = {source_names[j]: i for i, j in enumerate(physical)}
+    names = _lab.data(env.scene[f"{side}_hand"]).joint_names
+    targets = [names[i] for i in independent_ids.tolist()]
+    if source != side:
+        targets = [name.replace("left_", "right_", 1) for name in targets]
+    if len(column) != len(physical) or len(set(targets)) != len(targets) or not set(targets) <= column.keys():
+        raise ValueError(f"Cannot match {side} independent joints {targets} to reference columns {list(column)}")
+    return independent_ids.new_tensor([column[name] for name in targets])
+
+
+class _JointTrackingBase(_BimanualRewardBase):
+    """Keep legacy reward indexing unless the experiment explicitly opts into matching."""
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedEnv):
+        super().__init__(cfg, env)
+        order = cfg.params.get("joint_tracking_order", "legacy")
+        if order not in ("legacy", "matched"):
+            raise ValueError(f"Unknown joint_tracking_order={order!r}")
+        if order == "legacy" or not getattr(self._traj_mgr, "_fingers_only", False):
+            return  # floating hands already index both tensors with the same IDs
+        if self._side != "left" and self._rh_indep_ids is not None:
+            self._rh_traj_indep_ids = _matched_columns(env, "right", self._rh_indep_ids)
+        if self._side != "right" and self._lh_indep_ids is not None:
+            self._lh_traj_indep_ids = _matched_columns(env, "left", self._lh_indep_ids)
+
+
+class RewardJointsVel(_JointTrackingBase):
     """Joint velocity tracking: exp(-k * mean(|ref_dq - cur_dq|)).
 
     Reference velocity is computed on-the-fly via finite difference:
     ``(qpos[t+1] - qpos[t]) * fps``.
 
-    Both reference qpos and current joint_vel are in PhysX joint order.
-    The 12 independent joint IDs index into that order.
+    Full robots store compact reference columns and articulation-wide live velocities.
+    Matched mode pairs those columns by physical joint name.
     """
 
-    def __call__(self, env: ManagerBasedEnv, k: float = 1.0, side: str = "both") -> torch.Tensor:
+    def __call__(
+        self, env: ManagerBasedEnv, k: float = 1.0, side: str = "both", joint_tracking_order: str = "legacy"
+    ) -> torch.Tensor:
         frame_ids = env.episode_length_buf
         ref_t = self._traj_mgr.get_reference_state(frame_ids)
         ref_t1 = self._traj_mgr.get_reference_state(frame_ids, frame_offset=1)
@@ -71,18 +111,19 @@ class RewardJointsVel(_BimanualRewardBase):
         return 0.5 * (_side_jvel("right") + _side_jvel("left"))
 
 
-class RewardFingerPose(_BimanualRewardBase):
+class RewardFingerPose(_JointTrackingBase):
     """Finger joint-angle tracking: exp(-k * mean(|q_ref - q_cur|)) over the independent
     finger joints, vs the retarget reference pose.
 
     The fingertip-POSITION terms leave a 1-2 DOF null space per finger on high-DoF hands
     (SharpA: 4-5 DOF/finger), which the policy fills with contorted/over-bent configurations
     that hit the tip position with the wrong pose. This term pins the finger pose to the
-    faithful retarget. Both reference qpos and current joint_pos are in PhysX order; the
-    independent joint IDs index into that order (same convention as RewardJointsVel).
+    faithful retarget. Matched mode uses the same physical columns as RewardJointsVel.
     """
 
-    def __call__(self, env: ManagerBasedEnv, k: float = 4.0, side: str = "both") -> torch.Tensor:
+    def __call__(
+        self, env: ManagerBasedEnv, k: float = 4.0, side: str = "both", joint_tracking_order: str = "legacy"
+    ) -> torch.Tensor:
         ref = self._traj_mgr.get_reference_state(env.episode_length_buf)
 
         def _pose(asset, indep_ids, traj_ids, ref_key):

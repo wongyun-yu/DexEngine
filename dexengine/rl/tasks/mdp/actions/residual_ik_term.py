@@ -69,6 +69,13 @@ class ResidualArmIKAction(
         # reward is therefore the same function of the commanded target as in residual mode.
         self._action_abs = env_flags.get("DEXENGINE_ACTION_ABS") == "1"
         self._init_feedforward_and_residual_mode(cfg, _A, _fh_rb)
+        self._free_fingers = None
+        if env_flags.get("DEXENGINE_FREE_FINGER_CONTROL") == "1":
+            from dexengine.rl.tasks.mdp.actions.free_fingers import FreeFingerControl
+
+            if self._action_abs or self._zero_residual or not self._reference_base:
+                raise ValueError("free_finger_control requires a reference-based arm residual policy")
+            self._free_fingers = FreeFingerControl(env, self._side_rb, self._inner)
 
     def _init_base_action_term(self, cfg, env):
         """Initialize the base ActionTerm (sets self._asset, self.device, etc.)."""
@@ -195,6 +202,8 @@ class ResidualArmIKAction(
         # The arm body never takes this branch.
         _fh_rb = hooks.floating_hand()
         if hooks.floating_active():
+            if env_flags.get("DEXENGINE_FREE_FINGER_CONTROL") == "1":
+                raise ValueError("free_finger_control requires the arm IK action")
             self._inner = hooks.floating_hand_action()(inner_cfg, env)
         else:
             self._inner = ArmIKFingersPositionAction(inner_cfg, env)

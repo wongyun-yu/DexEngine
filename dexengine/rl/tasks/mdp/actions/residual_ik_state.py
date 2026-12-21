@@ -334,6 +334,8 @@ class ResidualStateMixin:
         # Reset inner action term (handles arm targets, finger targets)
         self._inner._held_ik_model = None
         self._inner.reset(env_ids)
+        if getattr(self, "_free_fingers", None) is not None:
+            self._free_fingers.reset(env_ids)
         if getattr(self, "_arm_plant", None) is not None:  # identified arm plant: reference at the reset target
             self._arm_plant.reset(self._inner._asset, env_ids)
 

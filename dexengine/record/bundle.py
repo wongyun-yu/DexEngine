@@ -63,6 +63,7 @@ from dexengine.core import config
 from dexengine.core import paths as P
 from dexengine.core.errors import InputMissingError
 from dexengine.record import chain as CANON
+from dexengine.record import finger_control
 from dexengine.record import tree_ref as TR  # clip folder tree record and fingerprint check
 from dexengine.record.bundle_cell import cell_of, cells_arm, cells_datasets, owner_cells
 from dexengine.record.cache import (
@@ -157,10 +158,13 @@ def dryrun(tree: Path, tokens: list[str], alias: str, log: Path, run_folder: Pat
         raise SystemExit(f"{MARK} dump launch (DUMP_ONLY) failed rc {r.returncode}: {log}")
 
 
-def stage1(a, cell: dict, clips: list[str], level: int) -> Path:
+def stage1(a, cell: dict, clips: list[str], level: int, control: dict | None = None) -> Path:
     """One clip set and rollout count -> rollouts.npz (cache)."""
     # True = contact-partner decomposition (fixed on)
-    key = cache_key(clips, cell["ckpt_sha"], level, code_fingerprint(a.tree), True)
+    if control is None:
+        control = finger_control.provenance(cell["folder"], a.tree)
+    code = finger_control.rollout_code(code_fingerprint(a.tree), control)
+    key = cache_key(clips, cell["ckpt_sha"], level, code, True)
     d = a.out / "stage1" / key
     rec = d / "record.json"
     # record sha check (record.cache: written once, never changed; one job owns the work place)
@@ -205,6 +209,7 @@ def stage1(a, cell: dict, clips: list[str], level: int) -> Path:
             "ckpt": str(cell["ckpt"]),
             "ckpt_sha256": cell["ckpt_sha"],
             "code_fp": code_fingerprint(a.tree),
+            **control,
             "dump": str(dump),
             "tree": str(a.tree),
             "env_fp": env_fingerprint(a.tree),
@@ -262,7 +267,9 @@ def collect_cell(a, cell: dict, names: list[str] | None, items: list, sel: dict,
     )
     if not clips:
         raise InputMissingError(f"{MARK} {cell['bundle']}: no clips to choose")
+    control = finger_control.provenance(cell["folder"], a.tree)
     summary = {
+        **control,
         "campaign": cell["campaign"],
         "bundle": cell["bundle"],
         "run": cell["run"],
@@ -282,7 +289,7 @@ def collect_cell(a, cell: dict, names: list[str] | None, items: list, sel: dict,
     for level in ROLLOUT_LEVELS:
         if not todo:
             break
-        npz = stage1(a, cell, todo, level)
+        npz = stage1(a, cell, todo, level, control)
         TF, _TS = STORE.eval_modules()
         tf = TR.gate(TF.load(str(npz)), todo)
         for c in list(todo):
@@ -292,6 +299,7 @@ def collect_cell(a, cell: dict, names: list[str] | None, items: list, sel: dict,
         print(f"{MARK} rollouts {level}: chosen {len(clips) - len(todo)}/{len(clips)} · 0 successes {todo}", flush=True)
     summary["not_collected"] = todo
     cell_ref = {k: summary[k] for k in ("campaign", "bundle", "run", "ckpt", "ckpt_sha256", "iter", "label")}
+    cell_ref.update(control)
     for c in clips:
         if c not in got:
             continue
@@ -428,11 +436,13 @@ CONTROLLER_FLOATING = (
 )
 
 
-def controller_text(arm: str, arm_text: str) -> str:
-    """The controller statement of the recorded body: arm_text on an arm (unchanged) · CONTROLLER_FLOATING on the
+def controller_text(arm: str, arm_text: str, cells=()) -> str:
+    """The controller statement of the recorded body: arm_text plus enabled finger control · CONTROLLER_FLOATING on the
     floating hand (core.floating.is_floating decides)."""
     from dexengine.core import floating as FL
 
+    if any(finger_control.FIELD in c for c in cells):
+        arm_text += " · cells with free_finger_control apply contact-aware finger targets after the policy"
     return CONTROLLER_FLOATING if FL.is_floating(arm) else arm_text
 
 
@@ -500,7 +510,9 @@ def main() -> int:
         "round_switch": rnd,
         "loader": CM.loader_meta(CRN.FPS),
     }
-    source["controller"] = controller_text(arm, source["controller"])  # floating hand: its own statement
+    source["controller"] = controller_text(arm, source["controller"], cells)
+    if CANON.AUGC.on():
+        finger_control.check_augment(a.out / "aug", cells)
     if a.until == "record":
         return record_done(a, plan, items, source, want)
     from dexengine.record.render import clip_all as CCA

@@ -365,6 +365,13 @@ def _make_env(gym_id, num_envs, extra_cfg_fn, recipe_path, recipe_build_cap, _is
                     _fp_term.params["k"] = float(_fp_k)
                 print(f"[finger_pose] {_fp_attr} reward: weight={_fp_term.weight} k={_fp_term.params.get('k')}")
 
+        if args_cli.joint_tracking_order == "matched":
+            for name in ("joints_vel", "joints_vel_left", "finger_pose", "finger_pose_left"):
+                term = getattr(_rewards_cfg, name, None)
+                if term is not None:
+                    term.params["joint_tracking_order"] = "matched"
+                    print(f"[joint_tracking_order] {name}=matched")
+
     # Contact-conditioned release of finger imitation (off = attribute never set). After every reward add/remove
     # above, so its term list is the one the RewardManager builds.
     apply_finger_imit_release(cfg, args_cli, "create_env")

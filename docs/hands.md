@@ -135,6 +135,56 @@ A collider-derived body records the md5 of its source USD in an identity record 
 If it was baked from the render body, it also records the md5 of the training USD. The pre-spawn check refuses it when
 a source has changed. The render-body generator itself writes no record.
 
+## Wuji 2 free fingers during a grasp
+
+For a new 50 Hz arm run with a reference-based residual policy, add
+`--set free_finger_control=1` to the Stage 3 launch. The switch defaults to
+off, including when reading an older run. It applies separately to each hand.
+Check grasp success on each task before changing a data collection recipe.
+
+The controller reads forces from the preceding physics step. It moderates a ring or little
+finger after four samples without task-object contact on that finger
+if another digit on the same hand touched a task object within eight samples.
+Contact means a force magnitude above 0.05 N on any phalanx. When contact returns or the grasp ends,
+a moderated joint closes any remaining gap at up to 0.08 rad per step before
+returning to direct control. The thumb, index, middle finger and wrist keep their
+commands throughout. Desk contact alone does not count.
+
+Each affected joint moves its target by 14% of the remaining gap to the composed
+reference and residual command, capped at 0.03 rad per step. When both are free, each finger blends 35% of the
+other finger’s proposed bend increment into its own. The pair keeps its mean
+change and controls lateral spread independently. A reset clears that
+hand's history for the affected environments. Drive gains, physical limits and
+object properties stay unchanged. The recorded policy action and applied joint
+target have different meanings. Use the recorded target for actuator commands.
+Reconstructing it from policy actions also requires the reference, contact and
+controller history.
+
+The judge and collector read the run's `switches.json`. To evaluate a checkpoint
+under a changed controller, prepare a separate copy of the run with its checkpoint
+and sidecars. Derive a new switch record in that copy, then judge it again and
+collect into a separate output directory. Keep the original run intact.
+
+```python
+from dexengine.rl.tasks import switches
+
+switches.derive(
+    "original/switches.json",
+    {"free_finger_control": True},
+    "trial/switches.json",
+)
+```
+
+### Joint tracking in training
+
+For a separate reward experiment, pass `--joint_tracking_order matched` to the RL
+CLI via the launcher's `--extra` argument. Include the arm and hand in that argument
+when required by the launch configuration. This pairs live and reference columns
+by physical joint name for the active finger pose and joint velocity rewards.
+Reward weights stay at their configured values. The default `legacy` order keeps
+earlier training runs reproducible. This training option is independent of
+`free_finger_control`.
+
 ## Registering a new hand
 
 1. **Write `configs/robots/hands/<hand>.yaml`** with every `HandSpec` field and its `rl_recipe` (start from a copy

@@ -88,6 +88,7 @@ CARRY = (
     # augment and record-only rounds (bundle --until record): what the cache reuse reads when the same command runs
     # again without --until (augment gen, rollout). '*' crosses '/', so the same names under ext/ (phys_extend) match.
     "aug/record_items.json",
+    "aug/finger_control.json",
     "aug/counts.json",
     "aug/clips/*/gen/variants_*.json",
     "aug/clips/*/run/run.json",

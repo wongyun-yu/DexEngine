@@ -253,6 +253,13 @@ def _add_grasp_target_args(parser) -> None:
 def _add_imit_release_args(parser) -> None:
     """Contact-conditioned release of finger imitation."""
     parser.add_argument(
+        "--joint_tracking_order",
+        choices=("legacy", "matched"),
+        default="legacy",
+        help="Use matched to compare the same physical joints in the position and velocity rewards. "
+        "Legacy retains the training objective used by existing checkpoints.",
+    )
+    parser.add_argument(
         "--finger_pose_weight",
         type=float,
         default=None,

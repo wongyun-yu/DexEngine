@@ -237,6 +237,11 @@ class ResidualTargetMixin:
         )
 
         # ------------------------------------------------------------
+        # Apply to the composed finger command, leaving the wrist and mandatory overrides untouched.
+        if self._free_fingers is not None:
+            combined_finger = self._free_fingers(self._env, combined_finger)
+
+        # ------------------------------------------------------------
         # Pre-contact finger override: force fingers to "open" action
         # until the palm approaches the object. Once triggered per-env,
         # the override releases permanently until the next reset.
